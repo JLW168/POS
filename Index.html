@@ -8211,10 +8211,12 @@
                     deviceId: currentDeviceId || '',
                     deviceName: currentDevice?.name || 'POS-01',
                     shiftId: currentShift?.id || '',
+                    shiftName: currentShift?.shiftName || '',
                     cashierId: userProfile?.uid || '',
                     cashierName: userProfile?.name || 'Staff',
                     customerId: selectedCustomerId || '',
                     customerName: selectedCustomerObj?.name || 'Walk-in',
+                    customerPhone: selectedCustomerObj?.phone || '',
                     customerPointsAfter,
                     pointsEarned,
                     pointsRedeemed,
@@ -8538,18 +8540,37 @@
                         shopId={selectedShopId}
                         sales={todaySales}
                         loading={todaySalesLoading}
+                        currentShift={currentShift}
                         userProfile={userProfile}
                         onReprint={(sale) => { setShowSalesHistory(false); setCompletedSaleForReceipt(sale); }}
-                        onSaleVoided={(voidedSale) => {
-                            setTodaySales(prev => prev.map(s => s.id === voidedSale.id ? { ...s, status: 'void' } : s));
-                            if (currentShift && voidedSale && (!voidedSale.shiftId || voidedSale.shiftId === currentShift.id)) {
-                                const breakdown = getSalePaymentBreakdown(voidedSale);
+                        onSaleVoided={(voidResult) => {
+                            if (!voidResult) return;
+                            // Support both upgraded payload ({ isPartial, updatedSale, shiftDelta }) and legacy full-void sale object
+                            const isPartial = !!voidResult.isPartial;
+                            const targetSale = voidResult.updatedSale || voidResult;
+                            const targetId = targetSale?.id;
+
+                            if (targetId) {
+                                setTodaySales(prev => prev.map(s => s.id === targetId ? (isPartial ? targetSale : { ...s, ...targetSale, status: 'void' }) : s));
+                            }
+
+                            if (currentShift && targetSale && (!targetSale.shiftId || targetSale.shiftId === currentShift.id)) {
+                                const delta = voidResult.shiftDelta || (() => {
+                                    const breakdown = getSalePaymentBreakdown(targetSale);
+                                    return {
+                                        totalAmount: breakdown.totalAmount,
+                                        cashAmount: breakdown.cashAmount,
+                                        khqrAmount: breakdown.khqrAmount,
+                                        txDelta: 1
+                                    };
+                                })();
+
                                 handleShiftStateChange({
                                     ...currentShift,
-                                    totalSales: Math.max(0, (Number(currentShift.totalSales) || 0) - breakdown.totalAmount),
-                                    transactionCount: Math.max(0, (Number(currentShift.transactionCount) || 0) - 1),
-                                    totalCashSales: Math.max(0, (Number(currentShift.totalCashSales) || 0) - breakdown.cashAmount),
-                                    totalKHQRSales: Math.max(0, (Number(currentShift.totalKHQRSales) || 0) - breakdown.khqrAmount)
+                                    totalSales: Math.max(0, (Number(currentShift.totalSales) || 0) - (Number(delta.totalAmount) || 0)),
+                                    transactionCount: Math.max(0, (Number(currentShift.transactionCount) || 0) - (Number(delta.txDelta) || 0)),
+                                    totalCashSales: Math.max(0, (Number(currentShift.totalCashSales) || 0) - (Number(delta.cashAmount) || 0)),
+                                    totalKHQRSales: Math.max(0, (Number(currentShift.totalKHQRSales) || 0) - (Number(delta.khqrAmount) || 0))
                                 });
                             }
                         }}
@@ -13199,78 +13220,112 @@
                                 <label className="block text-[11px] font-bold text-slate-400 mb-1">
                                     <i className="fas fa-wallet text-blue-400 mr-1"></i>Payment Method
                                 </label>
-                                <div className="grid grid-cols-3 gap-1.5">
-                                    {['Cash', 'KHQR', 'Split'].map(m => (
-                                        <button
-                                            key={m}
-                                            type="button"
-                                            onClick={() => setMethod(m)}
-                                            className={`h-[40px] px-2 rounded-lg font-bold text-xs transition flex items-center justify-center gap-1 ${
-                                                method === m
-                                                    ? (m === 'KHQR'
-                                                        ? 'bg-[#E1232E] text-white shadow-lg shadow-red-900/40'
-                                                        : m === 'Split'
-                                                            ? 'bg-gradient-to-r from-purple-600 to-indigo-600 text-white shadow-lg shadow-purple-900/40'
-                                                            : 'bg-blue-600 text-white shadow-lg shadow-blue-900/30')
-                                                    : 'bg-slate-700 text-slate-300 hover:bg-slate-600 border border-slate-600'
-                                            }`}
-                                        >
-                                            <i className={`fas ${m === 'Cash' ? 'fa-money-bill-wave' : m === 'KHQR' ? 'fa-qrcode' : 'fa-columns'}`}></i>
-                                            <span>{m === 'KHQR' ? 'ABA KHQR' : m}</span>
-                                        </button>
-                                    ))}
+                                <div className="grid grid-cols-3 gap-1 bg-slate-800 p-1 rounded-xl border border-slate-700 h-[40px]">
+                                    <button
+                                        type="button"
+                                        onClick={() => setMethod('Cash')}
+                                        className={`rounded-lg text-xs font-black flex items-center justify-center gap-1 transition ${
+                                            method === 'Cash'
+                                                ? 'bg-emerald-600 text-white shadow'
+                                                : 'text-slate-400 hover:text-white'
+                                        }`}
+                                    >
+                                        <i className="fas fa-money-bill-wave text-[10px]"></i>
+                                        <span>Cash</span>
+                                    </button>
+                                    <button
+                                        type="button"
+                                        onClick={() => setMethod('KHQR')}
+                                        className={`rounded-lg text-xs font-black flex items-center justify-center gap-1 transition ${
+                                            method === 'KHQR'
+                                                ? 'bg-sky-600 text-white shadow'
+                                                : 'text-slate-400 hover:text-white'
+                                        }`}
+                                    >
+                                        <i className="fas fa-qrcode text-[10px]"></i>
+                                        <span>KHQR</span>
+                                    </button>
+                                    <button
+                                        type="button"
+                                        onClick={() => setMethod('Split')}
+                                        className={`rounded-lg text-xs font-black flex items-center justify-center gap-1 transition ${
+                                            method === 'Split'
+                                                ? 'bg-purple-600 text-white shadow'
+                                                : 'text-slate-400 hover:text-white'
+                                        }`}
+                                    >
+                                        <i className="fas fa-columns text-[10px]"></i>
+                                        <span>Split</span>
+                                    </button>
                                 </div>
                             </div>
                         </div>
 
-                        {!isBranchKhqrEnabled && (method === 'KHQR' || method === 'Split') && (
-                            <div className="text-[10px] text-amber-300 text-center bg-amber-500/10 py-1 px-2.5 rounded-lg border border-amber-500/30">
-                                <i className="fas fa-info-circle mr-1"></i>
-                                Tip: Upload your branch's static ABA KHQR in <strong>Settings &rarr; KHQR &amp; Payment (ABA)</strong> to lock dynamic amounts to your exact merchant account.
-                            </div>
-                        )}
+                        {/* Cancel & Confirm Payment Action Row */}
+                        <div className="flex flex-col-reverse sm:flex-row items-stretch sm:items-center justify-between gap-2.5 pt-1">
+                            <button
+                                type="button"
+                                disabled={isProcessing}
+                                onClick={onCancel}
+                                className="sm:w-36 bg-slate-700 hover:bg-slate-600 text-slate-200 font-bold py-3 px-5 rounded-xl transition text-sm disabled:opacity-50"
+                            >
+                                Cancel
+                            </button>
 
-                        <div className="flex gap-3 pt-1">
-                            <button onClick={onCancel} className="flex-1 py-3 font-bold text-slate-300 bg-slate-700 rounded-lg hover:bg-slate-600 transition">Cancel</button>
-                            <button 
-                                onClick={() => onConfirm({ 
-                                    method, 
-                                    isSplitPayment: method === 'Split',
-                                    splitCashAmount: method === 'Split' ? splitCashAmount : (method === 'Cash' ? netTotal : 0),
-                                    splitKhqrAmount: method === 'Split' ? splitKhqrAmount : (method === 'KHQR' ? netTotal : 0),
-                                    splitCashUSD: method === 'Split' ? splitCashUsdNum : 0,
-                                    splitCashKHR: method === 'Split' ? splitCashKhrNum : 0,
-                                    invoiceNo: billRef,
-                                    tendered: method === 'Cash' ? totalTendered : netTotal, 
-                                    tenderedUSD: method === 'Cash' ? usdAmount : (method === 'Split' ? splitCashUsdNum : 0),
-                                    tenderedKHR: method === 'Cash' ? khrAmount : (method === 'Split' ? splitCashKhrNum : 0),
-                                    exchangeRate: validRate,
-                                    change: method === 'Cash' ? change : 0, 
-                                    changeBreakdown: method === 'Cash' && change > 0 ? {
-                                        mode: changeMode,
-                                        usd: changeMode === 'dual' ? smartChange.usdBills : 0,
-                                        khr: changeMode === 'dual' ? smartChange.roundedKhrRemainder : Math.round(change / 100) * 100
-                                    } : null,
-                                    discount: totalDiscount,
-                                    redemptionAmount: parsedRedemption,
-                                    pointsRedeemed: effectivePointsUsed,
-                                    rewardProductClaimed: claimFreeProduct && resolvedRewardSelection ? resolvedRewardSelection.name : null,
-                                    addedRewardProduct: (claimFreeProduct && resolvedRewardSelection?.source === 'catalog') ? resolvedRewardSelection.product : null,
-                                    manualDiscount: parsedManualDiscount,
-                                    manualDiscountPct: parsedManualDiscountPct,
-                                    apvRef: apvRefInput.trim(),
-                                    verifiedAba: verifiedAbaPayload,
-                                    khqrCurrency
-                                })}
+                            <button
+                                type="button"
                                 disabled={!canPay || isProcessing}
-                                className={`flex-[2] py-3 font-bold text-white rounded-lg disabled:bg-slate-600 disabled:cursor-not-allowed flex items-center justify-center gap-2 transition ${
+                                onClick={() => {
+                                    const isSplitMode = method === 'Split';
+                                    const isCashMode = method === 'Cash';
+                                    onConfirm({
+                                        method: isSplitMode ? 'Split' : (isCashMode ? 'Cash' : 'KHQR'),
+                                        isSplitPayment: isSplitMode,
+                                        splitCashAmount: isSplitMode ? splitCashAmount : (isCashMode ? netTotal : 0),
+                                        splitKhqrAmount: isSplitMode ? splitKhqrAmount : (isCashMode ? 0 : netTotal),
+                                        splitCashUSD: isSplitMode ? splitCashUsdNum : 0,
+                                        splitCashKHR: isSplitMode ? splitCashKhrNum : 0,
+                                        invoiceNo: billRef,
+                                        tendered: isCashMode ? totalTendered : netTotal,
+                                        tenderedUSD: isCashMode ? usdAmount : (isSplitMode ? splitCashUsdNum : 0),
+                                        tenderedKHR: isCashMode ? khrAmount : (isSplitMode ? splitCashKhrNum : 0),
+                                        exchangeRate: validRate,
+                                        change: isCashMode ? change : 0,
+                                        changeBreakdown: isCashMode ? smartChange : null,
+                                        discount: totalDiscount,
+                                        redemptionAmount: parsedRedemption,
+                                        pointsRedeemed: effectivePointsUsed,
+                                        rewardProductClaimed: claimFreeProduct && resolvedRewardSelection ? resolvedRewardSelection.name : null,
+                                        addedRewardProduct: (claimFreeProduct && resolvedRewardSelection?.source === 'catalog') ? resolvedRewardSelection.product : null,
+                                        manualDiscount: parsedManualDiscount,
+                                        manualDiscountPct: parsedManualDiscountPct,
+                                        apvRef: verifiedAbaPayload?.apv || apvRefInput.trim(),
+                                        verifiedAba: verifiedAbaPayload || null,
+                                        khqrCurrency
+                                    });
+                                }}
+                                className={`flex-1 py-3 px-6 rounded-xl font-black text-sm sm:text-base text-white shadow-lg transition active:scale-[0.99] flex items-center justify-center gap-2 disabled:opacity-40 disabled:cursor-not-allowed ${
                                     method === 'Split'
-                                        ? 'bg-gradient-to-r from-purple-600 to-emerald-600 hover:from-purple-500 hover:to-emerald-500'
-                                        : 'bg-green-600 hover:bg-green-700'
+                                        ? 'bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 shadow-purple-900/30'
+                                        : method === 'KHQR'
+                                            ? 'bg-gradient-to-r from-sky-600 to-blue-600 hover:from-sky-500 hover:to-blue-500 shadow-sky-900/30'
+                                            : 'bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 shadow-emerald-900/30'
                                 }`}
                             >
-                                {isProcessing ? <div className="loader w-4 h-4"></div> : <i className="fas fa-check"></i>}
-                                {method === 'Split' ? 'Complete Split Sale' : 'Complete Sale'}
+                                {isProcessing ? (
+                                    <div className="loader w-5 h-5 border-white/30 border-t-white"></div>
+                                ) : (
+                                    <i className={`fas ${method === 'Split' ? 'fa-columns' : method === 'KHQR' ? 'fa-check-double' : 'fa-check-circle'}`}></i>
+                                )}
+                                <span>
+                                    {isProcessing
+                                        ? 'Processing...'
+                                        : method === 'Split'
+                                            ? `Confirm Split Sale (Cash ៛${khrFormatter.format(splitCashAmount)} + KHQR ៛${khrFormatter.format(splitKhqrAmount)})`
+                                            : method === 'KHQR'
+                                                ? `Confirm KHQR Payment • ៛${khrFormatter.format(netTotal)}`
+                                                : `Complete Cash Sale • ៛${khrFormatter.format(netTotal)}`}
+                                </span>
                             </button>
                         </div>
                     </div>
@@ -13279,573 +13334,992 @@
         );
     };
 
-    // --- NEW: Receipt Modal ---
+    // --- Thermal Receipt Preview, Print & PNG Export Modal ---
     const ReceiptModal = ({ saleData, onClose }) => {
-        const { customers, shops, devices, currentDeviceId, systemConfig } = useData();
+        const { systemConfig, shops, devices } = useData();
         const receiptRef = useRef(null);
-        const [isPrinting, setIsPrinting] = useState(false);
-        const [isSavingImage, setIsSavingImage] = useState(false);
-        const [hideInvForImage, setHideInvForImage] = useState(false);
+        const [isSavingPng, setIsSavingPng] = useState(false);
 
-        const shopObj = useMemo(() => {
-            if (!saleData?.shopId || !shops) return null;
-            return shops.find(s => s.id === saleData.shopId) || null;
-        }, [shops, saleData?.shopId]);
+        const shopObj = useMemo(() => (shops || []).find(s => s.id === saleData?.shopId) || null, [shops, saleData?.shopId]);
+        const deviceObj = useMemo(() => (devices || []).find(d => d.id === saleData?.deviceId) || null, [devices, saleData?.deviceId]);
 
-        const resolvedTerminalName = useMemo(() => {
-            if (saleData?.deviceName && saleData.deviceName !== 'Unknown Device') {
-                return saleData.deviceName;
-            }
-            const targetDevId = saleData?.deviceId || currentDeviceId;
-            if (targetDevId && devices) {
-                const dev = devices.find(d => d.id === targetDevId);
-                if (dev?.name) return dev.name;
-            }
-            return saleData?.deviceName || 'POS-01';
-        }, [saleData?.deviceName, saleData?.deviceId, currentDeviceId, devices]);
-
-        // Resolve Receipt Template Settings (Per-Branch override or Global Default)
-        const receiptTemplate = useMemo(() => {
+        const tpl = useMemo(() => {
             const globalTpl = systemConfig?.receiptTemplate || {};
-            const byShopTpl = (saleData?.shopId && systemConfig?.receiptTemplatesByShop?.[saleData.shopId]) || {};
-            const shopDocTpl = shopObj?.receiptTemplate || {};
-            const merged = { ...globalTpl, ...byShopTpl, ...shopDocTpl };
+            const branchTpl = (saleData?.shopId && systemConfig?.receiptTemplatesByShop?.[saleData.shopId]) || shopObj?.receiptTemplate || {};
             return {
-                paperSize: merged.paperSize || '80mm',
-                headerName: merged.headerName !== undefined && merged.headerName !== ''
-                    ? merged.headerName
-                    : (shopObj?.brandingName || saleData?.shopName || systemConfig?.appName || 'POS TERMINAL'),
-                shopAddress: merged.shopAddress !== undefined
-                    ? merged.shopAddress
-                    : (shopObj?.location || ''),
-                showDateTime: merged.showDateTime !== undefined ? !!merged.showDateTime : true,
-                showStaffId: merged.showStaffId !== undefined ? !!merged.showStaffId : true,
-                showTerminalName: merged.showTerminalName !== undefined ? !!merged.showTerminalName : true,
-                showInvoiceNumber: merged.showInvoiceNumber !== undefined ? !!merged.showInvoiceNumber : true,
-                showCustomerDetails: merged.showCustomerDetails !== undefined ? !!merged.showCustomerDetails : true,
-                footerText: merged.footerText !== undefined ? merged.footerText : 'Thank you for your visit!',
-                qrUrl: merged.qrUrl !== undefined ? merged.qrUrl : ''
+                paperSize: branchTpl.paperSize || globalTpl.paperSize || '80mm',
+                headerName: branchTpl.headerName || shopObj?.brandingName || shopObj?.name || globalTpl.headerName || systemConfig?.appName || 'POS Terminal',
+                shopAddress: branchTpl.shopAddress !== undefined ? branchTpl.shopAddress : (shopObj?.location || globalTpl.shopAddress || ''),
+                showDateTime: branchTpl.showDateTime !== undefined ? !!branchTpl.showDateTime : (globalTpl.showDateTime !== false),
+                showStaffId: branchTpl.showStaffId !== undefined ? !!branchTpl.showStaffId : (globalTpl.showStaffId !== false),
+                showTerminalName: branchTpl.showTerminalName !== undefined ? !!branchTpl.showTerminalName : (globalTpl.showTerminalName !== false),
+                showInvoiceNumber: branchTpl.showInvoiceNumber !== undefined ? !!branchTpl.showInvoiceNumber : (globalTpl.showInvoiceNumber !== false),
+                showCustomerDetails: branchTpl.showCustomerDetails !== undefined ? !!branchTpl.showCustomerDetails : (globalTpl.showCustomerDetails !== false),
+                footerText: branchTpl.footerText !== undefined ? branchTpl.footerText : (globalTpl.footerText || 'Thank you for your visit!'),
+                qrUrl: branchTpl.qrUrl !== undefined ? branchTpl.qrUrl : (globalTpl.qrUrl || '')
             };
-        }, [systemConfig, saleData?.shopId, saleData?.shopName, shopObj]);
+        }, [systemConfig, shopObj, saleData?.shopId]);
 
-        const is58mm = receiptTemplate.paperSize === '58mm';
-        const paperWidthPx = is58mm ? 240 : 310;
+        const qrDataUrl = useMemo(() => {
+            const url = String(tpl.qrUrl || '').trim();
+            if (!url || !window.SolarisKHQREngine) return '';
+            return window.SolarisKHQREngine.renderInstantQRDataURL(url, 150, 1, 'M');
+        }, [tpl.qrUrl]);
 
-        const qrCodeDataUrl = useMemo(() => {
-            const cleanUrl = String(receiptTemplate.qrUrl || '').trim();
-            if (!cleanUrl || !window.SolarisKHQREngine) return '';
-            return window.SolarisKHQREngine.renderInstantQRDataURL(cleanUrl, 160, 1, 'M');
-        }, [receiptTemplate.qrUrl]);
+        if (!saleData) return null;
 
-        const customerObj = useMemo(() => {
-            if (!saleData?.customerId || !customers) return null;
-            return customers.find(c => c.id === saleData.customerId) || null;
-        }, [customers, saleData?.customerId]);
+        const is58mm = tpl.paperSize === '58mm';
+        const receiptWidthPx = is58mm ? 245 : 315;
+        const breakdown = getSalePaymentBreakdown(saleData);
+        const subtotal = Number(saleData.subtotal) || (saleData.items || []).reduce((sum, i) => sum + ((Number(i.price) || 0) * (Number(i.quantity) || 1)), 0);
+        const discountAmt = Number(saleData.discount) || (Number(saleData.manualDiscount || 0) + Number(saleData.redemptionAmount || 0));
+        const grandTotal = Number(saleData.grandTotal) || Math.max(0, subtotal - discountAmt);
+        const rate = Math.max(100, Number(saleData.exchangeRate) || Number(shopObj?.khqrConfig?.exchangeRate) || 4000);
+        const terminalLabel = saleData.deviceName || deviceObj?.name || 'POS-01';
 
-        const formattedDateTime = useMemo(() => {
-            const resolvedDate =
-                safeToDate(saleData?.createdAt) ||
-                safeToDate(saleData?.timestamp) ||
-                new Date();
-            return safeFormatDateTime(resolvedDate, safeFormatDateTime(new Date()));
-        }, [saleData?.createdAt, saleData?.timestamp]);
-
-        const subtotalVal = Number(saleData?.subtotal) || (Number(saleData?.grandTotal || 0) + Number(saleData?.discount || 0));
-        const manualDiscountVal = Number(saleData?.manualDiscount || 0);
-        const redemptionVal = Number(saleData?.redemptionAmount || 0);
-        const totalDiscountVal = Number(saleData?.discount) || (manualDiscountVal + redemptionVal);
-        const discountPct = Number(saleData?.manualDiscountPct) > 0 && redemptionVal === 0
-            ? Number(saleData.manualDiscountPct)
-            : (subtotalVal > 0 && totalDiscountVal > 0 ? Math.round((totalDiscountVal / subtotalVal) * 100) : 0);
-
-        const paymentBreakdown = useMemo(() => getSalePaymentBreakdown(saleData), [saleData]);
-
-        const paidByLabel = useMemo(() => {
-            if (paymentBreakdown.isSplit) return 'SPLIT (CASH + BANK)';
-            if (paymentBreakdown.isBank) return 'BANK';
-            return String(saleData?.paymentMethod || 'Cash').trim().toUpperCase();
-        }, [paymentBreakdown, saleData?.paymentMethod]);
-
-        const activePoints = useMemo(() => {
-            if (typeof saleData?.customerPointsAfter === 'number') {
-                return saleData.customerPointsAfter;
-            }
-            if (customerObj && typeof customerObj.points === 'number') {
-                return customerObj.points;
-            }
-            return Number(saleData?.pointsEarned || 0);
-        }, [saleData?.customerPointsAfter, customerObj, saleData?.pointsEarned]);
-
-        const freeClaimsCount = useMemo(() => {
-            let count = redemptionVal > 0 || saleData?.rewardProductClaimed ? 1 : 0;
-            const zeroPricedItems = (saleData?.items || []).filter(i => (Number(i.price) || 0) === 0).length;
-            return Math.max(count, zeroPricedItems);
-        }, [redemptionVal, saleData?.rewardProductClaimed, saleData?.items]);
-
-        const handlePrint = () => {
-            const input = receiptRef.current;
-            if (!input) return;
-            setIsPrinting(true);
-            html2canvas(input, { scale: 3, backgroundColor: '#ffffff', useCORS: true }).then(canvas => {
-                const imgData = canvas.toDataURL('image/png');
-                const printWindow = window.open('', '', 'width=400,height=650');
-                const maxPrintWidth = is58mm ? '240px' : '320px';
-                printWindow.document.write('<html><head><title>Print Receipt</title></head><body style="margin:0;display:flex;justify-content:center;background:#fff;">');
-                printWindow.document.write(`<img src="${imgData}" style="width:100%;max-width:${maxPrintWidth};" />`);
-                printWindow.document.write('</body></html>');
-                printWindow.document.close();
-                printWindow.focus();
-                setTimeout(() => {
-                    printWindow.print();
-                    printWindow.close();
-                    setIsPrinting(false);
-                }, 500);
-            });
+        const handlePrintThermal = () => {
+            if (!receiptRef.current) return;
+            const printWin = window.open('', '_blank', 'width=420,height=680');
+            if (!printWin) return;
+            const widthMm = is58mm ? '58mm' : '80mm';
+            printWin.document.write(`<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8" />
+  <title>Receipt ${saleData.receiptNo || ''}</title>
+  <style>
+    @page { size: ${widthMm} auto; margin: 0; }
+    body { margin: 0; padding: 6px; background: #fff; color: #000; font-family: 'Courier New', Courier, 'Noto Sans Khmer', monospace; width: ${widthMm}; box-sizing: border-box; }
+    * { box-sizing: border-box; }
+  </style>
+</head>
+<body>${receiptRef.current.innerHTML}</body>
+</html>`);
+            printWin.document.close();
+            printWin.focus();
+            setTimeout(() => {
+                printWin.print();
+                printWin.close();
+            }, 250);
         };
 
         const handleSavePng = () => {
-            const input = receiptRef.current;
-            if (!input || isSavingImage) return;
-            setIsSavingImage(true);
-            setHideInvForImage(true);
-
-            // Wait for React to re-render with the Inv row hidden before capturing the PNG
-            setTimeout(() => {
-                html2canvas(input, { scale: 3, backgroundColor: '#ffffff', useCORS: true })
-                    .then(canvas => {
-                        const link = document.createElement('a');
-                        const safeDate = formattedDateTime.replace(/[|:\s/\\]+/g, '-').replace(/-+/g, '-');
-                        link.download = `Receipt-${safeDate}.png`;
-                        link.href = canvas.toDataURL('image/png');
-                        document.body.appendChild(link);
-                        link.click();
-                        document.body.removeChild(link);
-                    })
-                    .catch(err => {
-                        console.error('Failed to save receipt PNG:', err);
-                    })
-                    .finally(() => {
-                        setHideInvForImage(false);
-                        setIsSavingImage(false);
-                    });
-            }, 80);
-        };
-
-        const sawtoothTopStyle = {
-            backgroundImage: 'linear-gradient(135deg, transparent 50%, #ffffff 50%), linear-gradient(225deg, transparent 50%, #ffffff 50%)',
-            backgroundPosition: 'top left',
-            backgroundSize: '12px 6px',
-            backgroundRepeat: 'repeat-x',
-            height: '6px',
-            width: '100%'
-        };
-
-        const sawtoothBottomStyle = {
-            backgroundImage: 'linear-gradient(45deg, transparent 50%, #ffffff 50%), linear-gradient(315deg, transparent 50%, #ffffff 50%)',
-            backgroundPosition: 'bottom left',
-            backgroundSize: '12px 6px',
-            backgroundRepeat: 'repeat-x',
-            height: '6px',
-            width: '100%'
+            if (!receiptRef.current || isSavingPng || typeof html2canvas === 'undefined') return;
+            setIsSavingPng(true);
+            html2canvas(receiptRef.current, { scale: 3, backgroundColor: '#ffffff', useCORS: true })
+                .then(canvas => {
+                    const link = document.createElement('a');
+                    link.download = `Receipt-${saleData.receiptNo || Date.now()}.png`;
+                    link.href = canvas.toDataURL('image/png');
+                    document.body.appendChild(link);
+                    link.click();
+                    document.body.removeChild(link);
+                })
+                .catch(err => console.warn('Receipt PNG export warning:', err))
+                .finally(() => setIsSavingPng(false));
         };
 
         return (
-            <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black bg-opacity-80 backdrop-blur-sm animate-fade-in-up">
-                <div className="bg-slate-800 rounded-2xl shadow-2xl max-w-sm w-full flex flex-col max-h-[92vh] border border-slate-700 overflow-hidden">
-                    <div className="px-4 py-3.5 border-b border-slate-700 flex justify-between items-center bg-slate-900/60">
-                        <div className="flex items-center gap-2">
-                            <span className="w-2.5 h-2.5 rounded-full bg-emerald-400"></span>
-                            <h3 className="text-white font-bold text-sm uppercase tracking-wider">Transaction Success</h3>
-                        </div>
-                        <button onClick={onClose} className="w-7 h-7 rounded-full bg-slate-700/80 text-slate-300 hover:text-white flex items-center justify-center transition">
-                            <i className="fas fa-times text-xs"></i>
-                        </button>
-                    </div>
-                    
-                    <div className="flex-1 overflow-y-auto p-5 bg-[#f3f2ef] flex justify-center items-start">
-                        {/* Thermal Receipt Paper with Sawtooth Edges */}
-                        <div style={{ width: `${paperWidthPx}px` }} className="drop-shadow-[0_10px_20px_rgba(0,0,0,0.15)] transition-all">
-                            <div style={sawtoothTopStyle}></div>
-                            <div
-                                ref={receiptRef}
-                                className="bg-white text-black px-5 py-5 text-[12px] leading-relaxed"
-                                style={{ width: `${paperWidthPx}px`, fontFamily: "'Courier New', Courier, 'Noto Sans Khmer', monospace" }}
-                            >
-                                {/* Shop Branding / Header Name & Location */}
-                                <div className="text-center mb-3">
-                                    <h2 className={`${is58mm ? 'text-lg' : 'text-xl'} font-black tracking-wide uppercase text-black`}>
-                                        {receiptTemplate.headerName}
-                                    </h2>
-                                    {receiptTemplate.shopAddress && (
-                                        <div className="text-[10px] font-semibold text-gray-600 mt-0.5 whitespace-pre-line">
-                                            {receiptTemplate.shopAddress}
-                                        </div>
-                                    )}
-                                </div>
+            <Modal show={true} onClose={onClose} maxWidth="max-w-md">
+                <ModalHeader title={`Receipt: ${saleData.receiptNo || ''}`} onClose={onClose} />
+                <ModalBody>
+                    <div className="flex justify-center py-2">
+                        <div
+                            ref={receiptRef}
+                            className="bg-white text-black px-5 py-5 rounded-xl shadow-xl text-[12px] leading-relaxed"
+                            style={{
+                                width: `${receiptWidthPx}px`,
+                                fontFamily: "'Courier New', Courier, 'Noto Sans Khmer', monospace"
+                            }}
+                        >
+                            {/* Header */}
+                            <div className="text-center mb-3">
+                                <h2 className={`${is58mm ? 'text-base' : 'text-lg'} font-black uppercase tracking-wide text-black break-words`}>
+                                    {tpl.headerName}
+                                </h2>
+                                {tpl.shopAddress && (
+                                    <div className="text-[10px] font-semibold text-gray-600 mt-0.5 whitespace-pre-line">
+                                        {tpl.shopAddress}
+                                    </div>
+                                )}
+                                {saleData.status === 'void' && (
+                                    <div className="mt-1.5 inline-block px-2 py-0.5 border-2 border-red-600 text-red-600 font-black text-xs uppercase">
+                                        *** VOIDED RECEIPT ***
+                                    </div>
+                                )}
+                            </div>
 
-                                {(receiptTemplate.showStaffId || receiptTemplate.showTerminalName) && (
+                            {(tpl.showStaffId || tpl.showTerminalName) && (
+                                <>
+                                    <div className="border-b border-dashed border-gray-400 my-2"></div>
+                                    <div className="flex justify-between items-center text-[11px] font-bold text-gray-800 gap-2 flex-wrap">
+                                        {tpl.showStaffId && <span>Staff: {saleData.cashierName || 'Staff'}</span>}
+                                        {tpl.showTerminalName && <span className="ml-auto">Terminal: {terminalLabel}</span>}
+                                    </div>
+                                </>
+                            )}
+
+                            <div className="border-b border-dashed border-gray-400 my-2"></div>
+
+                            {/* Line Items */}
+                            <div className="space-y-1.5 my-2">
+                                {(saleData.items || []).map((item, idx) => {
+                                    const qty = Number(item.quantity) || 1;
+                                    const price = Number(item.price) || 0;
+                                    const isReward = (item.note || '').toLowerCase().includes('reward');
+                                    return (
+                                        <div key={idx} className={isReward ? 'text-rose-600' : 'text-black'}>
+                                            <div className="font-bold leading-tight break-words">{item.name}</div>
+                                            <div className="flex justify-between items-baseline text-[11px]">
+                                                <span className="text-gray-700">{khrFormatter.format(price)} x {qty}</span>
+                                                <span className="font-extrabold whitespace-nowrap">{khrFormatter.format(price * qty)} ៛</span>
+                                            </div>
+                                            {item.note && (
+                                                <div className="text-[10px] italic text-gray-600">* {item.note}</div>
+                                            )}
+                                        </div>
+                                    );
+                                })}
+                            </div>
+
+                            <div className="border-b border-dashed border-gray-400 my-2"></div>
+
+                            {/* Totals */}
+                            <div className="space-y-1">
+                                {discountAmt > 0 && (
                                     <>
-                                        <div className="border-b border-dashed border-gray-400 my-2.5"></div>
-                                        <div className="flex justify-between items-center text-[11px] font-bold text-gray-800 gap-2 flex-wrap">
-                                            {receiptTemplate.showStaffId && (
-                                                <span>Staff: {saleData.cashierName || 'Staff'}</span>
-                                            )}
-                                            {receiptTemplate.showTerminalName && (
-                                                <span className="ml-auto">Terminal: {resolvedTerminalName}</span>
-                                            )}
+                                        <div className="flex justify-between text-[11px] font-bold text-gray-700">
+                                            <span>Subtotal</span>
+                                            <span>{khrFormatter.format(subtotal)} ៛</span>
+                                        </div>
+                                        <div className="flex justify-between text-[11px] font-bold text-rose-600">
+                                            <span>Discount{saleData.manualDiscountPct > 0 ? ` (${saleData.manualDiscountPct}%)` : ''}</span>
+                                            <span>-{khrFormatter.format(discountAmt)} ៛</span>
                                         </div>
                                     </>
                                 )}
-
-                                <div className="border-b border-dashed border-gray-400 my-2.5"></div>
-
-                                {/* Line Items */}
-                                <div className="space-y-1.5 my-2">
-                                    {(saleData.items || []).map((item, i) => {
-                                        const lineTotal = (Number(item.price) || 0) * (Number(item.quantity) || 1);
-                                        const isFreeItem = lineTotal === 0;
-                                        return (
-                                            <div key={i} className={isFreeItem ? 'text-[#e11d48]' : 'text-black'}>
-                                                <div className="font-bold leading-tight break-words pr-2">
-                                                    {item.name} {isFreeItem && <span className="text-[10px] ml-1 uppercase">(FREE CLAIM)</span>}
-                                                </div>
-                                                <div className="flex justify-between items-baseline mt-0.5">
-                                                    <div className="text-[11px] text-gray-600 font-semibold">
-                                                        {new Intl.NumberFormat('en-US').format(item.price || 0)} x {item.quantity}
-                                                    </div>
-                                                    <div className="text-right whitespace-nowrap font-extrabold">
-                                                        {new Intl.NumberFormat('en-US').format(lineTotal)} ៛
-                                                    </div>
-                                                </div>
-                                            </div>
-                                        );
-                                    })}
-
-                                    {/* Loyalty Reward Claim Row (only if claimed reward item is not already listed in saleData.items) */}
-                                    {redemptionVal > 0 && saleData.rewardProductClaimed && !(saleData.items || []).some(it => it.name === saleData.rewardProductClaimed) && (
-                                        <div className="flex justify-between items-baseline font-bold text-[#e11d48]">
-                                            <span className="pr-2">
-                                                1x {saleData.rewardProductClaimed}{' '}
-                                                <span className="text-[10px] uppercase">(FREE CLAIM)</span>
-                                            </span>
-                                            <span className="whitespace-nowrap">0 ៛</span>
-                                        </div>
-                                    )}
+                                <div className="flex justify-between items-baseline font-black text-[15px] text-black pt-0.5">
+                                    <span>TOTAL</span>
+                                    <span>{khrFormatter.format(grandTotal)} ៛</span>
                                 </div>
-
-                                <div className="border-b border-dashed border-gray-400 my-2.5"></div>
-
-                                {/* Discount, Loyalty Redemption & Grand Total */}
-                                <div className="space-y-1">
-                                    {manualDiscountVal > 0 && (
-                                        <div className="flex justify-between items-baseline font-semibold text-[#e11d48] text-[12px]">
-                                            <span>
-                                                Discount{discountPct > 0 ? ` (${discountPct}%)` : ''}
-                                            </span>
-                                            <span>-{new Intl.NumberFormat('en-US').format(manualDiscountVal)} ៛</span>
-                                        </div>
-                                    )}
-
-                                    {redemptionVal > 0 && (
-                                        <div className="flex justify-between items-baseline font-semibold text-[#e11d48] text-[12px]">
-                                            <span className="pr-2 truncate">
-                                                {saleData.rewardProductClaimed
-                                                    ? `Loyalty Reward (${saleData.rewardProductClaimed})`
-                                                    : `Loyalty Redeem (${saleData.pointsRedeemed || redemptionVal} Pts)`}
-                                            </span>
-                                            <span className="whitespace-nowrap">-{new Intl.NumberFormat('en-US').format(redemptionVal)} ៛</span>
-                                        </div>
-                                    )}
-
-                                    <div className="flex justify-between items-baseline font-black text-[15px] text-black pt-0.5">
-                                        <span>TOTAL</span>
-                                        <span>{new Intl.NumberFormat('en-US').format(saleData.grandTotal)} ៛</span>
-                                    </div>
-                                </div>
-
-                                <div className="border-b border-dashed border-gray-400 my-2.5"></div>
-
-                                {/* PAID BY Banner */}
-                                <div className="text-center py-0.5">
-                                    <div className="font-bold text-[13px] tracking-widest uppercase text-black">
-                                        PAID BY: {paidByLabel}
-                                    </div>
-                                    {paymentBreakdown.isSplit && (
-                                        <div className="mt-1.5 pt-1 border-t border-dotted border-gray-300 text-[10.5px] font-bold text-gray-800 space-y-0.5 text-left">
-                                            <div className="flex justify-between items-baseline">
-                                                <span>Cash Portion:</span>
-                                                <span className="font-mono">{new Intl.NumberFormat('en-US').format(paymentBreakdown.cashAmount)} ៛</span>
-                                            </div>
-                                            <div className="flex justify-between items-baseline">
-                                                <span>Bank (KHQR) Portion:</span>
-                                                <span className="font-mono">{new Intl.NumberFormat('en-US').format(paymentBreakdown.khqrAmount)} ៛</span>
-                                            </div>
-                                        </div>
-                                    )}
-                                    {!paymentBreakdown.isSplit && paymentBreakdown.isCash && saleData.changeDue > 0 && (
-                                        <div className="text-[10px] text-gray-600 mt-0.5">
-                                            Tendered: {new Intl.NumberFormat('en-US').format(saleData.amountTendered)} ៛ • Change: {new Intl.NumberFormat('en-US').format(saleData.changeDue)} ៛
-                                        </div>
-                                    )}
-                                    {paymentBreakdown.hasBank && saleData.abaApv && (
-                                        <div className="text-[10px] text-gray-600 mt-0.5">
-                                            APV: {saleData.abaApv}{saleData.abaPayer ? ` • ${saleData.abaPayer}` : ''}
-                                        </div>
-                                    )}
-                                </div>
-
-                                {(
-                                    (receiptTemplate.showInvoiceNumber && !hideInvForImage) ||
-                                    receiptTemplate.showCustomerDetails ||
-                                    receiptTemplate.showDateTime
-                                ) && (
-                                    <>
-                                        <div className="border-b border-dashed border-gray-400 my-2.5"></div>
-                                        <div className="space-y-1.5 text-[11px] font-bold leading-normal">
-                                            {receiptTemplate.showInvoiceNumber && !hideInvForImage && (
-                                                <div className="flex justify-between items-baseline text-gray-900 py-0.5">
-                                                    <span>Inv:</span>
-                                                    <span className="font-mono text-right">{saleData.receiptNo}</span>
-                                                </div>
-                                            )}
-                                            {receiptTemplate.showCustomerDetails && (
-                                                <div className="flex justify-between items-baseline text-gray-900 gap-2 py-0.5">
-                                                    <span className="shrink-0">Cust:</span>
-                                                    <span className="break-words max-w-[195px] text-right leading-normal">{saleData.customerName || 'Walk-in'}</span>
-                                                </div>
-                                            )}
-                                            {receiptTemplate.showDateTime && (
-                                                <div className="flex justify-between items-baseline text-gray-900 py-0.5">
-                                                    <span>Date:</span>
-                                                    <span className="font-mono text-right leading-normal">{formattedDateTime}</span>
-                                                </div>
-                                            )}
-                                            {receiptTemplate.showCustomerDetails && (
-                                                <>
-                                                    {(saleData.customerId || activePoints > 0 || saleData.pointsEarned > 0) && (
-                                                        <div className="flex justify-between items-baseline text-[#d97706] py-0.5">
-                                                            <span>Active Points:</span>
-                                                            <span>{new Intl.NumberFormat('en-US').format(activePoints)} Pts</span>
-                                                        </div>
-                                                    )}
-                                                    {freeClaimsCount > 0 && (
-                                                        <div className="flex justify-between items-baseline text-[#e11d48] py-0.5">
-                                                            <span>Free Claims:</span>
-                                                            <span>{freeClaimsCount}</span>
-                                                        </div>
-                                                    )}
-                                                </>
-                                            )}
-                                        </div>
-                                    </>
-                                )}
-
-                                <div className="border-b border-dashed border-gray-400 my-2.5"></div>
-
-                                {/* Footer Text & Optional QR Code */}
-                                <div className="text-center text-[11px] font-bold text-gray-800 pt-1 space-y-3">
-                                    {receiptTemplate.footerText && (
-                                        <div className="whitespace-pre-line">{receiptTemplate.footerText}</div>
-                                    )}
-                                    {qrCodeDataUrl && (
-                                        <div className="flex flex-col items-center justify-center pt-1">
-                                            <img
-                                                src={qrCodeDataUrl}
-                                                alt="Scan to Visit"
-                                                className="w-24 h-24 object-contain mx-auto"
-                                            />
-                                            <span className="text-[9px] font-bold tracking-[0.18em] text-gray-600 uppercase mt-1">
-                                                SCAN TO VISIT
-                                            </span>
-                                        </div>
-                                    )}
+                                <div className="flex justify-between text-[10.5px] font-bold text-gray-600">
+                                    <span>USD Equiv. (1$={khrFormatter.format(rate)}៛)</span>
+                                    <span>${(grandTotal / rate).toFixed(2)}</span>
                                 </div>
                             </div>
-                            <div style={sawtoothBottomStyle}></div>
+
+                            <div className="border-b border-dashed border-gray-400 my-2"></div>
+
+                            {/* Payment Details */}
+                            <div className="text-center space-y-1 py-0.5">
+                                <div className="font-black text-[12px] tracking-wider uppercase text-black">
+                                    PAID BY: {breakdown.isSplit ? 'SPLIT (CASH + KHQR)' : breakdown.isBank ? 'BANK (KHQR)' : 'CASH'}
+                                </div>
+                                {breakdown.isSplit && (
+                                    <div className="text-[10.5px] font-bold text-gray-800 space-y-0.5">
+                                        <div className="flex justify-between">
+                                            <span>Cash Portion:</span>
+                                            <span>{khrFormatter.format(breakdown.cashAmount)} ៛</span>
+                                        </div>
+                                        <div className="flex justify-between">
+                                            <span>Bank (KHQR):</span>
+                                            <span>{khrFormatter.format(breakdown.khqrAmount)} ៛</span>
+                                        </div>
+                                    </div>
+                                )}
+                                {breakdown.isCash && (
+                                    <div className="text-[10.5px] font-bold text-gray-700 space-y-0.5">
+                                        <div className="flex justify-between">
+                                            <span>Tendered:</span>
+                                            <span>{khrFormatter.format(saleData.amountTendered || grandTotal)} ៛</span>
+                                        </div>
+                                        {Number(saleData.changeDue) > 0 && (
+                                            <div className="flex justify-between">
+                                                <span>Change:</span>
+                                                <span>{khrFormatter.format(saleData.changeDue)} ៛</span>
+                                            </div>
+                                        )}
+                                    </div>
+                                )}
+                                {(saleData.abaApv || saleData.abaTrxId) && (
+                                    <div className="text-[10px] font-mono text-gray-700 pt-0.5">
+                                        {saleData.abaApv ? `APV: ${saleData.abaApv}` : ''}
+                                        {saleData.abaApv && saleData.abaTrxId ? ' | ' : ''}
+                                        {saleData.abaTrxId ? `Trx: ${saleData.abaTrxId}` : ''}
+                                    </div>
+                                )}
+                            </div>
+
+                            {(tpl.showInvoiceNumber || tpl.showCustomerDetails || tpl.showDateTime) && (
+                                <>
+                                    <div className="border-b border-dashed border-gray-400 my-2"></div>
+                                    <div className="space-y-0.5 text-[11px] font-bold text-gray-800">
+                                        {tpl.showInvoiceNumber && (
+                                            <div className="flex justify-between">
+                                                <span>Inv:</span>
+                                                <span className="font-mono">{saleData.receiptNo || '-'}</span>
+                                            </div>
+                                        )}
+                                        {tpl.showCustomerDetails && (
+                                            <div className="flex justify-between">
+                                                <span>Cust:</span>
+                                                <span>{saleData.customerName || 'Walk-in'}</span>
+                                            </div>
+                                        )}
+                                        {tpl.showDateTime && (
+                                            <div className="flex justify-between">
+                                                <span>Date:</span>
+                                                <span className="font-mono text-right">{safeFormatDateTime(saleData.timestamp || saleData.createdAt)}</span>
+                                            </div>
+                                        )}
+                                        {tpl.showCustomerDetails && saleData.customerId && (
+                                            <div className="flex justify-between text-amber-700">
+                                                <span>Points Balance:</span>
+                                                <span>{khrFormatter.format(saleData.customerPointsAfter || 0)} Pts</span>
+                                            </div>
+                                        )}
+                                    </div>
+                                </>
+                            )}
+
+                            <div className="border-b border-dashed border-gray-400 my-2"></div>
+
+                            {/* Footer & QR */}
+                            <div className="text-center text-[11px] font-bold text-gray-800 pt-1 space-y-2.5">
+                                {tpl.footerText && <div className="whitespace-pre-line">{tpl.footerText}</div>}
+                                {qrDataUrl && (
+                                    <div className="flex flex-col items-center justify-center pt-1">
+                                        <img src={qrDataUrl} alt="Receipt QR" className="w-24 h-24 object-contain mx-auto" />
+                                        <span className="text-[9px] font-bold tracking-widest text-gray-600 uppercase mt-1">SCAN TO VISIT</span>
+                                    </div>
+                                )}
+                            </div>
                         </div>
                     </div>
-
-                    <div className="p-4 border-t border-slate-700 bg-slate-900/60 grid grid-cols-3 gap-2.5">
-                        <button
-                            type="button"
-                            onClick={handlePrint}
-                            disabled={isPrinting || isSavingImage}
-                            className="bg-slate-700 text-white font-bold py-2.5 px-2 rounded-xl hover:bg-slate-600 flex items-center justify-center gap-1.5 transition border border-slate-600 text-xs sm:text-sm disabled:opacity-50"
-                        >
-                            {isPrinting ? <div className="loader w-4 h-4"></div> : <i className="fas fa-print"></i>}
-                            <span>Print</span>
-                        </button>
-                        <button
-                            type="button"
-                            onClick={handleSavePng}
-                            disabled={isSavingImage || isPrinting}
-                            className="bg-emerald-600 text-white font-bold py-2.5 px-2 rounded-xl hover:bg-emerald-500 flex items-center justify-center gap-1.5 transition shadow-lg shadow-emerald-600/25 text-xs sm:text-sm disabled:opacity-50"
-                            title="Save Receipt as PNG Image (Without Invoice Number)"
-                        >
-                            {isSavingImage ? <div className="loader w-4 h-4"></div> : <i className="fas fa-image"></i>}
-                            <span>Save PNG</span>
-                        </button>
-                        <button
-                            type="button"
-                            onClick={onClose}
-                            className="bg-blue-600 text-white font-bold py-2.5 px-2 rounded-xl hover:bg-blue-500 transition shadow-lg shadow-blue-600/30 text-xs sm:text-sm"
-                        >
-                            Done
-                        </button>
-                    </div>
-                </div>
-            </div>
+                </ModalBody>
+                <ModalFooter>
+                    <button
+                        type="button"
+                        onClick={handleSavePng}
+                        disabled={isSavingPng}
+                        className="bg-slate-700 hover:bg-slate-600 text-white font-bold py-2.5 px-4 rounded-xl text-xs flex items-center justify-center gap-1.5 transition"
+                    >
+                        <i className={`fas ${isSavingPng ? 'fa-spinner fa-spin' : 'fa-image'}`}></i>
+                        <span>Save PNG</span>
+                    </button>
+                    <button
+                        type="button"
+                        onClick={handlePrintThermal}
+                        className="bg-blue-600 hover:bg-blue-500 text-white font-bold py-2.5 px-5 rounded-xl text-xs flex items-center justify-center gap-1.5 shadow-lg transition"
+                    >
+                        <i className="fas fa-print"></i>
+                        <span>Print Receipt</span>
+                    </button>
+                    <button
+                        type="button"
+                        onClick={onClose}
+                        className="bg-emerald-600 hover:bg-emerald-500 text-white font-bold py-2.5 px-5 rounded-xl text-xs transition"
+                    >
+                        Done
+                    </button>
+                </ModalFooter>
+            </Modal>
         );
     };
 
-    // --- PHASE 3: Sales History & Void Logic (Reuses shared todaySales state from POSTerminal) ---
-    const SalesHistoryModal = ({ shopId, sales = [], loading = false, onClose, onReprint, userProfile, onSaleVoided }) => {
+    // --- PHASE 3: Sales History & Partial/Full Void Logic (Reuses shared todaySales state from POSTerminal) ---
+    const SalesHistoryModal = ({ shopId, sales = [], loading = false, currentShift = null, onClose, onReprint, userProfile, onSaleVoided }) => {
+        const { customers } = useData();
         const [voidingId, setVoidingId] = useState(null);
-        const [expandedSaleId, setExpandedSaleId] = useState(null); // New state for row expansion
+        const [expandedSaleId, setExpandedSaleId] = useState(null);
         const [saleToVoid, setSaleToVoid] = useState(null);
-        const [voidReason, setVoidReason] = useState(''); // NEW: Require a reason for voiding
+        const [voidMode, setVoidMode] = useState('full'); // 'full' | 'partial'
+        const [voidQtyMap, setVoidQtyMap] = useState({}); // { [itemIndex]: number }
+        const [voidReason, setVoidReason] = useState('');
         const [errorModal, setErrorModal] = useState({ show: false, message: '' });
+
+        // Search (Invoice Number, Customer Name/Phone) & Shift Name Filter State
+        const [searchTerm, setSearchTerm] = useState('');
+        const [shiftFilter, setShiftFilter] = useState('ALL');
+        const [shiftNameMap, setShiftNameMap] = useState(() => {
+            const init = {};
+            if (currentShift?.id && currentShift?.shiftName) {
+                init[currentShift.id] = currentShift.shiftName;
+            }
+            try {
+                const cached = JSON.parse(localStorage.getItem('solaris_shifts_report_cache_v1') || '[]');
+                if (Array.isArray(cached)) {
+                    cached.forEach(sh => {
+                        if (sh?.id && sh?.shiftName) init[sh.id] = sh.shiftName;
+                    });
+                }
+            } catch (e) {}
+            return init;
+        });
+
+        // Resolve customer directory by ID for phone number lookup on legacy sales
+        const customerMap = useMemo(() => {
+            const map = new Map();
+            (customers || []).forEach(c => {
+                if (c?.id) map.set(c.id, c);
+            });
+            return map;
+        }, [customers]);
+
+        // Keep active shift name synced & backfill today's shifts if any sale is missing shiftName
+        useEffect(() => {
+            if (currentShift?.id && currentShift?.shiftName) {
+                setShiftNameMap(prev => (prev[currentShift.id] === currentShift.shiftName ? prev : { ...prev, [currentShift.id]: currentShift.shiftName }));
+            }
+        }, [currentShift?.id, currentShift?.shiftName]);
+
+        useEffect(() => {
+            const missingShiftIds = Array.from(new Set(
+                (sales || [])
+                    .filter(s => s?.shiftId && !s?.shiftName && !shiftNameMap[s.shiftId])
+                    .map(s => s.shiftId)
+            ));
+            if (missingShiftIds.length === 0 || !shopId || window.SolarisPayWayVerifier?.isQuotaExceeded) return;
+
+            const startOfToday = new Date();
+            startOfToday.setHours(0, 0, 0, 0);
+
+            db.collection('shifts')
+                .where('startTime', '>=', startOfToday)
+                .get()
+                .then(snap => {
+                    const nextEntries = {};
+                    snap.docs.forEach(d => {
+                        const data = d.data() || {};
+                        if (data.shiftName) nextEntries[d.id] = data.shiftName;
+                    });
+                    if (Object.keys(nextEntries).length > 0) {
+                        setShiftNameMap(prev => ({ ...prev, ...nextEntries }));
+                    }
+                })
+                .catch(() => {});
+        }, [sales, shopId]);
+
+        const resolveSaleMeta = useCallback((sale) => {
+            const cust = sale?.customerId ? customerMap.get(sale.customerId) : null;
+            const customerName = sale?.customerName || cust?.name || 'Walk-in';
+            const customerPhone = sale?.customerPhone || cust?.phone || '';
+            const shiftName = sale?.shiftName || (sale?.shiftId ? shiftNameMap[sale.shiftId] : '') || '';
+            return { customerName, customerPhone, shiftName };
+        }, [customerMap, shiftNameMap]);
+
+        const availableShiftNames = useMemo(() => {
+            const set = new Set();
+            (sales || []).forEach(s => {
+                const { shiftName } = resolveSaleMeta(s);
+                if (shiftName) set.add(shiftName.trim());
+            });
+            if (currentShift?.shiftName) set.add(currentShift.shiftName.trim());
+            return Array.from(set).sort();
+        }, [sales, resolveSaleMeta, currentShift?.shiftName]);
+
+        const filteredSales = useMemo(() => {
+            const q = searchTerm.trim().toLowerCase();
+            return (sales || []).filter(sale => {
+                const { customerName, customerPhone, shiftName } = resolveSaleMeta(sale);
+                if (shiftFilter !== 'ALL') {
+                    if (shiftFilter === 'UNASSIGNED') {
+                        if (shiftName) return false;
+                    } else if (shiftName.trim().toLowerCase() !== shiftFilter.toLowerCase()) {
+                        return false;
+                    }
+                }
+                if (!q) return true;
+                const inv = String(sale.receiptNo || '').toLowerCase();
+                const cName = String(customerName || '').toLowerCase();
+                const cPhone = String(customerPhone || '').toLowerCase();
+                const sName = String(shiftName || '').toLowerCase();
+                return inv.includes(q) || cName.includes(q) || cPhone.includes(q) || sName.includes(q);
+            });
+        }, [sales, searchTerm, shiftFilter, resolveSaleMeta]);
+
+        const quickVoidReasons = [
+            'Customer changed mind',
+            'Wrong item scanned',
+            'Damaged / defective',
+            'Duplicate entry'
+        ];
 
         const toggleExpand = (saleId) => {
             setExpandedSaleId(prev => prev === saleId ? null : saleId);
         };
 
+        // Open Void Modal in Full Bill mode or pre-selected Partial Item mode
+        const openVoidModal = (sale, preselectedItemIdx = null) => {
+            if (!sale || sale.status === 'void') return;
+            const items = Array.isArray(sale.items) ? sale.items : [];
+            const initMap = {};
+
+            if (preselectedItemIdx !== null && items[preselectedItemIdx]) {
+                items.forEach((_, idx) => { initMap[idx] = idx === preselectedItemIdx ? 1 : 0; });
+                setVoidMode('partial');
+            } else {
+                items.forEach((it, idx) => { initMap[idx] = Math.max(1, parseInt(it.quantity, 10) || 1); });
+                setVoidMode('full');
+            }
+
+            setVoidQtyMap(initMap);
+            setVoidReason('');
+            setSaleToVoid(sale);
+        };
+
+        const closeVoidModal = () => {
+            setSaleToVoid(null);
+            setVoidQtyMap({});
+            setVoidReason('');
+            setVoidMode('full');
+        };
+
+        const handleSwitchVoidMode = (nextMode) => {
+            setVoidMode(nextMode);
+            if (!saleToVoid) return;
+            const items = Array.isArray(saleToVoid.items) ? saleToVoid.items : [];
+            const nextMap = {};
+            if (nextMode === 'full') {
+                items.forEach((it, idx) => { nextMap[idx] = Math.max(1, parseInt(it.quantity, 10) || 1); });
+            } else {
+                items.forEach((_, idx) => { nextMap[idx] = 0; });
+            }
+            setVoidQtyMap(nextMap);
+        };
+
+        const setItemVoidQty = (idx, maxQty, nextQty) => {
+            const clamped = Math.max(0, Math.min(maxQty, parseInt(nextQty, 10) || 0));
+            setVoidQtyMap(prev => ({ ...prev, [idx]: clamped }));
+        };
+
+        // Live preview of selected void items, refund impact, and full-vs-partial determination
+        const voidPreview = useMemo(() => {
+            if (!saleToVoid) {
+                return {
+                    selections: [],
+                    totalVoidQty: 0,
+                    isEffectiveFullVoid: false,
+                    refundAmount: 0,
+                    remainingItems: [],
+                    newSubtotal: 0,
+                    newDiscount: 0,
+                    newGrandTotal: 0,
+                    newTotalCost: 0
+                };
+            }
+
+            const items = Array.isArray(saleToVoid.items) ? saleToVoid.items : [];
+            const selections = [];
+            const remainingItems = [];
+            let totalVoidQty = 0;
+
+            items.forEach((item, idx) => {
+                const origQty = Math.max(0, parseInt(item.quantity, 10) || 0);
+                const selectedQty = voidMode === 'full'
+                    ? origQty
+                    : Math.max(0, Math.min(origQty, parseInt(voidQtyMap[idx], 10) || 0));
+
+                if (selectedQty > 0) {
+                    selections.push({ idx, item, voidQty: selectedQty, origQty });
+                    totalVoidQty += selectedQty;
+                }
+                const remQty = origQty - selectedQty;
+                if (remQty > 0) {
+                    remainingItems.push({ ...item, quantity: remQty });
+                }
+            });
+
+            const isEffectiveFullVoid = items.length > 0 && remainingItems.length === 0;
+            const origGrandTotal = Number(saleToVoid.grandTotal) || 0;
+
+            if (isEffectiveFullVoid) {
+                return {
+                    selections,
+                    totalVoidQty,
+                    isEffectiveFullVoid: true,
+                    refundAmount: origGrandTotal,
+                    remainingItems: [],
+                    newSubtotal: 0,
+                    newDiscount: 0,
+                    newGrandTotal: 0,
+                    newTotalCost: 0
+                };
+            }
+
+            const newSubtotal = remainingItems.reduce((sum, it) => sum + ((Number(it.price) || 0) * (Number(it.quantity) || 0)), 0);
+            const newTotalCost = remainingItems.reduce((sum, it) => sum + ((Number(it.cost) || 0) * (Number(it.quantity) || 0)), 0);
+            const origDiscount = Number(saleToVoid.discount) || (Number(saleToVoid.manualDiscount || 0) + Number(saleToVoid.redemptionAmount || 0));
+            const manualPct = Number(saleToVoid.manualDiscountPct) || 0;
+            const hasRedemption = (Number(saleToVoid.redemptionAmount) || 0) > 0;
+
+            let newDiscount = 0;
+            if (manualPct > 0 && !hasRedemption) {
+                newDiscount = Math.min(newSubtotal, Math.round(newSubtotal * (manualPct / 100)));
+            } else {
+                newDiscount = Math.min(newSubtotal, origDiscount);
+            }
+
+            const newGrandTotal = Math.max(0, newSubtotal - newDiscount);
+            const refundAmount = Math.max(0, origGrandTotal - newGrandTotal);
+
+            return {
+                selections,
+                totalVoidQty,
+                isEffectiveFullVoid: false,
+                refundAmount,
+                remainingItems,
+                newSubtotal,
+                newDiscount,
+                newGrandTotal,
+                newTotalCost
+            };
+        }, [saleToVoid, voidMode, voidQtyMap]);
+
         const executeVoid = async () => {
             if (!saleToVoid) return;
+            if (voidPreview.selections.length === 0) {
+                setErrorModal({ show: true, message: "Please select at least one item and quantity to void." });
+                return;
+            }
             if (!voidReason.trim()) {
                 setErrorModal({ show: true, message: "Please provide a reason for voiding." });
                 return;
             }
-            
+
             const sale = saleToVoid;
             const reason = voidReason.trim();
-            
-            setSaleToVoid(null);
-            setVoidReason('');
+            const preview = voidPreview;
+            const nowIso = new Date().toISOString();
+            const performedBy = userProfile?.name || 'Unknown';
+            const targetShopId = sale.shopId || shopId;
+
+            closeVoidModal();
             setVoidingId(sale.id);
 
             try {
                 const batch = db.batch();
-                
-                // 1. Update Sale Status
                 const saleRef = db.collection('sales').doc(sale.id);
-                batch.set(saleRef, { 
-                    status: 'void', 
-                    voidedAt: firebase.firestore.FieldValue.serverTimestamp(),
-                    voidedBy: userProfile?.name || 'Unknown',
-                    voidReason: reason
-                }, { merge: true });
+                const origBreakdown = getSalePaymentBreakdown(sale);
 
-                // 2. Restore Stock (merge-safe so missing stockByShop maps never abort the void batch)
-                const targetShopId = sale.shopId || shopId;
-                sale.items.forEach(item => {
-                    if (!item.productId) return;
-                    const productRef = db.collection('products').doc(item.productId);
-                    batch.set(productRef, {
-                        stockByShop: {
-                            [targetShopId]: firebase.firestore.FieldValue.increment(item.quantity)
-                        },
+                if (preview.isEffectiveFullVoid) {
+                    // --- FULL BILL VOID ---
+                    batch.set(saleRef, {
+                        status: 'void',
+                        voidedAt: firebase.firestore.FieldValue.serverTimestamp(),
+                        voidedBy: performedBy,
+                        voidReason: reason
+                    }, { merge: true });
+
+                    // Restore stock & log movements for all items
+                    (sale.items || []).forEach(item => {
+                        const qty = Math.max(0, parseInt(item.quantity, 10) || 0);
+                        if (!item.productId || qty <= 0) return;
+                        const productRef = db.collection('products').doc(item.productId);
+                        batch.set(productRef, {
+                            stockByShop: {
+                                [targetShopId]: firebase.firestore.FieldValue.increment(qty)
+                            },
+                            updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+                        }, { merge: true });
+                        if (window.SolarisSmartProductEngine) {
+                            window.SolarisSmartProductEngine.applyLocalStockDelta(item.productId, targetShopId, qty);
+                        }
+
+                        const moveRef = db.collection("productMovement").doc();
+                        batch.set(moveRef, {
+                            productId: item.productId,
+                            productCode: item.code || '',
+                            productName: item.name || '',
+                            type: 'Void/Return',
+                            quantityChange: qty,
+                            from: 'Customer',
+                            to: sale.shopName || 'Shop',
+                            referenceNo: `${sale.receiptNo} (VOID)`,
+                            note: `Void Reason: ${reason}`,
+                            performedBy,
+                            timestamp: firebase.firestore.FieldValue.serverTimestamp()
+                        });
+                    });
+
+                    // Reverse Customer Points & Redemptions
+                    if (sale.customerId) {
+                        const pointsEarnedToRevert = Number(sale.pointsEarned) || 0;
+                        const pointsRedeemedToRestore = Number(sale.pointsRedeemed ?? sale.redemptionAmount) || 0;
+                        const netPointsReversal = pointsRedeemedToRestore - pointsEarnedToRevert;
+
+                        const custRef = db.collection("customers").doc(sale.customerId);
+                        const custUpdate = {
+                            totalSpent: firebase.firestore.FieldValue.increment(-(Number(sale.grandTotal) || 0)),
+                            visitCount: firebase.firestore.FieldValue.increment(-1)
+                        };
+                        if (netPointsReversal !== 0) {
+                            custUpdate.points = firebase.firestore.FieldValue.increment(netPointsReversal);
+                        }
+                        batch.set(custRef, custUpdate, { merge: true });
+                    }
+
+                    // Reverse Shift Totals
+                    if (sale.shiftId) {
+                        const shiftRef = db.collection("shifts").doc(sale.shiftId);
+                        const shiftUpdate = {
+                            totalSales: firebase.firestore.FieldValue.increment(-origBreakdown.totalAmount),
+                            transactionCount: firebase.firestore.FieldValue.increment(-1)
+                        };
+                        if (origBreakdown.cashAmount > 0) {
+                            shiftUpdate.totalCashSales = firebase.firestore.FieldValue.increment(-origBreakdown.cashAmount);
+                        }
+                        if (origBreakdown.khqrAmount > 0) {
+                            shiftUpdate.totalKHQRSales = firebase.firestore.FieldValue.increment(-origBreakdown.khqrAmount);
+                        }
+                        batch.set(shiftRef, shiftUpdate, { merge: true });
+                    }
+
+                    // Sync Local Sales Ledger & Parent State immediately (0ms)
+                    if (window.SolarisLocalSalesStore) {
+                        window.SolarisLocalSalesStore.markSaleVoid(sale.id, {
+                            voidedAt: nowIso,
+                            voidedBy: performedBy,
+                            voidReason: reason
+                        });
+                    }
+                    if (typeof onSaleVoided === 'function') {
+                        onSaleVoided({
+                            isPartial: false,
+                            updatedSale: { ...sale, status: 'void', voidedAt: nowIso, voidedBy: performedBy, voidReason: reason },
+                            shiftDelta: {
+                                totalAmount: origBreakdown.totalAmount,
+                                cashAmount: origBreakdown.cashAmount,
+                                khqrAmount: origBreakdown.khqrAmount,
+                                txDelta: 1
+                            }
+                        });
+                    }
+                } else {
+                    // --- PARTIAL ITEM(S) VOID ---
+                    const refundAmount = preview.refundAmount;
+                    let cashDelta = 0;
+                    let khqrDelta = 0;
+                    let newSplitCash = origBreakdown.cashAmount;
+                    let newSplitKhqr = origBreakdown.khqrAmount;
+
+                    if (origBreakdown.isSplit) {
+                        // Refund cash drawer portion first, then KHQR remainder
+                        cashDelta = Math.min(origBreakdown.cashAmount, refundAmount);
+                        khqrDelta = Math.max(0, refundAmount - cashDelta);
+                        newSplitCash = Math.max(0, origBreakdown.cashAmount - cashDelta);
+                        newSplitKhqr = Math.max(0, origBreakdown.khqrAmount - khqrDelta);
+                    } else if (origBreakdown.isBank) {
+                        khqrDelta = refundAmount;
+                        newSplitCash = 0;
+                        newSplitKhqr = preview.newGrandTotal;
+                    } else {
+                        cashDelta = refundAmount;
+                        newSplitCash = preview.newGrandTotal;
+                        newSplitKhqr = 0;
+                    }
+
+                    const newVoidEntries = preview.selections.map(({ item, voidQty }) => ({
+                        productId: item.productId || '',
+                        code: item.code || '',
+                        name: item.name || '',
+                        price: Number(item.price) || 0,
+                        cost: Number(item.cost) || 0,
+                        quantity: voidQty,
+                        amount: (Number(item.price) || 0) * voidQty,
+                        reason,
+                        voidedBy: performedBy,
+                        voidedAt: nowIso
+                    }));
+
+                    const combinedVoidedItems = [...(Array.isArray(sale.voidedItems) ? sale.voidedItems : []), ...newVoidEntries];
+
+                    // Proportional points reversal for partial void
+                    let pointsToRevert = 0;
+                    const origPointsEarned = Number(sale.pointsEarned) || 0;
+                    const origGrand = Number(sale.grandTotal) || 0;
+                    if (sale.customerId && origPointsEarned > 0 && origGrand > 0 && refundAmount > 0) {
+                        pointsToRevert = Math.min(origPointsEarned, Math.floor(origPointsEarned * (refundAmount / origGrand)));
+                    }
+
+                    const partialUpdateFields = {
+                        items: preview.remainingItems,
+                        subtotal: preview.newSubtotal,
+                        discount: preview.newDiscount,
+                        grandTotal: preview.newGrandTotal,
+                        totalCost: preview.newTotalCost,
+                        splitCashAmount: newSplitCash,
+                        splitKhqrAmount: newSplitKhqr,
+                        pointsEarned: Math.max(0, origPointsEarned - pointsToRevert),
+                        hasPartialVoid: true,
+                        voidedItems: combinedVoidedItems,
+                        lastVoidedBy: performedBy,
+                        lastVoidReason: reason
+                    };
+
+                    // 1. Update Sale Document
+                    batch.set(saleRef, {
+                        ...partialUpdateFields,
+                        lastVoidedAt: firebase.firestore.FieldValue.serverTimestamp(),
                         updatedAt: firebase.firestore.FieldValue.serverTimestamp()
                     }, { merge: true });
-                    if (window.SolarisSmartProductEngine) {
-                        window.SolarisSmartProductEngine.applyLocalStockDelta(item.productId, targetShopId, item.quantity);
-                    }
 
-                    // 3. Log Negative Movement (Return)
-                    const moveRef = db.collection("productMovement").doc();
-                    batch.set(moveRef, {
-                        productId: item.productId,
-                        productCode: item.code,
-                        productName: item.name,
-                        type: 'Void/Return',
-                        quantityChange: item.quantity,
-                        from: 'Customer',
-                        to: sale.shopName || 'Shop',
-                        referenceNo: `${sale.receiptNo} (VOID)`,
-                        note: `Void Reason: ${reason}`,
-                        performedBy: userProfile?.name || 'Unknown',
-                        timestamp: firebase.firestore.FieldValue.serverTimestamp()
+                    // 2. Restore Stock & Log Movement for Voided Items Only
+                    preview.selections.forEach(({ item, voidQty }) => {
+                        if (!item.productId || voidQty <= 0) return;
+                        const productRef = db.collection('products').doc(item.productId);
+                        batch.set(productRef, {
+                            stockByShop: {
+                                [targetShopId]: firebase.firestore.FieldValue.increment(voidQty)
+                            },
+                            updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+                        }, { merge: true });
+                        if (window.SolarisSmartProductEngine) {
+                            window.SolarisSmartProductEngine.applyLocalStockDelta(item.productId, targetShopId, voidQty);
+                        }
+
+                        const moveRef = db.collection("productMovement").doc();
+                        batch.set(moveRef, {
+                            productId: item.productId,
+                            productCode: item.code || '',
+                            productName: item.name || '',
+                            type: 'Void/Return',
+                            quantityChange: voidQty,
+                            from: 'Customer',
+                            to: sale.shopName || 'Shop',
+                            referenceNo: `${sale.receiptNo} (PARTIAL VOID)`,
+                            note: `Partial Void (${voidQty}x ${item.name}): ${reason}`,
+                            performedBy,
+                            timestamp: firebase.firestore.FieldValue.serverTimestamp()
+                        });
                     });
-                });
 
-                // 4. Reverse Customer Points & Redemptions (if applicable)
-                if (sale.customerId) {
-                    const pointsEarnedToRevert = sale.pointsEarned || 0;
-                    const pointsRedeemedToRestore = sale.pointsRedeemed ?? sale.redemptionAmount ?? 0;
-                    const netPointsReversal = pointsRedeemedToRestore - pointsEarnedToRevert;
-                    
-                    const custRef = db.collection("customers").doc(sale.customerId);
-                    const custUpdate = {
-                        totalSpent: firebase.firestore.FieldValue.increment(-sale.grandTotal),
-                        visitCount: firebase.firestore.FieldValue.increment(-1)
+                    // 3. Adjust Customer Total Spent & Earned Points (keep visitCount intact)
+                    if (sale.customerId && (refundAmount > 0 || pointsToRevert > 0)) {
+                        const custRef = db.collection("customers").doc(sale.customerId);
+                        const custUpdate = {
+                            totalSpent: firebase.firestore.FieldValue.increment(-refundAmount)
+                        };
+                        if (pointsToRevert > 0) {
+                            custUpdate.points = firebase.firestore.FieldValue.increment(-pointsToRevert);
+                        }
+                        batch.set(custRef, custUpdate, { merge: true });
+                    }
+
+                    // 4. Adjust Shift Totals (keep transactionCount intact since receipt remains active)
+                    if (sale.shiftId && refundAmount > 0) {
+                        const shiftRef = db.collection("shifts").doc(sale.shiftId);
+                        const shiftUpdate = {
+                            totalSales: firebase.firestore.FieldValue.increment(-refundAmount)
+                        };
+                        if (cashDelta > 0) {
+                            shiftUpdate.totalCashSales = firebase.firestore.FieldValue.increment(-cashDelta);
+                        }
+                        if (khqrDelta > 0) {
+                            shiftUpdate.totalKHQRSales = firebase.firestore.FieldValue.increment(-khqrDelta);
+                        }
+                        batch.set(shiftRef, shiftUpdate, { merge: true });
+                    }
+
+                    // 5. Sync Local Sales Ledger & Parent State immediately (0ms)
+                    const updatedSaleLocal = {
+                        ...sale,
+                        ...partialUpdateFields,
+                        lastVoidedAt: nowIso
                     };
-
-                    if (netPointsReversal !== 0) {
-                        custUpdate.points = firebase.firestore.FieldValue.increment(netPointsReversal);
+                    if (window.SolarisLocalSalesStore) {
+                        window.SolarisLocalSalesStore.recordSale(updatedSaleLocal);
                     }
-
-                    batch.set(custRef, custUpdate, { merge: true });
-                }
-
-                // 5. Reverse Shift Totals (if shiftId is recorded on the sale)
-                if (sale.shiftId) {
-                    const shiftRef = db.collection("shifts").doc(sale.shiftId);
-                    const breakdown = getSalePaymentBreakdown(sale);
-                    const grandTotal = breakdown.totalAmount;
-
-                    const shiftUpdate = {
-                        totalSales: firebase.firestore.FieldValue.increment(-grandTotal),
-                        transactionCount: firebase.firestore.FieldValue.increment(-1)
-                    };
-
-                    if (breakdown.cashAmount > 0) {
-                        shiftUpdate.totalCashSales = firebase.firestore.FieldValue.increment(-breakdown.cashAmount);
+                    if (typeof onSaleVoided === 'function') {
+                        onSaleVoided({
+                            isPartial: true,
+                            updatedSale: updatedSaleLocal,
+                            shiftDelta: {
+                                totalAmount: refundAmount,
+                                cashAmount: cashDelta,
+                                khqrAmount: khqrDelta,
+                                txDelta: 0
+                            }
+                        });
                     }
-                    if (breakdown.khqrAmount > 0) {
-                        shiftUpdate.totalKHQRSales = firebase.firestore.FieldValue.increment(-breakdown.khqrAmount);
-                    }
-
-                    batch.set(shiftRef, shiftUpdate, { merge: true });
-                }
-
-                // Immediately mark void in local sales store & parent shift state so Close Shift & Sale Report update in 0ms
-                if (window.SolarisLocalSalesStore) {
-                    window.SolarisLocalSalesStore.markSaleVoid(sale.id, {
-                        voidedAt: new Date().toISOString(),
-                        voidedBy: userProfile?.name || 'Unknown',
-                        voidReason: reason
-                    });
-                }
-                if (typeof onSaleVoided === 'function') {
-                    onSaleVoided(sale);
                 }
 
                 await batch.commit();
             } catch (err) {
                 console.error(err);
-                setErrorModal({ show: true, message: "Failed to void sale. Please try again." });
+                setErrorModal({ show: true, message: "Failed to void transaction. Please try again." });
             } finally {
                 setVoidingId(null);
             }
         };
 
         return (
-            <Modal show={true} onClose={onClose} maxWidth="max-w-4xl">
+            <Modal show={true} onClose={onClose} maxWidth="max-w-5xl">
                 {saleToVoid && (
-                    <Modal show={true} onClose={() => { setSaleToVoid(null); setVoidReason(''); }} maxWidth="max-w-md">
-                        <ModalHeader title="Void Transaction" onClose={() => { setSaleToVoid(null); setVoidReason(''); }} />
+                    <Modal show={true} onClose={closeVoidModal} maxWidth="max-w-xl">
+                        <ModalHeader title={`Void Receipt: ${saleToVoid.receiptNo}`} onClose={closeVoidModal} />
                         <ModalBody>
                             <div className="space-y-4">
-                                <p className="text-slate-300 text-sm">
-                                    Are you sure you want to VOID receipt <strong className="text-white">{saleToVoid.receiptNo}</strong>? This will restore stock and reverse shift totals.
-                                </p>
-                                <div>
-                                    <label className="block text-sm font-medium text-slate-300 mb-1">Reason for Voiding <span className="text-red-400">*</span></label>
-                                    <input 
-                                        type="text" 
-                                        value={voidReason} 
-                                        onChange={e => setVoidReason(e.target.value)} 
-                                        className="w-full bg-slate-700 text-white px-3 py-2 rounded-lg border border-slate-600 focus:border-red-500 outline-none" 
+                                {/* Mode Selector: Void Entire Bill vs. Void Specific Items */}
+                                <div className="grid grid-cols-2 gap-2 bg-slate-900/80 p-1.5 rounded-xl border border-slate-700">
+                                    <button
+                                        type="button"
+                                        onClick={() => handleSwitchVoidMode('partial')}
+                                        className={`py-2 px-3 rounded-lg text-xs font-black flex items-center justify-center gap-1.5 transition ${
+                                            voidMode === 'partial'
+                                                ? 'bg-amber-500 text-slate-950 shadow'
+                                                : 'text-slate-400 hover:text-white'
+                                        }`}
+                                    >
+                                        <i className="fas fa-list-check"></i>
+                                        <span>Void Specific Items</span>
+                                    </button>
+                                    <button
+                                        type="button"
+                                        onClick={() => handleSwitchVoidMode('full')}
+                                        className={`py-2 px-3 rounded-lg text-xs font-black flex items-center justify-center gap-1.5 transition ${
+                                            voidMode === 'full'
+                                                ? 'bg-red-600 text-white shadow'
+                                                : 'text-slate-400 hover:text-white'
+                                        }`}
+                                    >
+                                        <i className="fas fa-ban"></i>
+                                        <span>Void Entire Bill</span>
+                                    </button>
+                                </div>
+
+                                {/* Product Selection & Quantity Stepper List */}
+                                <div className="bg-slate-900/60 border border-slate-700 rounded-xl overflow-hidden">
+                                    <div className="px-3.5 py-2 bg-slate-900 border-b border-slate-700 flex items-center justify-between text-[11px] font-bold uppercase text-slate-400">
+                                        <span>Sold Products ({saleToVoid.items?.length || 0})</span>
+                                        <span>{voidMode === 'full' ? 'All Qty Selected' : 'Select Qty to Void'}</span>
+                                    </div>
+                                    <div className="max-h-56 overflow-y-auto divide-y divide-slate-800">
+                                        {(saleToVoid.items || []).map((item, idx) => {
+                                            const origQty = Math.max(1, parseInt(item.quantity, 10) || 1);
+                                            const selectedQty = voidMode === 'full' ? origQty : (parseInt(voidQtyMap[idx], 10) || 0);
+                                            const isSelected = selectedQty > 0;
+                                            const voidLineAmt = selectedQty * (Number(item.price) || 0);
+
+                                            return (
+                                                <div
+                                                    key={idx}
+                                                    className={`px-3.5 py-2.5 flex items-center justify-between gap-3 transition-colors ${
+                                                        isSelected ? 'bg-red-950/25' : 'hover:bg-slate-800/40'
+                                                    }`}
+                                                >
+                                                    <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                                                        {voidMode === 'partial' && (
+                                                            <input
+                                                                type="checkbox"
+                                                                checked={isSelected}
+                                                                onChange={(e) => setItemVoidQty(idx, origQty, e.target.checked ? origQty : 0)}
+                                                                className="w-4 h-4 rounded accent-red-500 cursor-pointer shrink-0"
+                                                            />
+                                                        )}
+                                                        <div className="min-w-0 flex-1">
+                                                            <div className={`text-xs sm:text-sm font-bold truncate ${isSelected ? 'text-rose-200' : 'text-slate-200'}`}>
+                                                                {item.name}
+                                                            </div>
+                                                            <div className="text-[11px] text-slate-400 font-mono">
+                                                                Sold: <strong className="text-slate-200">{origQty}x</strong> @ ៛{new Intl.NumberFormat('en-US').format(item.price || 0)}
+                                                            </div>
+                                                        </div>
+                                                    </div>
+
+                                                    {voidMode === 'partial' ? (
+                                                        <div className="flex items-center gap-2 shrink-0">
+                                                            <div className="flex items-center gap-1">
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={() => setItemVoidQty(idx, origQty, selectedQty - 1)}
+                                                                    disabled={selectedQty <= 0}
+                                                                    className="w-7 h-7 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-30 text-white border border-slate-600 flex items-center justify-center text-xs"
+                                                                >
+                                                                    <i className="fas fa-minus text-[10px]"></i>
+                                                                </button>
+                                                                <input
+                                                                    type="number"
+                                                                    min="0"
+                                                                    max={origQty}
+                                                                    value={selectedQty}
+                                                                    onChange={(e) => setItemVoidQty(idx, origQty, e.target.value)}
+                                                                    className="w-12 h-7 bg-slate-950 text-center font-mono text-xs font-black text-white rounded-lg border border-slate-600 outline-none focus:border-red-500"
+                                                                />
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={() => setItemVoidQty(idx, origQty, selectedQty + 1)}
+                                                                    disabled={selectedQty >= origQty}
+                                                                    className="w-7 h-7 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-30 text-white border border-slate-600 flex items-center justify-center text-xs"
+                                                                >
+                                                                    <i className="fas fa-plus text-[10px]"></i>
+                                                                </button>
+                                                            </div>
+                                                            <div className="w-20 text-right font-mono text-xs font-bold text-rose-400">
+                                                                {isSelected ? `-៛${new Intl.NumberFormat('en-US').format(voidLineAmt)}` : '—'}
+                                                            </div>
+                                                        </div>
+                                                    ) : (
+                                                        <div className="text-right font-mono text-xs font-bold text-rose-400 shrink-0">
+                                                            -{origQty}x • ៛{new Intl.NumberFormat('en-US').format(voidLineAmt)}
+                                                        </div>
+                                                    )}
+                                                </div>
+                                            );
+                                        })}
+                                    </div>
+                                </div>
+
+                                {/* Live Void Impact Summary */}
+                                <div className="grid grid-cols-2 gap-2.5 bg-slate-900/80 p-3 rounded-xl border border-slate-700 text-xs">
+                                    <div>
+                                        <span className="text-slate-400 block text-[10px] uppercase font-bold">Voiding Amount ({voidPreview.totalVoidQty} Qty)</span>
+                                        <span className="text-base font-black text-rose-400 font-mono">
+                                            -៛{new Intl.NumberFormat('en-US').format(voidPreview.refundAmount)}
+                                        </span>
+                                    </div>
+                                    <div className="text-right">
+                                        <span className="text-slate-400 block text-[10px] uppercase font-bold">
+                                            {voidPreview.isEffectiveFullVoid ? 'Receipt Status After' : 'Remaining Receipt Total'}
+                                        </span>
+                                        {voidPreview.isEffectiveFullVoid ? (
+                                            <span className="inline-block mt-0.5 px-2 py-0.5 rounded bg-red-500/20 text-red-300 border border-red-500/40 font-black uppercase text-[11px]">
+                                                ENTIRE BILL VOID
+                                            </span>
+                                        ) : (
+                                            <span className="text-base font-black text-emerald-400 font-mono">
+                                                ៛{new Intl.NumberFormat('en-US').format(voidPreview.newGrandTotal)}
+                                            </span>
+                                        )}
+                                    </div>
+                                </div>
+
+                                {/* Reason for Voiding + Quick Chips */}
+                                <div className="space-y-2">
+                                    <label className="block text-xs font-bold uppercase tracking-wider text-slate-300">
+                                        Reason for Voiding <span className="text-red-400">*</span>
+                                    </label>
+                                    <div className="flex flex-wrap gap-1.5">
+                                        {quickVoidReasons.map(r => (
+                                            <button
+                                                key={r}
+                                                type="button"
+                                                onClick={() => setVoidReason(r)}
+                                                className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition ${
+                                                    voidReason === r
+                                                        ? 'bg-red-600/30 border-red-400 text-red-200'
+                                                        : 'bg-slate-800 border-slate-700 text-slate-400 hover:text-white'
+                                                }`}
+                                            >
+                                                {r}
+                                            </button>
+                                        ))}
+                                    </div>
+                                    <input
+                                        type="text"
+                                        value={voidReason}
+                                        onChange={e => setVoidReason(e.target.value)}
+                                        className="w-full bg-slate-700 text-white px-3 py-2 rounded-lg border border-slate-600 focus:border-red-500 outline-none text-sm"
                                         placeholder="e.g. Customer changed mind, Wrong item..."
                                         autoFocus
                                     />
@@ -13853,8 +14327,18 @@
                             </div>
                         </ModalBody>
                         <ModalFooter>
-                            <button onClick={() => { setSaleToVoid(null); setVoidReason(''); }} className="bg-slate-600 text-white font-bold py-2 px-4 rounded-lg hover:bg-slate-500 transition">Cancel</button>
-                            <button onClick={executeVoid} disabled={!voidReason.trim()} className="bg-red-600 text-white font-bold py-2 px-6 rounded-lg hover:bg-red-700 disabled:opacity-50 transition">Confirm Void</button>
+                            <button type="button" onClick={closeVoidModal} className="bg-slate-600 text-white font-bold py-2 px-4 rounded-lg hover:bg-slate-500 transition">
+                                Cancel
+                            </button>
+                            <button
+                                type="button"
+                                onClick={executeVoid}
+                                disabled={!voidReason.trim() || voidPreview.selections.length === 0}
+                                className="bg-red-600 text-white font-bold py-2 px-6 rounded-lg hover:bg-red-700 disabled:opacity-50 transition flex items-center justify-center gap-2"
+                            >
+                                <i className="fas fa-ban"></i>
+                                <span>{voidPreview.isEffectiveFullVoid ? 'Confirm Full Void' : `Confirm Partial Void (${voidPreview.totalVoidQty} Qty)`}</span>
+                            </button>
                         </ModalFooter>
                     </Modal>
                 )}
@@ -13867,44 +14351,121 @@
                 />
                 <ModalHeader title="Today's Transactions" onClose={onClose} />
                 <ModalBody>
+                    {/* Search Box (Invoice # / Customer Name / Phone #) & Shift Name Filter Bar */}
+                    <div className="mb-4 pb-3 border-b border-slate-700/80 flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
+                        <div className="relative flex-1 min-w-0">
+                            <input
+                                type="text"
+                                value={searchTerm}
+                                onChange={(e) => setSearchTerm(e.target.value)}
+                                placeholder="Search by Invoice #, Customer name, or Phone number..."
+                                className="w-full bg-slate-900 text-slate-100 pl-9 pr-8 py-2 rounded-xl border border-slate-600 focus:border-blue-500 focus:ring-1 focus:ring-blue-500 outline-none text-xs sm:text-sm h-[38px]"
+                            />
+                            <i className="fas fa-search absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 text-xs"></i>
+                            {searchTerm && (
+                                <button
+                                    type="button"
+                                    onClick={() => setSearchTerm('')}
+                                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                                    title="Clear Search"
+                                >
+                                    <i className="fas fa-times-circle text-xs"></i>
+                                </button>
+                            )}
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                            <div className="relative flex-1 sm:flex-none">
+                                <i className="fas fa-clock text-blue-400 absolute left-3 top-1/2 -translate-y-1/2 text-xs pointer-events-none"></i>
+                                <select
+                                    value={shiftFilter}
+                                    onChange={(e) => setShiftFilter(e.target.value)}
+                                    className="w-full sm:w-auto bg-slate-900 text-slate-100 pl-8 pr-8 py-2 rounded-xl border border-slate-600 focus:border-blue-500 outline-none text-xs sm:text-sm font-bold appearance-none cursor-pointer h-[38px]"
+                                    title="Filter by Shift Name"
+                                >
+                                    <option value="ALL">All Shifts</option>
+                                    {availableShiftNames.map(name => (
+                                        <option key={name} value={name}>{name} Shift</option>
+                                    ))}
+                                </select>
+                                <i className="fas fa-chevron-down text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 text-[10px] pointer-events-none"></i>
+                            </div>
+
+                            <span className="px-2.5 py-1.5 rounded-xl bg-slate-900 border border-slate-700 text-[11px] font-mono font-bold text-slate-300 whitespace-nowrap h-[38px] flex items-center">
+                                {filteredSales.length} / {sales.length}
+                            </span>
+                        </div>
+                    </div>
+
                     {loading ? <div className="text-center p-8"><div className="loader"></div></div> : (
                         <div className="overflow-x-auto">
                             <table className="min-w-full text-sm text-left">
                                 <thead className="bg-slate-900/50 text-slate-400">
                                     <tr>
-                                        <th className="px-4 py-3 w-10"></th>
-                                        <th className="px-4 py-3">Time</th>
-                                        <th className="px-4 py-3">Receipt</th>
-                                        <th className="px-4 py-3">Payment Method</th>
-                                        <th className="px-4 py-3 text-right">Discount</th>
-                                        <th className="px-4 py-3 text-right">Total</th>
-                                        <th className="px-4 py-3 text-center">Status</th>
-                                        <th className="px-4 py-3 text-center">Actions</th>
+                                        <th className="px-3 py-3 w-10"></th>
+                                        <th className="px-3 py-3">Time</th>
+                                        <th className="px-3 py-3">Invoice #</th>
+                                        <th className="px-3 py-3">Customer</th>
+                                        <th className="px-3 py-3 text-center">Shift</th>
+                                        <th className="px-3 py-3">Payment Method</th>
+                                        <th className="px-3 py-3 text-right">Discount</th>
+                                        <th className="px-3 py-3 text-right">Total</th>
+                                        <th className="px-3 py-3 text-center">Status</th>
+                                        <th className="px-3 py-3 text-center">Actions</th>
                                     </tr>
                                 </thead>
                                 <tbody className="divide-y divide-slate-700">
-                                    {sales.length === 0 ? (
-                                        <tr><td colSpan="8" className="p-4 text-center text-slate-500">No sales found today.</td></tr>
-                                    ) : sales.map(sale => {
+                                    {filteredSales.length === 0 ? (
+                                        <tr><td colSpan="10" className="p-6 text-center text-slate-500">{sales.length === 0 ? 'No sales found today.' : 'No transactions match your search or shift filter.'}</td></tr>
+                                    ) : filteredSales.map(sale => {
                                         const discountAmt = Number(sale.discount) || (Number(sale.manualDiscount || 0) + Number(sale.redemptionAmount || 0));
                                         const breakdown = getSalePaymentBreakdown(sale);
                                         const isSplit = breakdown.isSplit;
                                         const isBank = breakdown.isBank;
                                         const isExpanded = expandedSaleId === sale.id;
+                                        const hasPartialVoid = !!(sale.hasPartialVoid || (Array.isArray(sale.voidedItems) && sale.voidedItems.length > 0));
+                                        const { customerName, customerPhone, shiftName } = resolveSaleMeta(sale);
                                         return (
                                             <React.Fragment key={sale.id}>
-                                                <tr 
+                                                <tr
                                                     onClick={() => toggleExpand(sale.id)}
                                                     className={`hover:bg-slate-700/50 cursor-pointer transition-colors ${sale.status === 'void' ? 'opacity-50 line-through bg-red-900/10' : ''} ${isExpanded ? 'bg-slate-700/40' : ''}`}
                                                 >
-                                                    <td className="px-4 py-3 text-center">
+                                                    <td className="px-3 py-3 text-center">
                                                         <i className={`fas fa-chevron-right text-xs text-slate-400 transition-transform duration-200 ${isExpanded ? 'rotate-90 text-blue-400' : ''}`}></i>
                                                     </td>
-                                                    <td className="px-4 py-3 text-slate-300">
+                                                    <td className="px-3 py-3 text-slate-300 whitespace-nowrap">
                                                         {safeFormatTime(sale.timestamp || sale.createdAt, 'Just now')}
                                                     </td>
-                                                    <td className="px-4 py-3 font-mono text-slate-400">{sale.receiptNo}</td>
-                                                    <td className="px-4 py-3 text-slate-300">
+                                                    <td className="px-3 py-3 font-mono text-blue-300 font-semibold whitespace-nowrap">{sale.receiptNo}</td>
+                                                    <td className="px-3 py-3">
+                                                        <div className="text-xs sm:text-sm font-semibold text-slate-200 truncate max-w-[150px]" title={customerName}>
+                                                            {customerName}
+                                                        </div>
+                                                        {customerPhone && (
+                                                            <div className="text-[11px] font-mono text-slate-400">
+                                                                <i className="fas fa-phone-alt text-[9px] mr-1 text-slate-500"></i>
+                                                                {customerPhone}
+                                                            </div>
+                                                        )}
+                                                    </td>
+                                                    <td className="px-3 py-3 text-center whitespace-nowrap">
+                                                        {shiftName ? (
+                                                            <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-bold border ${
+                                                                shiftName.toUpperCase() === 'AM'
+                                                                    ? 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                                                                    : shiftName.toUpperCase() === 'PM'
+                                                                        ? 'bg-indigo-500/15 text-indigo-300 border-indigo-500/30'
+                                                                        : 'bg-blue-500/15 text-blue-300 border-blue-500/30'
+                                                            }`}>
+                                                                <i className={`fas ${shiftName.toUpperCase() === 'AM' ? 'fa-sun' : shiftName.toUpperCase() === 'PM' ? 'fa-moon' : 'fa-clock'} text-[9px]`}></i>
+                                                                <span>{shiftName}</span>
+                                                            </span>
+                                                        ) : (
+                                                            <span className="text-slate-500 text-xs">—</span>
+                                                        )}
+                                                    </td>
+                                                    <td className="px-3 py-3 text-slate-300 whitespace-nowrap">
                                                         <div className="flex flex-col items-start gap-0.5">
                                                             <span className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-bold border ${
                                                                 isSplit
@@ -13923,31 +14484,38 @@
                                                             )}
                                                         </div>
                                                     </td>
-                                                    <td className="px-4 py-3 text-right font-semibold">
+                                                    <td className="px-3 py-3 text-right font-semibold whitespace-nowrap">
                                                         {discountAmt > 0 ? (
                                                             <span className="text-rose-400">-៛{new Intl.NumberFormat('en-US').format(discountAmt)}</span>
                                                         ) : (
                                                             <span className="text-slate-500">៛0</span>
                                                         )}
                                                     </td>
-                                                    <td className="px-4 py-3 text-right font-bold text-emerald-400">៛{new Intl.NumberFormat('en-US').format(sale.grandTotal)}</td>
-                                                    <td className="px-4 py-3 text-center">
+                                                    <td className="px-3 py-3 text-right font-bold text-emerald-400 whitespace-nowrap">៛{new Intl.NumberFormat('en-US').format(sale.grandTotal)}</td>
+                                                    <td className="px-3 py-3 text-center whitespace-nowrap">
                                                         {sale.status === 'void' ? (
                                                             <span className="px-2 py-0.5 bg-red-500/20 text-red-400 text-xs rounded-full no-underline">VOID</span>
                                                         ) : (
-                                                            <span className="px-2 py-0.5 bg-green-500/20 text-green-400 text-xs rounded-full">PAID</span>
+                                                            <div className="flex flex-col items-center gap-1">
+                                                                <span className="px-2 py-0.5 bg-green-500/20 text-green-400 text-xs rounded-full">PAID</span>
+                                                                {hasPartialVoid && (
+                                                                    <span className="px-1.5 py-0.5 bg-amber-500/20 text-amber-300 border border-amber-500/30 text-[9px] font-black rounded uppercase">
+                                                                        Partial Void
+                                                                    </span>
+                                                                )}
+                                                            </div>
                                                         )}
                                                     </td>
-                                                    <td className="px-4 py-3 text-center space-x-3" onClick={(e) => e.stopPropagation()}>
+                                                    <td className="px-3 py-3 text-center space-x-3 whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
                                                         <button onClick={() => onReprint(sale)} className="text-blue-400 hover:text-blue-300" title="Reprint">
                                                             <i className="fas fa-print"></i>
                                                         </button>
                                                         {sale.status !== 'void' && (
-                                                            <button 
-                                                                onClick={() => setSaleToVoid(sale)} 
+                                                            <button
+                                                                onClick={() => openVoidModal(sale, null)}
                                                                 disabled={voidingId === sale.id}
-                                                                className="text-red-500 hover:text-red-400 disabled:opacity-50" 
-                                                                title="Void Transaction"
+                                                                className="text-red-500 hover:text-red-400 disabled:opacity-50"
+                                                                title="Void Bill or Specific Items"
                                                             >
                                                                 {voidingId === sale.id ? <div className="loader w-3 h-3 inline-block"></div> : <i className="fas fa-ban"></i>}
                                                             </button>
@@ -13956,7 +14524,7 @@
                                                 </tr>
                                                 {isExpanded && (
                                                     <tr className="bg-slate-900/60">
-                                                        <td colSpan="8" className="px-8 py-3 border-l-4 border-blue-500">
+                                                        <td colSpan="10" className="px-6 sm:px-8 py-3 border-l-4 border-blue-500">
                                                             <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
                                                                 <div className="text-xs font-bold text-slate-400 uppercase">Items Sold ({sale.items?.length || 0})</div>
                                                                 {isSplit && (
@@ -13973,12 +14541,52 @@
                                                             </div>
                                                             <div className="space-y-1">
                                                                 {(sale.items || []).map((item, idx) => (
-                                                                    <div key={idx} className="flex justify-between text-xs text-slate-300 py-1 border-b border-slate-800 last:border-0">
-                                                                        <span>{item.quantity}x {item.name} <span className="text-slate-500 font-mono">({item.code})</span></span>
-                                                                        <span className="font-mono font-bold text-emerald-400">៛{new Intl.NumberFormat('en-US').format(item.price * item.quantity)}</span>
+                                                                    <div key={idx} className="flex justify-between items-center gap-3 text-xs text-slate-300 py-1.5 border-b border-slate-800 last:border-0">
+                                                                        <span className="min-w-0 truncate">
+                                                                            <strong className="text-blue-300 font-mono">{item.quantity}x</strong> {item.name} <span className="text-slate-500 font-mono">({item.code})</span>
+                                                                        </span>
+                                                                        <div className="flex items-center gap-3 shrink-0">
+                                                                            <span className="font-mono font-bold text-emerald-400">៛{new Intl.NumberFormat('en-US').format(item.price * item.quantity)}</span>
+                                                                            {sale.status !== 'void' && (
+                                                                                <button
+                                                                                    type="button"
+                                                                                    onClick={(e) => { e.stopPropagation(); openVoidModal(sale, idx); }}
+                                                                                    disabled={voidingId === sale.id}
+                                                                                    className="px-2 py-0.5 rounded bg-red-500/15 hover:bg-red-600 text-red-400 hover:text-white border border-red-500/30 text-[10px] font-bold transition disabled:opacity-40"
+                                                                                    title={`Void ${item.name}`}
+                                                                                >
+                                                                                    <i className="fas fa-ban mr-1"></i>Void Item
+                                                                                </button>
+                                                                            )}
+                                                                        </div>
                                                                     </div>
                                                                 ))}
                                                             </div>
+
+                                                            {/* Previously Voided Items Audit Section */}
+                                                            {Array.isArray(sale.voidedItems) && sale.voidedItems.length > 0 && (
+                                                                <div className="mt-3 pt-2.5 border-t border-slate-700/80">
+                                                                    <div className="text-[11px] font-bold text-rose-400 uppercase mb-1.5 flex items-center gap-1.5">
+                                                                        <i className="fas fa-history"></i>
+                                                                        <span>Voided Items History ({sale.voidedItems.length})</span>
+                                                                    </div>
+                                                                    <div className="space-y-1">
+                                                                        {sale.voidedItems.map((vi, vIdx) => (
+                                                                            <div key={vIdx} className="flex flex-wrap justify-between items-center gap-2 text-[11px] text-rose-300/80 bg-red-950/20 px-2.5 py-1 rounded border border-red-900/40">
+                                                                                <span className="line-through">
+                                                                                    {vi.quantity}x {vi.name} ({vi.code})
+                                                                                </span>
+                                                                                <span className="text-slate-400 italic">
+                                                                                    {vi.reason} • by {vi.voidedBy}
+                                                                                </span>
+                                                                                <span className="font-mono font-bold text-rose-400">
+                                                                                    -៛{new Intl.NumberFormat('en-US').format(vi.amount || (vi.price * vi.quantity))}
+                                                                                </span>
+                                                                            </div>
+                                                                        ))}
+                                                                    </div>
+                                                                </div>
+                                                            )}
                                                         </td>
                                                     </tr>
                                                 )}
