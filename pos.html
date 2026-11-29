@@ -3006,11 +3006,11 @@
                     <button
                         type="button"
                         onClick={onOpenBankAutoSumModal}
-                        className="h-8 sm:h-9 px-2 sm:px-2.5 rounded-xl bg-slate-800 hover:bg-emerald-600 text-emerald-400 hover:text-white border border-slate-700 hover:border-emerald-500 flex items-center justify-center gap-1.5 text-xs font-bold transition"
+                        className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-slate-800 hover:bg-emerald-600 text-emerald-400 hover:text-white border border-slate-700 hover:border-emerald-500 flex items-center justify-center transition"
                         title="Bank AutoSum (Live Shift ABA Feed)"
+                        aria-label="Bank AutoSum"
                     >
-                        <i className="fas fa-university text-xs"></i>
-                        <span className="hidden xl:inline">AutoSum</span>
+                        <i className="fas fa-building-columns text-xs"></i>
                     </button>
 
                     {/* Live Dynamic KHQR Simulator */}
@@ -3340,13 +3340,145 @@
     };
 
     // --- PHASE 3: Sales History & Void Logic (Advanced Full & Per-Item Partial Void) ---
-    const SalesHistoryModal = ({ shopId, sales = [], loading = false, onClose, onReprint, userProfile, onSaleVoided }) => {
+    const SalesHistoryModal = ({ shopId, sales = [], loading = false, onClose, onReprint, userProfile, activeShift = null, onSaleVoided }) => {
+        const { customers } = useData();
         const [voidingId, setVoidingId] = useState(null);
         const [expandedSaleId, setExpandedSaleId] = useState(null);
         const [saleToVoid, setSaleToVoid] = useState(null);
         const [voidSelection, setVoidSelection] = useState({}); // { [itemIndex]: qtyToVoid }
         const [voidReason, setVoidReason] = useState('');
         const [errorModal, setErrorModal] = useState({ show: false, message: '' });
+        const [searchQuery, setSearchQuery] = useState('');
+        const [selectedShiftFilter, setSelectedShiftFilter] = useState('ALL');
+        const [shiftNameMap, setShiftNameMap] = useState(() => {
+            const map = {};
+            try {
+                const cached = JSON.parse(localStorage.getItem('solaris_shifts_report_cache_v1') || '[]');
+                if (Array.isArray(cached)) {
+                    cached.forEach(sh => {
+                        if (sh?.id && sh?.shiftName) map[sh.id] = String(sh.shiftName).trim();
+                    });
+                }
+            } catch (e) {}
+            return map;
+        });
+
+        // Map customers by ID and name for fast phone lookup on older sales
+        const customerLookup = useMemo(() => {
+            const byId = new Map();
+            const byName = new Map();
+            (customers || []).forEach(c => {
+                if (!c) return;
+                if (c.id) byId.set(c.id, c);
+                const normName = String(c.name || '').trim().toLowerCase();
+                if (normName && !byName.has(normName)) byName.set(normName, c);
+            });
+            return { byId, byName };
+        }, [customers]);
+
+        // Keep activeShift's shiftName synced into lookup map
+        useEffect(() => {
+            if (activeShift?.id && activeShift?.shiftName) {
+                setShiftNameMap(prev => (
+                    prev[activeShift.id] === activeShift.shiftName
+                        ? prev
+                        : { ...prev, [activeShift.id]: String(activeShift.shiftName).trim() }
+                ));
+            }
+        }, [activeShift?.id, activeShift?.shiftName]);
+
+        // Resolve any missing shift names for earlier shifts today from Firestore
+        useEffect(() => {
+            const missingShiftIds = Array.from(new Set(
+                (sales || [])
+                    .filter(s => s?.shiftId && !s?.shiftName && !shiftNameMap[s.shiftId])
+                    .map(s => s.shiftId)
+            ));
+            if (missingShiftIds.length === 0) return;
+
+            let cancelled = false;
+            Promise.all(
+                missingShiftIds.slice(0, 15).map(id =>
+                    db.collection('shifts').doc(id).get()
+                        .then(doc => (doc.exists && doc.data()?.shiftName ? [id, String(doc.data().shiftName).trim()] : null))
+                        .catch(() => null)
+                )
+            ).then(results => {
+                if (cancelled) return;
+                const additions = {};
+                results.forEach(entry => {
+                    if (entry && entry[0] && entry[1]) additions[entry[0]] = entry[1];
+                });
+                if (Object.keys(additions).length > 0) {
+                    setShiftNameMap(prev => ({ ...prev, ...additions }));
+                }
+            });
+            return () => { cancelled = true; };
+        }, [sales, shiftNameMap]);
+
+        const getSaleShiftName = useCallback((sale) => {
+            if (!sale) return '';
+            if (sale.shiftName) return String(sale.shiftName).trim();
+            if (sale.shiftId && activeShift?.id === sale.shiftId && activeShift?.shiftName) {
+                return String(activeShift.shiftName).trim();
+            }
+            if (sale.shiftId && shiftNameMap[sale.shiftId]) {
+                return shiftNameMap[sale.shiftId];
+            }
+            return '';
+        }, [activeShift?.id, activeShift?.shiftName, shiftNameMap]);
+
+        const getSaleCustomerInfo = useCallback((sale) => {
+            if (!sale) return { name: 'Walk-in', phone: '' };
+            const byId = sale.customerId ? customerLookup.byId.get(sale.customerId) : null;
+            const rawName = String(sale.customerName || byId?.name || 'Walk-in').trim();
+            const byName = (!byId && rawName && rawName.toLowerCase() !== 'walk-in')
+                ? customerLookup.byName.get(rawName.toLowerCase())
+                : null;
+            const phone = String(sale.customerPhone || byId?.phone || byName?.phone || '').trim();
+            return { name: rawName || 'Walk-in', phone };
+        }, [customerLookup]);
+
+        const availableShiftFilters = useMemo(() => {
+            const set = new Set();
+            (sales || []).forEach(s => {
+                const sn = getSaleShiftName(s);
+                if (sn) set.add(sn);
+            });
+            return Array.from(set).sort((a, b) => a.localeCompare(b));
+        }, [sales, getSaleShiftName]);
+
+        const filteredSales = useMemo(() => {
+            const q = searchQuery.trim().toLowerCase();
+            const qDigits = q.replace(/[\s\-()]/g, '');
+
+            return (sales || []).filter(sale => {
+                const shiftName = getSaleShiftName(sale);
+                if (selectedShiftFilter !== 'ALL') {
+                    if (selectedShiftFilter === '__NONE__') {
+                        if (shiftName) return false;
+                    } else if (shiftName.toLowerCase() !== selectedShiftFilter.toLowerCase()) {
+                        return false;
+                    }
+                }
+
+                if (!q) return true;
+
+                const receiptNo = String(sale.receiptNo || '').toLowerCase();
+                const cust = getSaleCustomerInfo(sale);
+                const custName = cust.name.toLowerCase();
+                const custPhone = cust.phone.toLowerCase();
+                const custPhoneDigits = custPhone.replace(/[\s\-()]/g, '');
+
+                return (
+                    receiptNo.includes(q) ||
+                    custName.includes(q) ||
+                    custPhone.includes(q) ||
+                    (qDigits.length > 0 && custPhoneDigits.includes(qDigits)) ||
+                    shiftName.toLowerCase().includes(q)
+                );
+            });
+        }, [sales, searchQuery, selectedShiftFilter, getSaleShiftName, getSaleCustomerInfo]);
 
         const QUICK_VOID_REASONS = ['Wrong Item', 'Customer Changed Mind', 'Duplicate Scan', 'Damaged / Out of Stock'];
 
@@ -3761,7 +3893,7 @@
         };
 
         return (
-            <Modal show={true} onClose={onClose} maxWidth="max-w-4xl">
+            <Modal show={true} onClose={onClose} maxWidth="max-w-6xl">
                 {saleToVoid && (
                     <Modal show={true} onClose={closeVoidModal} maxWidth="max-w-lg">
                         <ModalHeader
@@ -3959,175 +4091,261 @@
                 <ModalHeader title="Today's Transactions" onClose={onClose} />
                 <ModalBody>
                     {loading ? <div className="text-center p-8"><div className="loader mx-auto"></div></div> : (
-                        <div className="overflow-x-auto">
-                            <table className="min-w-full text-sm text-left">
-                                <thead className="bg-slate-900/50 text-slate-400">
-                                    <tr>
-                                        <th className="px-4 py-3 w-10"></th>
-                                        <th className="px-4 py-3">Time</th>
-                                        <th className="px-4 py-3">Receipt</th>
-                                        <th className="px-4 py-3">Payment Method</th>
-                                        <th className="px-4 py-3 text-right">Discount</th>
-                                        <th className="px-4 py-3 text-right">Total</th>
-                                        <th className="px-4 py-3 text-center">Status</th>
-                                        <th className="px-4 py-3 text-center">Actions</th>
-                                    </tr>
-                                </thead>
-                                <tbody className="divide-y divide-slate-700">
-                                    {sales.length === 0 ? (
-                                        <tr><td colSpan="8" className="p-4 text-center text-slate-500">No sales found today.</td></tr>
-                                    ) : sales.map(sale => {
-                                        const discountAmt = Number(sale.discount) || (Number(sale.manualDiscount || 0) + Number(sale.redemptionAmount || 0));
-                                        const saleSplit = getSalePaymentSplit(sale);
-                                        const isSplit = saleSplit.isSplit;
-                                        const isBank = !isSplit && (sale.paymentMethod === 'KHQR' || sale.paymentMethod === 'Bank' || sale.paymentMethod === 'KHQR (ABA)');
-                                        const isExpanded = expandedSaleId === sale.id;
-                                        const hasPartialVoid = sale.status !== 'void' && ((Array.isArray(sale.voidedItems) && sale.voidedItems.length > 0) || Number(sale.partialVoidAmount) > 0);
-                                        return (
-                                            <React.Fragment key={sale.id}>
-                                                <tr
-                                                    onClick={() => toggleExpand(sale.id)}
-                                                    className={`hover:bg-slate-700/50 cursor-pointer transition-colors ${sale.status === 'void' ? 'opacity-50 line-through bg-red-900/10' : ''} ${isExpanded ? 'bg-slate-700/40' : ''}`}
-                                                >
-                                                    <td className="px-4 py-3 text-center">
-                                                        <i className={`fas fa-chevron-right text-xs text-slate-400 transition-transform duration-200 ${isExpanded ? 'rotate-90 text-blue-400' : ''}`}></i>
-                                                    </td>
-                                                    <td className="px-4 py-3 text-slate-300 whitespace-nowrap">
-                                                        {safeFormatTime(sale.timestamp || sale.createdAt, 'Just now')}
-                                                    </td>
-                                                    <td className="px-4 py-3 font-mono text-slate-400 whitespace-nowrap">{sale.receiptNo}</td>
-                                                    <td className="px-4 py-3 text-slate-300 whitespace-nowrap">
-                                                        <span className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-bold border ${
-                                                            isSplit
-                                                                ? 'bg-purple-500/15 text-purple-300 border-purple-500/30'
-                                                                : isBank
-                                                                    ? 'bg-sky-500/15 text-sky-300 border-sky-500/30'
-                                                                    : 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
-                                                        }`}>
-                                                            <i className={`fas ${isSplit ? 'fa-layer-group' : (isBank ? 'fa-qrcode' : 'fa-money-bill-wave')} text-[10px]`}></i>
-                                                            {isSplit ? 'SPLIT (CASH+KHQR)' : (isBank ? 'BANK (KHQR)' : (sale.paymentMethod || 'Cash'))}
-                                                        </span>
-                                                        {isSplit && (
-                                                            <div className="text-[10px] font-mono text-slate-400 mt-0.5">
-                                                                Cash: ៛{khrFormatter.format(saleSplit.cashAmount)} • KHQR: ៛{khrFormatter.format(saleSplit.khqrAmount)}
-                                                            </div>
-                                                        )}
-                                                    </td>
-                                                    <td className="px-4 py-3 text-right font-semibold whitespace-nowrap">
-                                                        {discountAmt > 0 ? (
-                                                            <span className="text-rose-400">-៛{new Intl.NumberFormat('en-US').format(discountAmt)}</span>
-                                                        ) : (
-                                                            <span className="text-slate-500">៛0</span>
-                                                        )}
-                                                    </td>
-                                                    <td className="px-4 py-3 text-right font-bold text-emerald-400 whitespace-nowrap">
-                                                        <div>៛{new Intl.NumberFormat('en-US').format(sale.grandTotal)}</div>
-                                                        {hasPartialVoid && Number(sale.partialVoidAmount) > 0 && (
-                                                            <div className="text-[10px] font-mono text-amber-400">
-                                                                -៛{khrFormatter.format(sale.partialVoidAmount)} voided
-                                                            </div>
-                                                        )}
-                                                    </td>
-                                                    <td className="px-4 py-3 text-center whitespace-nowrap">
-                                                        {sale.status === 'void' ? (
-                                                            <span className="px-2 py-0.5 bg-red-500/20 text-red-400 text-xs rounded-full no-underline">VOID</span>
-                                                        ) : hasPartialVoid ? (
-                                                            <span className="px-2 py-0.5 bg-amber-500/20 text-amber-300 border border-amber-500/40 text-[11px] font-bold rounded-full">PARTIAL VOID</span>
-                                                        ) : (
-                                                            <span className="px-2 py-0.5 bg-green-500/20 text-green-400 text-xs rounded-full">PAID</span>
-                                                        )}
-                                                    </td>
-                                                    <td className="px-4 py-3 text-center space-x-3 whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
-                                                        <button onClick={() => onReprint(sale)} className="text-blue-400 hover:text-blue-300" title="Reprint">
-                                                            <i className="fas fa-print"></i>
-                                                        </button>
-                                                        {sale.status !== 'void' && (
-                                                            <button
-                                                                onClick={() => openVoidModal(sale, null)}
-                                                                disabled={voidingId === sale.id}
-                                                                className="text-red-500 hover:text-red-400 disabled:opacity-50"
-                                                                title="Void Products or Full Invoice"
-                                                            >
-                                                                {voidingId === sale.id ? <div className="loader w-3 h-3 inline-block"></div> : <i className="fas fa-ban"></i>}
-                                                            </button>
-                                                        )}
-                                                    </td>
-                                                </tr>
-                                                {isExpanded && (
-                                                    <tr className="bg-slate-900/60">
-                                                        <td colSpan="8" className="px-6 py-3 border-l-4 border-blue-500 space-y-3">
-                                                            <div>
-                                                                <div className="flex items-center justify-between mb-2">
-                                                                    <span className="text-xs font-bold text-slate-400 uppercase">
-                                                                        Items Sold ({sale.items?.length || 0})
-                                                                    </span>
-                                                                    {sale.status !== 'void' && (sale.items || []).length > 0 && (
-                                                                        <button
-                                                                            type="button"
-                                                                            onClick={() => openVoidModal(sale, null)}
-                                                                            disabled={voidingId === sale.id}
-                                                                            className="px-2.5 py-1 rounded-lg bg-red-600/15 hover:bg-red-600 text-red-400 hover:text-white border border-red-500/30 text-[11px] font-bold transition"
-                                                                        >
-                                                                            <i className="fas fa-ban mr-1"></i>Void Multiple / Full Bill
-                                                                        </button>
-                                                                    )}
-                                                                </div>
-                                                                <div className="space-y-1">
-                                                                    {(sale.items || []).map((item, idx) => (
-                                                                        <div key={idx} className="flex items-center justify-between gap-3 text-xs text-slate-300 py-1.5 border-b border-slate-800 last:border-0">
-                                                                            <span className="min-w-0 truncate">
-                                                                                <strong className="text-white">{item.quantity}x</strong> {item.name} <span className="text-slate-500 font-mono">({item.code})</span>
-                                                                            </span>
-                                                                            <div className="flex items-center gap-3 shrink-0">
-                                                                                <span className="font-mono font-bold text-emerald-400">៛{new Intl.NumberFormat('en-US').format(item.price * item.quantity)}</span>
-                                                                                {sale.status !== 'void' && (
-                                                                                    <button
-                                                                                        type="button"
-                                                                                        disabled={voidingId === sale.id}
-                                                                                        onClick={() => openVoidModal(sale, idx)}
-                                                                                        className="px-2 py-0.5 rounded-md bg-red-500/15 hover:bg-red-600 text-red-400 hover:text-white border border-red-500/30 text-[10px] font-bold transition disabled:opacity-40"
-                                                                                        title={`Void ${item.name}`}
-                                                                                    >
-                                                                                        <i className="fas fa-ban mr-1"></i>Void Item
-                                                                                    </button>
-                                                                                )}
-                                                                            </div>
-                                                                        </div>
-                                                                    ))}
-                                                                </div>
-                                                            </div>
+                        <div className="space-y-3">
+                            {/* Search & Shift Filter Toolbar */}
+                            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 bg-slate-900/60 p-2.5 rounded-xl border border-slate-700/80">
+                                <div className="relative flex-1 min-w-0">
+                                    <i className="fas fa-search absolute left-3.5 top-1/2 -translate-y-1/2 text-slate-400 text-xs"></i>
+                                    <input
+                                        type="text"
+                                        value={searchQuery}
+                                        onChange={e => setSearchQuery(e.target.value)}
+                                        placeholder="Search Invoice #, Customer Name, or Phone Number..."
+                                        className="w-full h-9 bg-slate-800 text-white pl-9 pr-8 rounded-lg border border-slate-600 focus:border-blue-500 outline-none text-xs sm:text-sm"
+                                    />
+                                    {searchQuery && (
+                                        <button
+                                            type="button"
+                                            onClick={() => setSearchQuery('')}
+                                            className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white text-xs"
+                                            title="Clear search"
+                                        >
+                                            <i className="fas fa-times-circle"></i>
+                                        </button>
+                                    )}
+                                </div>
 
-                                                            {Array.isArray(sale.voidedItems) && sale.voidedItems.length > 0 && (
-                                                                <div className="pt-2 border-t border-slate-800">
-                                                                    <div className="text-[11px] font-bold text-rose-400 uppercase mb-1.5 flex items-center gap-1.5">
-                                                                        <i className="fas fa-history"></i>
-                                                                        <span>Voided Items ({sale.voidedItems.length})</span>
+                                <div className="flex items-center gap-2 shrink-0">
+                                    <div className="relative flex-1 sm:flex-initial">
+                                        <i className="fas fa-clock absolute left-3 top-1/2 -translate-y-1/2 text-blue-400 text-xs pointer-events-none"></i>
+                                        <select
+                                            value={selectedShiftFilter}
+                                            onChange={e => setSelectedShiftFilter(e.target.value)}
+                                            className="w-full sm:w-auto h-9 bg-slate-800 text-slate-200 pl-8 pr-7 rounded-lg border border-slate-600 focus:border-blue-500 outline-none text-xs font-bold cursor-pointer"
+                                            title="Filter by Shift Name"
+                                        >
+                                            <option value="ALL">All Shifts</option>
+                                            {availableShiftFilters.map(sn => (
+                                                <option key={sn} value={sn}>{sn} Shift</option>
+                                            ))}
+                                        </select>
+                                    </div>
+
+                                    <span className="h-9 px-3 rounded-lg bg-slate-800 border border-slate-700 text-xs font-mono font-bold text-slate-300 flex items-center whitespace-nowrap">
+                                        {filteredSales.length} / {sales.length}
+                                    </span>
+                                </div>
+                            </div>
+
+                            <div className="overflow-x-auto">
+                                <table className="min-w-full text-sm text-left">
+                                    <thead className="bg-slate-900/50 text-slate-400">
+                                        <tr>
+                                            <th className="px-3 py-3 w-8"></th>
+                                            <th className="px-3 py-3">Time</th>
+                                            <th className="px-3 py-3">Receipt</th>
+                                            <th className="px-3 py-3">Shift</th>
+                                            <th className="px-3 py-3">Customer</th>
+                                            <th className="px-3 py-3">Payment Method</th>
+                                            <th className="px-3 py-3 text-right">Discount</th>
+                                            <th className="px-3 py-3 text-right">Total</th>
+                                            <th className="px-3 py-3 text-center">Status</th>
+                                            <th className="px-3 py-3 text-center">Actions</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody className="divide-y divide-slate-700">
+                                        {filteredSales.length === 0 ? (
+                                            <tr>
+                                                <td colSpan="10" className="p-6 text-center text-slate-500">
+                                                    {sales.length === 0
+                                                        ? 'No sales found today.'
+                                                        : 'No transactions match your search or shift filter.'}
+                                                </td>
+                                            </tr>
+                                        ) : filteredSales.map(sale => {
+                                            const discountAmt = Number(sale.discount) || (Number(sale.manualDiscount || 0) + Number(sale.redemptionAmount || 0));
+                                            const saleSplit = getSalePaymentSplit(sale);
+                                            const isSplit = saleSplit.isSplit;
+                                            const isBank = !isSplit && (sale.paymentMethod === 'KHQR' || sale.paymentMethod === 'Bank' || sale.paymentMethod === 'KHQR (ABA)');
+                                            const isExpanded = expandedSaleId === sale.id;
+                                            const hasPartialVoid = sale.status !== 'void' && ((Array.isArray(sale.voidedItems) && sale.voidedItems.length > 0) || Number(sale.partialVoidAmount) > 0);
+                                            const shiftName = getSaleShiftName(sale);
+                                            const custInfo = getSaleCustomerInfo(sale);
+                                            const isAMShift = shiftName.toUpperCase() === 'AM';
+                                            const isPMShift = shiftName.toUpperCase() === 'PM';
+                                            return (
+                                                <React.Fragment key={sale.id}>
+                                                    <tr
+                                                        onClick={() => toggleExpand(sale.id)}
+                                                        className={`hover:bg-slate-700/50 cursor-pointer transition-colors ${sale.status === 'void' ? 'opacity-50 line-through bg-red-900/10' : ''} ${isExpanded ? 'bg-slate-700/40' : ''}`}
+                                                    >
+                                                        <td className="px-3 py-3 text-center">
+                                                            <i className={`fas fa-chevron-right text-xs text-slate-400 transition-transform duration-200 ${isExpanded ? 'rotate-90 text-blue-400' : ''}`}></i>
+                                                        </td>
+                                                        <td className="px-3 py-3 text-slate-300 whitespace-nowrap text-xs">
+                                                            {safeFormatTime(sale.timestamp || sale.createdAt, 'Just now')}
+                                                        </td>
+                                                        <td className="px-3 py-3 font-mono text-slate-200 font-semibold whitespace-nowrap text-xs">{sale.receiptNo}</td>
+                                                        <td className="px-3 py-3 whitespace-nowrap">
+                                                            {shiftName ? (
+                                                                <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold border ${
+                                                                    isAMShift
+                                                                        ? 'bg-amber-500/15 text-amber-300 border-amber-500/35'
+                                                                        : isPMShift
+                                                                            ? 'bg-indigo-500/15 text-indigo-300 border-indigo-500/35'
+                                                                            : 'bg-blue-500/15 text-blue-300 border-blue-500/35'
+                                                                }`}>
+                                                                    <i className={`fas ${isAMShift ? 'fa-sun' : isPMShift ? 'fa-moon' : 'fa-clock'} text-[9px]`}></i>
+                                                                    <span>{shiftName}</span>
+                                                                </span>
+                                                            ) : (
+                                                                <span className="text-slate-500 text-xs">-</span>
+                                                            )}
+                                                        </td>
+                                                        <td className="px-3 py-3 whitespace-nowrap">
+                                                            <div className="text-xs font-semibold text-slate-200 max-w-[160px] truncate" title={custInfo.name}>
+                                                                {custInfo.name}
+                                                            </div>
+                                                            {custInfo.phone && (
+                                                                <div className="text-[10px] font-mono text-slate-400">
+                                                                    <i className="fas fa-phone-alt text-[9px] mr-1 text-slate-500"></i>
+                                                                    {custInfo.phone}
+                                                                </div>
+                                                            )}
+                                                        </td>
+                                                        <td className="px-3 py-3 text-slate-300 whitespace-nowrap">
+                                                            <span className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-bold border ${
+                                                                isSplit
+                                                                    ? 'bg-purple-500/15 text-purple-300 border-purple-500/30'
+                                                                    : isBank
+                                                                        ? 'bg-sky-500/15 text-sky-300 border-sky-500/30'
+                                                                        : 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                                                            }`}>
+                                                                <i className={`fas ${isSplit ? 'fa-layer-group' : (isBank ? 'fa-qrcode' : 'fa-money-bill-wave')} text-[10px]`}></i>
+                                                                {isSplit ? 'SPLIT (CASH+KHQR)' : (isBank ? 'BANK (KHQR)' : (sale.paymentMethod || 'Cash'))}
+                                                            </span>
+                                                            {isSplit && (
+                                                                <div className="text-[10px] font-mono text-slate-400 mt-0.5">
+                                                                    Cash: ៛{khrFormatter.format(saleSplit.cashAmount)} • KHQR: ៛{khrFormatter.format(saleSplit.khqrAmount)}
+                                                                </div>
+                                                            )}
+                                                        </td>
+                                                        <td className="px-3 py-3 text-right font-semibold whitespace-nowrap text-xs">
+                                                            {discountAmt > 0 ? (
+                                                                <span className="text-rose-400">-៛{new Intl.NumberFormat('en-US').format(discountAmt)}</span>
+                                                            ) : (
+                                                                <span className="text-slate-500">៛0</span>
+                                                            )}
+                                                        </td>
+                                                        <td className="px-3 py-3 text-right font-bold text-emerald-400 whitespace-nowrap">
+                                                            <div>៛{new Intl.NumberFormat('en-US').format(sale.grandTotal)}</div>
+                                                            {hasPartialVoid && Number(sale.partialVoidAmount) > 0 && (
+                                                                <div className="text-[10px] font-mono text-amber-400">
+                                                                    -៛{khrFormatter.format(sale.partialVoidAmount)} voided
+                                                                </div>
+                                                            )}
+                                                        </td>
+                                                        <td className="px-3 py-3 text-center whitespace-nowrap">
+                                                            {sale.status === 'void' ? (
+                                                                <span className="px-2 py-0.5 bg-red-500/20 text-red-400 text-xs rounded-full no-underline">VOID</span>
+                                                            ) : hasPartialVoid ? (
+                                                                <span className="px-2 py-0.5 bg-amber-500/20 text-amber-300 border border-amber-500/40 text-[11px] font-bold rounded-full">PARTIAL VOID</span>
+                                                            ) : (
+                                                                <span className="px-2 py-0.5 bg-green-500/20 text-green-400 text-xs rounded-full">PAID</span>
+                                                            )}
+                                                        </td>
+                                                        <td className="px-3 py-3 text-center space-x-3 whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
+                                                            <button onClick={() => onReprint(sale)} className="text-blue-400 hover:text-blue-300" title="Reprint">
+                                                                <i className="fas fa-print"></i>
+                                                            </button>
+                                                            {sale.status !== 'void' && (
+                                                                <button
+                                                                    onClick={() => openVoidModal(sale, null)}
+                                                                    disabled={voidingId === sale.id}
+                                                                    className="text-red-500 hover:text-red-400 disabled:opacity-50"
+                                                                    title="Void Products or Full Invoice"
+                                                                >
+                                                                    {voidingId === sale.id ? <div className="loader w-3 h-3 inline-block"></div> : <i className="fas fa-ban"></i>}
+                                                                </button>
+                                                            )}
+                                                        </td>
+                                                    </tr>
+                                                    {isExpanded && (
+                                                        <tr className="bg-slate-900/60">
+                                                            <td colSpan="10" className="px-6 py-3 border-l-4 border-blue-500 space-y-3">
+                                                                <div>
+                                                                    <div className="flex items-center justify-between mb-2">
+                                                                        <span className="text-xs font-bold text-slate-400 uppercase">
+                                                                            Items Sold ({sale.items?.length || 0})
+                                                                        </span>
+                                                                        {sale.status !== 'void' && (sale.items || []).length > 0 && (
+                                                                            <button
+                                                                                type="button"
+                                                                                onClick={() => openVoidModal(sale, null)}
+                                                                                disabled={voidingId === sale.id}
+                                                                                className="px-2.5 py-1 rounded-lg bg-red-600/15 hover:bg-red-600 text-red-400 hover:text-white border border-red-500/30 text-[11px] font-bold transition"
+                                                                            >
+                                                                                <i className="fas fa-ban mr-1"></i>Void Multiple / Full Bill
+                                                                            </button>
+                                                                        )}
                                                                     </div>
                                                                     <div className="space-y-1">
-                                                                        {sale.voidedItems.map((vi, vIdx) => (
-                                                                            <div key={vIdx} className="flex flex-wrap items-center justify-between gap-2 text-[11px] bg-red-950/20 border border-red-900/30 rounded-lg px-2.5 py-1.5 text-slate-300">
-                                                                                <span className="line-through text-rose-300">
-                                                                                    {vi.quantity}x {vi.name}
+                                                                        {(sale.items || []).map((item, idx) => (
+                                                                            <div key={idx} className="flex items-center justify-between gap-3 text-xs text-slate-300 py-1.5 border-b border-slate-800 last:border-0">
+                                                                                <span className="min-w-0 truncate">
+                                                                                    <strong className="text-white">{item.quantity}x</strong> {item.name} <span className="text-slate-500 font-mono">({item.code})</span>
                                                                                 </span>
-                                                                                <span className="text-slate-400 italic truncate max-w-[220px]">
-                                                                                    "{vi.voidReason}" • by {vi.voidedBy}
-                                                                                </span>
-                                                                                <span className="font-mono font-bold text-rose-400">
-                                                                                    -៛{khrFormatter.format(vi.voidAmount || (Number(vi.price) * Number(vi.quantity)))}
-                                                                                </span>
+                                                                                <div className="flex items-center gap-3 shrink-0">
+                                                                                    <span className="font-mono font-bold text-emerald-400">៛{new Intl.NumberFormat('en-US').format(item.price * item.quantity)}</span>
+                                                                                    {sale.status !== 'void' && (
+                                                                                        <button
+                                                                                            type="button"
+                                                                                            disabled={voidingId === sale.id}
+                                                                                            onClick={() => openVoidModal(sale, idx)}
+                                                                                            className="px-2 py-0.5 rounded-md bg-red-500/15 hover:bg-red-600 text-red-400 hover:text-white border border-red-500/30 text-[10px] font-bold transition disabled:opacity-40"
+                                                                                            title={`Void ${item.name}`}
+                                                                                        >
+                                                                                            <i className="fas fa-ban mr-1"></i>Void Item
+                                                                                        </button>
+                                                                                    )}
+                                                                                </div>
                                                                             </div>
                                                                         ))}
                                                                     </div>
                                                                 </div>
-                                                            )}
-                                                        </td>
-                                                    </tr>
-                                                )}
-                                            </React.Fragment>
-                                        );
-                                    })}
-                                </tbody>
-                            </table>
+
+                                                                {Array.isArray(sale.voidedItems) && sale.voidedItems.length > 0 && (
+                                                                    <div className="pt-2 border-t border-slate-800">
+                                                                        <div className="text-[11px] font-bold text-rose-400 uppercase mb-1.5 flex items-center gap-1.5">
+                                                                            <i className="fas fa-history"></i>
+                                                                            <span>Voided Items ({sale.voidedItems.length})</span>
+                                                                        </div>
+                                                                        <div className="space-y-1">
+                                                                            {sale.voidedItems.map((vi, vIdx) => (
+                                                                                <div key={vIdx} className="flex flex-wrap items-center justify-between gap-2 text-[11px] bg-red-950/20 border border-red-900/30 rounded-lg px-2.5 py-1.5 text-slate-300">
+                                                                                    <span className="line-through text-rose-300">
+                                                                                        {vi.quantity}x {vi.name}
+                                                                                    </span>
+                                                                                    <span className="text-slate-400 italic truncate max-w-[220px]">
+                                                                                        "{vi.voidReason}" • by {vi.voidedBy}
+                                                                                    </span>
+                                                                                    <span className="font-mono font-bold text-rose-400">
+                                                                                        -៛{khrFormatter.format(vi.voidAmount || (Number(vi.price) * Number(vi.quantity)))}
+                                                                                    </span>
+                                                                                </div>
+                                                                            ))}
+                                                                        </div>
+                                                                    </div>
+                                                                )}
+                                                            </td>
+                                                        </tr>
+                                                    )}
+                                                </React.Fragment>
+                                            );
+                                        })}
+                                    </tbody>
+                                </table>
+                            </div>
                         </div>
                     )}
                 </ModalBody>
@@ -8488,10 +8706,12 @@
                     deviceId: currentDevice?.id || '',
                     deviceName: currentDevice?.name || 'POS-01',
                     shiftId: activeShift?.id || '',
+                    shiftName: activeShift?.shiftName || '',
                     cashierId: userProfile.uid,
                     cashierName: userProfile.name || 'Cashier',
                     customerId: selectedCustomerObj?.id || null,
                     customerName: selectedCustomerObj?.name || 'Walk-in',
+                    customerPhone: selectedCustomerObj?.phone || '',
                     items: workingCart,
                     subtotal: effectiveSubtotal,
                     totalCost: effectiveTotalCost,
@@ -8819,6 +9039,7 @@
                             setCompletedReceipt(sale);
                         }}
                         userProfile={userProfile}
+                        activeShift={activeShift}
                         onSaleVoided={(updatedSale, voidSummary) => {
                             if (!updatedSale) return;
                             const isFullVoid = voidSummary ? voidSummary.isFullVoid : (updatedSale.status === 'void');
