@@ -3667,7 +3667,7 @@
     // ========================================================================
     // 7. STANDALONE POS HEADER BAR
     // ========================================================================
-    const POSHeader = ({ userProfile, activeShop, activeShift, onOpenInstallModal, onOpenShiftModal, onOpenHistoryModal, onOpenDailyReportModal, onOpenBankAutoSumModal, onOpenKhqrSimulatorModal }) => {
+    const POSHeader = ({ userProfile, activeShop, activeShift, isVirtualKeyboardEnabled, onToggleVirtualKeyboard, onOpenInstallModal, onOpenShiftModal, onOpenHistoryModal, onOpenDailyReportModal, onOpenBankAutoSumModal, onOpenKhqrSimulatorModal }) => {
         const { systemConfig, forceLiveSync, forceFullProductSync } = useData();
         const [syncing, setSyncing] = useState(false);
         const [syncState, setSyncState] = useState(() => window.SolarisSyncEngine?.getState() || { isOnline: true, isSyncing: false, pendingWrites: 0, queuedRetries: 0 });
@@ -3812,6 +3812,25 @@
 
                 {/* Right: Cashier Controls & User Profile / Logout */}
                 <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
+                    {/* On-Screen Keyboard Toggle (Synced with Product Search & Barcode Scanner Mode) */}
+                    <button
+                        type="button"
+                        data-search-control="true"
+                        aria-pressed={isVirtualKeyboardEnabled}
+                        onMouseDown={e => e.preventDefault()}
+                        onClick={onToggleVirtualKeyboard}
+                        className={`h-9 min-w-[3.5rem] sm:min-w-[4.75rem] px-3.5 sm:px-4 rounded-xl border text-xs font-bold flex items-center justify-center gap-1.5 transition active:scale-95 ${
+                            isVirtualKeyboardEnabled
+                                ? 'bg-blue-600 text-white border-blue-400 shadow-sm shadow-blue-900/40'
+                                : 'bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white border-slate-700'
+                        }`}
+                        title={isVirtualKeyboardEnabled ? 'Switch to Barcode Scanner Mode (Hide Keyboard)' : 'Enable On-Screen Keyboard'}
+                        aria-label={isVirtualKeyboardEnabled ? 'Disable On-Screen Keyboard' : 'Enable On-Screen Keyboard'}
+                    >
+                        <i className="fas fa-keyboard text-sm"></i>
+                        <span className="hidden md:inline">{isVirtualKeyboardEnabled ? 'Keyboard On' : 'Keyboard'}</span>
+                    </button>
+
                     {/* Shift Management Button */}
                     <button
                         type="button"
@@ -8897,7 +8916,7 @@
     // ========================================================================
     // 10. STANDALONE POS TERMINAL WORKSPACE
     // ========================================================================
-    const POSTerminal = ({ userProfile, activeShopId, setActiveShopId, activeShift, setActiveShift, showShiftModal, setShowShiftModal, showHistoryModal, setShowHistoryModal, showDailyReportModal, setShowDailyReportModal, showBankAutoSumModal, setShowBankAutoSumModal, showKhqrSimulatorModal, setShowKhqrSimulatorModal }) => {
+    const POSTerminal = ({ userProfile, activeShopId, setActiveShopId, activeShift, setActiveShift, isVirtualKeyboardEnabled, setIsVirtualKeyboardEnabled, toggleVirtualKeyboardRef, showShiftModal, setShowShiftModal, showHistoryModal, setShowHistoryModal, showDailyReportModal, setShowDailyReportModal, showBankAutoSumModal, setShowBankAutoSumModal, showKhqrSimulatorModal, setShowKhqrSimulatorModal }) => {
         const { products, vendors, shops, devices, customers, loyaltyRules, systemConfig, currentDeviceId } = useData();
         const [searchTerm, setSearchTerm] = useState('');
         const [selectedCategory, setSelectedCategory] = useState('All');
@@ -8941,12 +8960,15 @@
 
         const debouncedSearch = useDebounce(searchTerm, 120);
         const searchInputRef = useRef(null);
-        const [isVirtualKeyboardEnabled, setIsVirtualKeyboardEnabled] = useState(false);
-        const isVirtualKeyboardEnabledRef = useRef(false);
+        const isVirtualKeyboardEnabledRef = useRef(Boolean(isVirtualKeyboardEnabled));
         const isTogglingKeyboardRef = useRef(false);
         const refocusTimerRef = useRef(null);
         const pointerDownPosRef = useRef(null);
         const canViewDailySalesSummary = canAccessDailySalesSummary(userProfile);
+
+        useEffect(() => {
+            isVirtualKeyboardEnabledRef.current = Boolean(isVirtualKeyboardEnabled);
+        }, [isVirtualKeyboardEnabled]);
 
         const syncVirtualKeyboardState = useCallback((enabled) => {
             const next = Boolean(enabled);
@@ -8958,7 +8980,7 @@
                 el.inputMode = mode;
                 el.setAttribute('inputmode', mode);
             }
-        }, []);
+        }, [setIsVirtualKeyboardEnabled]);
 
         const isAnyModalOpen = Boolean(
             modalMsg.show ||
@@ -9054,6 +9076,9 @@
                 el.setAttribute('inputmode', nextMode);
 
                 if (nextEnabled) {
+                    if (activeMobileTab !== 'products') {
+                        setActiveMobileTab('products');
+                    }
                     // Force mobile OS to re-read inputMode="text" synchronously within the tap gesture
                     if (document.activeElement === el) {
                         el.blur();
@@ -9085,7 +9110,18 @@
             requestAnimationFrame(() => {
                 isTogglingKeyboardRef.current = false;
             });
-        }, [cancelPendingRefocus]);
+        }, [cancelPendingRefocus, setIsVirtualKeyboardEnabled, activeMobileTab]);
+
+        useEffect(() => {
+            if (toggleVirtualKeyboardRef) {
+                toggleVirtualKeyboardRef.current = handleToggleVirtualKeyboard;
+            }
+            return () => {
+                if (toggleVirtualKeyboardRef && toggleVirtualKeyboardRef.current === handleToggleVirtualKeyboard) {
+                    toggleVirtualKeyboardRef.current = null;
+                }
+            };
+        }, [toggleVirtualKeyboardRef, handleToggleVirtualKeyboard]);
 
         useEffect(() => () => cancelPendingRefocus(), [cancelPendingRefocus]);
 
@@ -10232,15 +10268,15 @@
                                         }, 50);
                                     }}
                                     placeholder={isVirtualKeyboardEnabled ? 'Type product name, code, or barcode...' : 'Ready for Barcode Scan (or tap keyboard icon)...'}
-                                    className={`w-full h-10 bg-slate-900 text-white pl-9 pr-16 rounded-xl border outline-none text-xs sm:text-sm font-medium transition ${
+                                    className={`w-full h-10 bg-slate-900 text-white pl-9 pr-9 rounded-xl border outline-none text-xs sm:text-sm font-medium transition ${
                                         isVirtualKeyboardEnabled
                                             ? 'border-blue-500 ring-1 ring-blue-500/40'
                                             : 'border-slate-700 focus:border-blue-500'
                                     }`}
                                 />
                                 <i className={`fas ${isVirtualKeyboardEnabled ? 'fa-search text-blue-400' : 'fa-barcode text-emerald-400'} absolute left-3 top-1/2 -translate-y-1/2 text-sm pointer-events-none`}></i>
-                                <div className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-1">
-                                    {searchTerm && (
+                                {searchTerm && (
+                                    <div className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center">
                                         <button
                                             type="button"
                                             onMouseDown={e => e.preventDefault()}
@@ -10255,22 +10291,8 @@
                                         >
                                             <i className="fas fa-times"></i>
                                         </button>
-                                    )}
-                                    <button
-                                        type="button"
-                                        aria-pressed={isVirtualKeyboardEnabled}
-                                        onMouseDown={e => e.preventDefault()}
-                                        onClick={handleToggleVirtualKeyboard}
-                                        className={`w-7 h-7 rounded-lg flex items-center justify-center text-xs border transition active:scale-95 ${
-                                            isVirtualKeyboardEnabled
-                                                ? 'bg-blue-600 text-white border-blue-400 shadow-sm shadow-blue-900/40'
-                                                : 'bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-white border-slate-700'
-                                        }`}
-                                        title={isVirtualKeyboardEnabled ? 'Switch to Barcode Scanner Mode (Hide Keyboard)' : 'Enable On-Screen Keyboard'}
-                                    >
-                                        <i className="fas fa-keyboard"></i>
-                                    </button>
-                                </div>
+                                    </div>
+                                )}
                             </div>
                         </div>
 
@@ -11013,6 +11035,8 @@
         const { shops, systemConfig } = useData();
         const [activeShopId, setActiveShopId] = useState('');
         const [activeShift, setActiveShift] = useState(null);
+        const [isVirtualKeyboardEnabled, setIsVirtualKeyboardEnabled] = useState(false);
+        const toggleVirtualKeyboardRef = useRef(null);
         const [showInstallModal, setShowInstallModal] = useState(false);
         const [showShiftModal, setShowShiftModal] = useState(false);
         const [showHistoryModal, setShowHistoryModal] = useState(false);
@@ -11021,18 +11045,10 @@
         const [showKhqrSimulatorModal, setShowKhqrSimulatorModal] = useState(false);
         const canViewDailySalesSummary = canAccessDailySalesSummary(userProfile);
 
-        useEffect(() => {
-            if (showDailyReportModal && !canViewDailySalesSummary) {
-                setShowDailyReportModal(false);
+        const handleHeaderToggleVirtualKeyboard = useCallback((e) => {
+            if (typeof toggleVirtualKeyboardRef.current === 'function') {
+                toggleVirtualKeyboardRef.current(e);
             }
-        }, [showDailyReportModal, canViewDailySalesSummary]);
-
-        // Start Keep-Awake engine only after cashier logs in (deferred so it never slows down boot)
-        useEffect(() => {
-            const tid = setTimeout(() => {
-                if (window.SolarisKeepAwakeManager) window.SolarisKeepAwakeManager.start();
-            }, 800);
-            return () => clearTimeout(tid);
         }, []);
 
         const availableShops = useMemo(() => {
@@ -11127,6 +11143,8 @@
                     userProfile={userProfile}
                     activeShop={activeShop}
                     activeShift={activeShift}
+                    isVirtualKeyboardEnabled={isVirtualKeyboardEnabled}
+                    onToggleVirtualKeyboard={handleHeaderToggleVirtualKeyboard}
                     onOpenInstallModal={() => setShowInstallModal(true)}
                     onOpenShiftModal={() => setShowShiftModal(true)}
                     onOpenHistoryModal={() => setShowHistoryModal(true)}
@@ -11144,6 +11162,9 @@
                     setActiveShopId={setActiveShopId}
                     activeShift={activeShift}
                     setActiveShift={setActiveShift}
+                    isVirtualKeyboardEnabled={isVirtualKeyboardEnabled}
+                    setIsVirtualKeyboardEnabled={setIsVirtualKeyboardEnabled}
+                    toggleVirtualKeyboardRef={toggleVirtualKeyboardRef}
                     showShiftModal={showShiftModal}
                     setShowShiftModal={setShowShiftModal}
                     showHistoryModal={showHistoryModal}
