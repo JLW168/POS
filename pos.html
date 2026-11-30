@@ -4171,7 +4171,7 @@
     // ========================================================================
     // 7. STANDALONE POS HEADER BAR
     // ========================================================================
-    const POSHeader = ({ userProfile, activeShop, activeShift, isVirtualKeyboardEnabled, onToggleVirtualKeyboard, onOpenInstallModal, onOpenShiftModal, onOpenHistoryModal, onOpenDailyReportModal, onOpenBankAutoSumModal, onOpenKhqrSimulatorModal }) => {
+    const POSHeader = ({ userProfile, activeShop, activeShift, isVirtualKeyboardEnabled, onToggleVirtualKeyboard, onOpenInstallModal, onOpenShiftModal, onOpenHistoryModal, onOpenDailyReportModal, onOpenBankAutoSumModal, onOpenKhqrSimulatorModal, skipReceiptModal = false, onToggleSkipReceipt }) => {
         const { systemConfig, forceLiveSync, forceFullProductSync } = useData();
         const [syncing, setSyncing] = useState(false);
         const [syncState, setSyncState] = useState(() => window.SolarisSyncEngine?.getState() || { isOnline: true, isSyncing: false, pendingWrites: 0, queuedRetries: 0 });
@@ -4179,6 +4179,16 @@
         const [keepAwake, setKeepAwake] = useState(() => window.SolarisKeepAwakeManager.getState());
         const [pwaState, setPwaState] = useState(() => window.SolarisPWAManager.getState());
         const [themeState, setThemeState] = useState(() => window.SolarisThemeManager?.getState() || { mode: 'current', resolved: 'current' });
+        const [voiceState, setVoiceState] = useState(() =>
+            window.SolarisVoiceAnnouncer?.getState() || {
+                enabled: true,
+                lang: 'km',
+                supported: false,
+                isSpeaking: false,
+                voicesLoaded: false,
+                hasKhmerVoice: false
+            }
+        );
         const [showUserMenu, setShowUserMenu] = useState(false);
         const [avatarFailed, setAvatarFailed] = useState(false);
         const userMenuRef = useRef(null);
@@ -4240,9 +4250,10 @@
             const unsub2 = window.SolarisPWAManager.subscribe(setPwaState);
             const unsub3 = window.SolarisThemeManager?.subscribe(setThemeState) || (() => {});
             const unsub4 = window.SolarisSyncEngine?.subscribe(setSyncState) || (() => {});
+            const unsub5 = window.SolarisVoiceAnnouncer?.subscribe(setVoiceState) || (() => {});
             const onFs = () => setIsFs(!!(document.fullscreenElement || document.webkitFullscreenElement));
             document.addEventListener('fullscreenchange', onFs);
-            return () => { unsub1(); unsub2(); unsub3(); unsub4(); document.removeEventListener('fullscreenchange', onFs); };
+            return () => { unsub1(); unsub2(); unsub3(); unsub4(); unsub5(); document.removeEventListener('fullscreenchange', onFs); };
         }, []);
 
         const themeMeta = useMemo(() => {
@@ -4542,6 +4553,31 @@
                                                     <span>{opt.label}</span>
                                                 </button>
                                             ))}
+                                        </div>
+                                    </div>
+                                    <div className="border-t border-slate-800 my-1"></div>
+                                    {/* Skip Receipt Modal After Completed Sale Toggle */}
+                                    <div className="px-2 py-1.5">
+                                        <div className="flex items-center justify-between gap-2">
+                                            <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
+                                                <i className={`fas fa-receipt text-[10px] ${skipReceiptModal ? 'text-emerald-400' : 'text-slate-500'}`}></i>
+                                                <span>Skip Rec</span>
+                                            </span>
+                                            <button
+                                                type="button"
+                                                onClick={onToggleSkipReceipt}
+                                                className={`px-2.5 py-0.5 rounded-md text-[10px] font-black border transition ${
+                                                    skipReceiptModal
+                                                        ? 'bg-emerald-600/20 text-emerald-300 border-emerald-500/40 hover:bg-emerald-600 hover:text-white'
+                                                        : 'bg-slate-800 text-slate-400 border-slate-700 hover:text-white'
+                                                }`}
+                                                title={skipReceiptModal ? 'Skip Receipt is ON — goes straight to new sale' : 'Skip Receipt is OFF — shows Receipt modal after checkout'}
+                                            >
+                                                {skipReceiptModal ? 'ON' : 'OFF'}
+                                            </button>
+                                        </div>
+                                        <div className="text-[10px] text-slate-500 mt-0.5">
+                                            {skipReceiptModal ? 'Auto-skip receipt popup to new sale' : 'Show receipt popup after bill'}
                                         </div>
                                     </div>
                                     <div className="border-t border-slate-800 my-1"></div>
@@ -8193,23 +8229,6 @@
         const [changeMode, setChangeMode] = useState('khr');
         const [khqrCurrency, setKhqrCurrency] = useState('KHR');
 
-        // Voice Announcement Controls State (Synced with SolarisVoiceAnnouncer: Khmer default + English)
-        const [voiceState, setVoiceState] = useState(() =>
-            window.SolarisVoiceAnnouncer?.getState() || {
-                enabled: true,
-                lang: 'km',
-                supported: false,
-                isSpeaking: false,
-                voicesLoaded: false,
-                hasKhmerVoice: false
-            }
-        );
-
-        useEffect(() => {
-            if (!window.SolarisVoiceAnnouncer?.subscribe) return;
-            return window.SolarisVoiceAnnouncer.subscribe(setVoiceState);
-        }, []);
-
         // Phase 2: Open Voided Invoice / Exchange Credit Linking States
         const [showVoidCreditPicker, setShowVoidCreditPicker] = useState(false);
         const [voidCreditSearch, setVoidCreditSearch] = useState('');
@@ -9116,129 +9135,6 @@
             setManualDiscount('');
         };
 
-        // Test spoken announcement using the current KHQR due amount & currency
-        const handleTestVoiceAnnouncement = (langOverride = null) => {
-            if (!window.SolarisVoiceAnnouncer) return;
-            const targetLang = langOverride || voiceState.lang;
-            const testAmount = khqrCurrency === 'USD'
-                ? (Number(usdEquivalent) > 0 ? Number(usdEquivalent) : 2.5)
-                : (Number(khqrDueKhr) > 0 ? Number(khqrDueKhr) : 6000);
-            const ok = window.SolarisVoiceAnnouncer.announcePayment({
-                amount: testAmount,
-                amountKhr: khqrCurrency === 'KHR' ? testAmount : 0,
-                amountUsd: khqrCurrency === 'USD' ? testAmount : 0,
-                currency: khqrCurrency,
-                trxId: `PREVIEW_${Date.now()}`,
-                force: true,
-                langOverride: targetLang
-            });
-            if (!ok) {
-                triggerToast('Voice announcement is not supported on this browser.');
-            }
-        };
-
-        const handleSelectVoiceLanguage = (nextLang) => {
-            if (!window.SolarisVoiceAnnouncer) return;
-            window.SolarisVoiceAnnouncer.setLanguage(nextLang);
-            if (!voiceState.enabled) {
-                window.SolarisVoiceAnnouncer.setEnabled(true);
-            }
-            handleTestVoiceAnnouncement(nextLang);
-        };
-
-        // Compact Voice Announcement Controls Bar for KHQR & Split Checkout Panels
-        const renderVoiceAnnouncementBar = (compact = false) => (
-            <div className={`bg-slate-950/75 border rounded-xl ${compact ? 'p-2' : 'p-2.5'} space-y-1.5 transition-colors ${
-                voiceState.enabled ? 'border-emerald-500/35' : 'border-slate-700/80'
-            }`}>
-                <div className="flex items-center justify-between gap-1.5 flex-wrap">
-                    <div className="flex items-center gap-1.5 min-w-0">
-                        <button
-                            type="button"
-                            onClick={() => window.SolarisVoiceAnnouncer?.toggleEnabled()}
-                            className={`px-2 py-1 rounded-lg text-[10px] font-black border flex items-center gap-1.5 transition ${
-                                voiceState.enabled
-                                    ? 'bg-emerald-600/20 text-emerald-300 border-emerald-500/40 hover:bg-emerald-600 hover:text-white'
-                                    : 'bg-slate-800 text-slate-400 border-slate-700 hover:text-white'
-                            }`}
-                            title={voiceState.enabled ? 'Mute KHQR Voice Announcement' : 'Enable KHQR Voice Announcement'}
-                        >
-                            <i className={`fas ${voiceState.enabled ? (voiceState.isSpeaking ? 'fa-volume-up animate-pulse' : 'fa-volume-up') : 'fa-volume-mute'}`}></i>
-                            <span>{voiceState.enabled ? 'Voice ON' : 'Voice OFF'}</span>
-                        </button>
-                    </div>
-
-                    <div className="flex items-center gap-1 shrink-0">
-                        <div className="flex items-center bg-slate-900 p-0.5 rounded-lg border border-slate-700">
-                            <button
-                                type="button"
-                                onClick={() => handleSelectVoiceLanguage('km')}
-                                className={`px-2 py-0.5 rounded-md text-[10px] font-black transition ${
-                                    voiceState.lang === 'km'
-                                        ? 'bg-blue-600 text-white shadow'
-                                        : 'text-slate-400 hover:text-white'
-                                }`}
-                                title="Khmer Female Voice (Default)"
-                            >
-                                🇰🇭 KH
-                            </button>
-                            <button
-                                type="button"
-                                onClick={() => handleSelectVoiceLanguage('en')}
-                                className={`px-2 py-0.5 rounded-md text-[10px] font-black transition ${
-                                    voiceState.lang === 'en'
-                                        ? 'bg-sky-600 text-white shadow'
-                                        : 'text-slate-400 hover:text-white'
-                                }`}
-                                title="English Female Voice"
-                            >
-                                🇺🇸 EN
-                            </button>
-                            <button
-                                type="button"
-                                onClick={() => handleSelectVoiceLanguage('both')}
-                                className={`px-2 py-0.5 rounded-md text-[10px] font-black transition ${
-                                    voiceState.lang === 'both'
-                                        ? 'bg-purple-600 text-white shadow'
-                                        : 'text-slate-400 hover:text-white'
-                                }`}
-                                title="Bilingual Female Voice (Khmer + English)"
-                            >
-                                KH+EN
-                            </button>
-                        </div>
-
-                        <button
-                            type="button"
-                            onClick={() => handleTestVoiceAnnouncement()}
-                            disabled={!voiceState.supported}
-                            className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-indigo-600 text-indigo-300 hover:text-white border border-slate-700 hover:border-indigo-500 text-[10px] font-black transition disabled:opacity-40 flex items-center gap-1"
-                            title="Test spoken payment received announcement"
-                        >
-                            <i className={`fas ${voiceState.isSpeaking ? 'fa-wave-square animate-pulse' : 'fa-play'} text-[9px]`}></i>
-                            <span>Test</span>
-                        </button>
-                    </div>
-                </div>
-                {!compact && (
-                    <div className="text-[10px] text-slate-400 flex items-center justify-between gap-2 px-0.5">
-                        <span className="truncate">
-                            {!voiceState.supported
-                                ? 'Voice playback unavailable on this device'
-                                : voiceState.lang === 'km'
-                                    ? 'Khmer Female Voice (Default) • Auto-announce KHQR'
-                                    : voiceState.lang === 'en'
-                                        ? 'English Female Voice • Auto-announce KHQR'
-                                        : 'Bilingual Female Voice (KH → EN) • Auto-announce KHQR'}
-                        </span>
-                        <span className="text-pink-300 font-bold shrink-0">
-                            <i className="fas fa-venus mr-0.5 text-[9px]"></i>Female
-                        </span>
-                    </div>
-                )}
-            </div>
-        );
-
         return (
             <div className="fixed inset-0 z-50 flex items-center justify-center p-2.5 sm:p-4 bg-black bg-opacity-75 backdrop-blur-sm">
                 <div className="bg-slate-800 rounded-2xl shadow-2xl w-full max-w-3xl lg:max-w-4xl mx-auto border border-slate-700 flex flex-col max-h-[94dvh] animate-fade-in-up relative overflow-hidden transition-all duration-200">
@@ -9730,8 +9626,6 @@
                                     </div>
                                 </div>
 
-                                {renderVoiceAnnouncementBar(false)}
-
                                 {collisionCandidateAba && (
                                     <div className="bg-amber-500/20 border-2 border-amber-400 rounded-xl p-3 text-xs space-y-2 animate-fade-in-up">
                                         <div className="font-black text-amber-300 flex items-center gap-1.5">
@@ -10220,8 +10114,6 @@
                                         </div>
                                     )}
 
-                                    {renderVoiceAnnouncementBar(true)}
-
                                     {unmatchedLiveAbaList.length > 0 && (
                                         <div className="space-y-1 pt-1 border-t border-slate-800">
                                             <div className="text-[10px] font-bold text-amber-300">Recent Incoming ABA Payments (Tap to Claim):</div>
@@ -10432,7 +10324,7 @@
     // ========================================================================
     // 10. STANDALONE POS TERMINAL WORKSPACE
     // ========================================================================
-    const POSTerminal = ({ userProfile, activeShopId, setActiveShopId, activeShift, setActiveShift, isVirtualKeyboardEnabled, setIsVirtualKeyboardEnabled, toggleVirtualKeyboardRef, showShiftModal, setShowShiftModal, showHistoryModal, setShowHistoryModal, showDailyReportModal, setShowDailyReportModal, showBankAutoSumModal, setShowBankAutoSumModal, showKhqrSimulatorModal, setShowKhqrSimulatorModal }) => {
+    const POSTerminal = ({ userProfile, activeShopId, setActiveShopId, activeShift, setActiveShift, isVirtualKeyboardEnabled, setIsVirtualKeyboardEnabled, toggleVirtualKeyboardRef, showShiftModal, setShowShiftModal, showHistoryModal, setShowHistoryModal, showDailyReportModal, setShowDailyReportModal, showBankAutoSumModal, setShowBankAutoSumModal, showKhqrSimulatorModal, setShowKhqrSimulatorModal, skipReceiptModal = false }) => {
         const { products, vendors, shops, devices, customers, loyaltyRules, systemConfig, currentDeviceId } = useData();
         const [searchTerm, setSearchTerm] = useState('');
         const [selectedCategory, setSelectedCategory] = useState('All');
@@ -11554,7 +11446,13 @@
                 setCart([]);
                 setSelectedCustomerId('');
                 setCustomerSearchTerm('');
-                setCompletedReceipt(saleObj);
+                if (skipReceiptModal) {
+                    setCompletedReceipt(null);
+                    showScanToast(`Sale ${receiptNo} completed • Ready for new sale`, 'success');
+                    refocusSearchInput();
+                } else {
+                    setCompletedReceipt(saleObj);
+                }
 
                 if (isAbaVerified || ((paymentDetails.method === 'KHQR' || isSplitSale) && paymentDetails.apvRef)) {
                     setThankYouModalData({
@@ -12080,10 +11978,12 @@
                             <div className={`px-3 py-2 rounded-xl border text-xs font-bold flex items-center justify-between gap-2 shrink-0 animate-fade-in-up ${
                                 scanFeedback.type === 'error'
                                     ? 'bg-red-500/15 border-red-500/40 text-red-300'
-                                    : 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                                    : scanFeedback.type === 'success'
+                                        ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                                        : 'bg-amber-500/15 border-amber-500/40 text-amber-300'
                             }`}>
                                 <span className="truncate flex items-center gap-2">
-                                    <i className={`fas ${scanFeedback.type === 'error' ? 'fa-exclamation-triangle text-red-400' : 'fa-info-circle text-amber-400'}`}></i>
+                                    <i className={`fas ${scanFeedback.type === 'error' ? 'fa-exclamation-triangle text-red-400' : scanFeedback.type === 'success' ? 'fa-check-circle text-emerald-400' : 'fa-info-circle text-amber-400'}`}></i>
                                     <span>{scanFeedback.message}</span>
                                 </span>
                                 <button type="button" onClick={() => setScanFeedback(null)} className="text-slate-400 hover:text-white shrink-0">
@@ -12649,6 +12549,16 @@
         const [showDailyReportModal, setShowDailyReportModal] = useState(false);
         const [showBankAutoSumModal, setShowBankAutoSumModal] = useState(false);
         const [showKhqrSimulatorModal, setShowKhqrSimulatorModal] = useState(false);
+        const [skipReceiptModal, setSkipReceiptModal] = useState(() => {
+            try { return localStorage.getItem('solaris_pos_skip_receipt_v1') === 'true'; } catch (e) { return false; }
+        });
+        const handleToggleSkipReceipt = useCallback(() => {
+            setSkipReceiptModal(prev => {
+                const next = !prev;
+                try { localStorage.setItem('solaris_pos_skip_receipt_v1', String(next)); } catch (e) {}
+                return next;
+            });
+        }, []);
         const canViewDailySalesSummary = canAccessDailySalesSummary(userProfile);
 
         const handleHeaderToggleVirtualKeyboard = useCallback((e) => {
@@ -12761,6 +12671,8 @@
                     }}
                     onOpenBankAutoSumModal={() => setShowBankAutoSumModal(true)}
                     onOpenKhqrSimulatorModal={() => setShowKhqrSimulatorModal(true)}
+                    skipReceiptModal={skipReceiptModal}
+                    onToggleSkipReceipt={handleToggleSkipReceipt}
                 />
                 <POSTerminal
                     userProfile={userProfile}
@@ -12781,6 +12693,7 @@
                     setShowBankAutoSumModal={setShowBankAutoSumModal}
                     showKhqrSimulatorModal={showKhqrSimulatorModal}
                     setShowKhqrSimulatorModal={setShowKhqrSimulatorModal}
+                    skipReceiptModal={skipReceiptModal}
                 />
             </div>
         );
