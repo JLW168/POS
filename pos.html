@@ -616,6 +616,200 @@
     // Persist cashier login locally on dedicated counter devices (can Sign Out anytime)
     auth.setPersistence(firebase.auth.Auth.Persistence.LOCAL).catch(() => {});
 
+    // ========================================================================
+    // LIVE BIDIRECTIONAL SYNC ENGINE (Firebase <-> Local DB + Retry Queue)
+    // ========================================================================
+    window.SolarisSyncEngine = {
+        isOnline: typeof navigator !== 'undefined' ? navigator.onLine : true,
+        isSyncing: false,
+        pendingWrites: 0,
+        lastCloudSyncMs: 0,
+        lastError: '',
+        _retryQueue: [],
+        _flushingRetry: false,
+        _listeners: new Set(),
+        _bc: null,
+        _started: false,
+        _reconnectTimer: null,
+
+        getState() {
+            return {
+                isOnline: this.isOnline,
+                isSyncing: this.isSyncing,
+                pendingWrites: this.pendingWrites,
+                queuedRetries: this._retryQueue.length,
+                lastCloudSyncMs: this.lastCloudSyncMs,
+                lastError: this.lastError
+            };
+        },
+
+        subscribe(fn) {
+            if (typeof fn !== 'function') return () => {};
+            this._listeners.add(fn);
+            try { fn(this.getState()); } catch (e) {}
+            return () => this._listeners.delete(fn);
+        },
+
+        notify() {
+            const st = this.getState();
+            this._listeners.forEach(fn => { try { fn(st); } catch (e) {} });
+        },
+
+        broadcastLocalEvent(type, payload = {}) {
+            try {
+                if (typeof BroadcastChannel !== 'undefined') {
+                    if (!this._bc) this._bc = new BroadcastChannel('solaris_pos_live_sync_bus');
+                    this._bc.postMessage({ type, payload, ts: Date.now() });
+                }
+            } catch (e) {}
+        },
+
+        markCloudSynced() {
+            this.lastCloudSyncMs = Date.now();
+            this.lastError = '';
+            this.notify();
+        },
+
+        async trackWrite(label, writeFactory, maxRetries = 3) {
+            this.pendingWrites += 1;
+            this.isSyncing = true;
+            this.lastError = '';
+            this.notify();
+            try {
+                const res = await writeFactory();
+                this.lastCloudSyncMs = Date.now();
+                return res;
+            } catch (err) {
+                const code = String(err?.code || '').toLowerCase();
+                const isTransient = !this.isOnline ||
+                    code.includes('unavailable') ||
+                    code.includes('deadline-exceeded') ||
+                    code.includes('aborted') ||
+                    code.includes('network') ||
+                    code.includes('internal');
+                if (isTransient && maxRetries > 0) {
+                    this._retryQueue.push({ label, writeFactory, retriesLeft: maxRetries - 1, enqueuedAt: Date.now() });
+                    this.lastError = `Queued retry: ${label}`;
+                    this.scheduleRetryFlush(2500);
+                } else {
+                    this.lastError = err?.message || `Sync failed: ${label}`;
+                }
+                throw err;
+            } finally {
+                this.pendingWrites = Math.max(0, this.pendingWrites - 1);
+                this.isSyncing = this.pendingWrites > 0 || this._flushingRetry;
+                this.notify();
+            }
+        },
+
+        scheduleRetryFlush(delayMs = 2000) {
+            if (this._reconnectTimer) clearTimeout(this._reconnectTimer);
+            this._reconnectTimer = setTimeout(() => {
+                this._reconnectTimer = null;
+                this.flushRetryQueue();
+            }, delayMs);
+        },
+
+        async flushRetryQueue() {
+            if (this._flushingRetry || !this.isOnline || this._retryQueue.length === 0) return;
+            this._flushingRetry = true;
+            this.isSyncing = true;
+            this.notify();
+            try {
+                try { await db.enableNetwork(); } catch (e) {}
+                const items = this._retryQueue.splice(0, this._retryQueue.length);
+                for (const item of items) {
+                    try {
+                        await item.writeFactory();
+                        this.lastCloudSyncMs = Date.now();
+                    } catch (err) {
+                        if (item.retriesLeft > 0) {
+                            this._retryQueue.push({ ...item, retriesLeft: item.retriesLeft - 1 });
+                        }
+                    }
+                }
+            } finally {
+                this._flushingRetry = false;
+                this.isSyncing = this.pendingWrites > 0;
+                this.notify();
+                if (this._retryQueue.length > 0 && this.isOnline) {
+                    this.scheduleRetryFlush(6000);
+                }
+            }
+        },
+
+        async forceBidirectionalSync() {
+            this.isSyncing = true;
+            this.lastError = '';
+            this.notify();
+            try {
+                if (typeof db.enableNetwork === 'function') {
+                    await db.enableNetwork().catch(() => {});
+                }
+                await this.flushRetryQueue();
+                if (window.SolarisSmartProductEngine?.catchUpDelta) {
+                    await window.SolarisSmartProductEngine.catchUpDelta(true);
+                }
+                if (window.SolarisRenderBridge?.pollRecentFromRender) {
+                    window.SolarisRenderBridge.pollRecentFromRender(false).catch(() => {});
+                }
+                this.lastCloudSyncMs = Date.now();
+                return { ok: true };
+            } catch (err) {
+                this.lastError = err?.message || 'Sync interrupted';
+                return { ok: false, error: this.lastError };
+            } finally {
+                this.isSyncing = this.pendingWrites > 0;
+                this.notify();
+            }
+        },
+
+        start() {
+            if (this._started) return;
+            this._started = true;
+
+            const handleOnline = () => {
+                this.isOnline = true;
+                this.notify();
+                if (typeof db.enableNetwork === 'function') db.enableNetwork().catch(() => {});
+                this.flushRetryQueue();
+                window.SolarisSmartProductEngine?.catchUpDelta?.(false);
+            };
+            const handleOffline = () => {
+                this.isOnline = false;
+                this.notify();
+            };
+            const handleWake = () => {
+                if (document.visibilityState === 'visible' && navigator.onLine) {
+                    this.isOnline = true;
+                    if (typeof db.enableNetwork === 'function') db.enableNetwork().catch(() => {});
+                    this.flushRetryQueue();
+                    window.SolarisSmartProductEngine?.catchUpDelta?.(false);
+                }
+            };
+
+            window.addEventListener('online', handleOnline);
+            window.addEventListener('offline', handleOffline);
+            document.addEventListener('visibilitychange', handleWake);
+            window.addEventListener('focus', handleWake);
+
+            try {
+                if (typeof BroadcastChannel !== 'undefined') {
+                    if (!this._bc) this._bc = new BroadcastChannel('solaris_pos_live_sync_bus');
+                    this._bc.onmessage = (ev) => {
+                        const msg = ev?.data;
+                        if (!msg) return;
+                        if (msg.type === 'STOCK_DELTA' && msg.payload) {
+                            const { productId, shopId, qtyDelta } = msg.payload;
+                            window.SolarisSmartProductEngine?.applyLocalStockDelta?.(productId, shopId, qtyDelta, false);
+                        }
+                    };
+                }
+            } catch (e) {}
+        }
+    };
+    window.SolarisSyncEngine.start();
+
     window.SolarisQuotaGuard = {
         isTripped: false,
         _retryTimer: null,
@@ -1886,14 +2080,29 @@
             if (!Array.isArray(items)) return;
             try {
                 const idb = await this.open();
-                await new Promise((resolve, reject) => {
-                    const tx = idb.transaction(storeName, 'readwrite');
-                    const store = tx.objectStore(storeName);
-                    if (replaceAll) store.clear();
-                    items.forEach(item => { if (item && item.id) store.put(item); });
-                    tx.oncomplete = () => resolve(true);
-                    tx.onerror = () => reject(tx.error);
-                });
+                if (replaceAll) {
+                    await new Promise((resolve, reject) => {
+                        const tx = idb.transaction(storeName, 'readwrite');
+                        tx.objectStore(storeName).clear();
+                        tx.oncomplete = () => resolve(true);
+                        tx.onerror = () => reject(tx.error);
+                    });
+                }
+                // Chunk large writes (400 docs/tx) so IndexedDB stays responsive during 9,000+ SKU syncs
+                const CHUNK_SIZE = 400;
+                for (let i = 0; i < items.length; i += CHUNK_SIZE) {
+                    const slice = items.slice(i, i + CHUNK_SIZE);
+                    await new Promise((resolve, reject) => {
+                        const tx = idb.transaction(storeName, 'readwrite');
+                        const store = tx.objectStore(storeName);
+                        for (let j = 0; j < slice.length; j++) {
+                            const item = slice[j];
+                            if (item && item.id) store.put(item);
+                        }
+                        tx.oncomplete = () => resolve(true);
+                        tx.onerror = () => reject(tx.error);
+                    });
+                }
             } catch (e) {}
         },
         async deleteOne(storeName, id) {
@@ -1937,11 +2146,23 @@
         unsubDelta: null,
         isInitialized: false,
         isSyncing: false,
+        lastServerWatermarkMs: 0,
+        _notifyTimer: null,
+        _metaSaveTimer: null,
+        _lastCatchUpMs: 0,
 
         stop() {
             if (this.unsubDelta) {
                 try { this.unsubDelta(); } catch (e) {}
                 this.unsubDelta = null;
+            }
+            if (this._notifyTimer) {
+                clearTimeout(this._notifyTimer);
+                this._notifyTimer = null;
+            }
+            if (this._metaSaveTimer) {
+                clearTimeout(this._metaSaveTimer);
+                this._metaSaveTimer = null;
             }
             this.isInitialized = false;
         },
@@ -1951,11 +2172,49 @@
             if (this.productsMap.size > 0) { try { fn(Array.from(this.productsMap.values())); } catch (e) {} }
             return () => this.listeners.delete(fn);
         },
-        notify() {
-            const arr = Array.from(this.productsMap.values());
-            this.listeners.forEach(fn => { try { fn(arr); } catch (e) {} });
+
+        // Coalesce burst Firestore updates into a single React render for smooth 60fps live sync
+        notify(immediate = false) {
+            const flush = () => {
+                this._notifyTimer = null;
+                const arr = Array.from(this.productsMap.values());
+                this.listeners.forEach(fn => { try { fn(arr); } catch (e) {} });
+            };
+            if (immediate) {
+                if (this._notifyTimer) { clearTimeout(this._notifyTimer); this._notifyTimer = null; }
+                flush();
+                return;
+            }
+            if (!this._notifyTimer) {
+                this._notifyTimer = setTimeout(flush, 35);
+            }
         },
-        applyLocalStockDelta(productId, shopId, qtyDelta) {
+
+        _persistWatermarkDebounced(watermarkMs) {
+            if (watermarkMs > this.lastServerWatermarkMs) {
+                this.lastServerWatermarkMs = watermarkMs;
+            }
+            if (this._metaSaveTimer) clearTimeout(this._metaSaveTimer);
+            this._metaSaveTimer = setTimeout(() => {
+                this._metaSaveTimer = null;
+                window.SolarisCatalogDB.setMeta('products_last_sync_ms', this.lastServerWatermarkMs || Date.now());
+            }, 300);
+        },
+
+        _extractDocTimestampMs(docData) {
+            const raw = docData?.updatedAt;
+            if (!raw) return 0;
+            if (typeof raw.toMillis === 'function') return raw.toMillis();
+            if (typeof raw.seconds === 'number') return raw.seconds * 1000;
+            if (typeof raw === 'number') return raw;
+            if (typeof raw === 'string') {
+                const parsed = Date.parse(raw);
+                return isNaN(parsed) ? 0 : parsed;
+            }
+            return 0;
+        },
+
+        applyLocalStockDelta(productId, shopId, qtyDelta, shouldBroadcast = true) {
             if (!productId || !shopId) return;
             const ex = this.productsMap.get(productId);
             if (!ex) return;
@@ -1964,58 +2223,118 @@
             const merged = { ...ex, stockByShop: stockMap, updatedAt: new Date().toISOString() };
             this.productsMap.set(productId, merged);
             window.SolarisCatalogDB.putBatch('products', [merged], false);
-            this.notify();
+            this.notify(true);
+            if (shouldBroadcast) {
+                window.SolarisSyncEngine?.broadcastLocalEvent?.('STOCK_DELTA', { productId, shopId, qtyDelta });
+            }
         },
+
         async init() {
             if (this.isInitialized) return;
             this.isInitialized = true;
             const cached = await window.SolarisCatalogDB.getAll('products');
             const lastSyncMs = Number(await window.SolarisCatalogDB.getMeta('products_last_sync_ms')) || 0;
+            this.lastServerWatermarkMs = lastSyncMs;
             if (cached.length > 0) {
                 cached.forEach(p => { if (p?.id) this.productsMap.set(p.id, p); });
-                this.notify();
+                this.notify(true);
                 this.startDeltaListener(lastSyncMs || (Date.now() - 300000));
+                // Trigger an immediate server-first delta catch-up in background so stale tablets sync in <1s
+                this.catchUpDelta(false);
             } else {
                 await this.runFullSync();
             }
         },
+
         startDeltaListener(sinceMs) {
             if (this.unsubDelta) { try { this.unsubDelta(); } catch (e) {} }
-            const safeSince = new Date(Math.max(0, Number(sinceMs) - 120000));
-            this.unsubDelta = db.collection('products').where('updatedAt', '>', safeSince).onSnapshot(snap => {
-                const changed = [];
-                snap.docChanges().forEach(ch => {
-                    if (ch.type === 'removed') {
-                        this.productsMap.delete(ch.doc.id);
-                        window.SolarisCatalogDB.deleteOne('products', ch.doc.id);
-                    } else {
-                        const d = { id: ch.doc.id, ...ch.doc.data() };
-                        this.productsMap.set(ch.doc.id, d);
-                        changed.push(d);
+            // Use 5-minute safety overlap to eliminate device-vs-server clock skew gaps
+            const safeSince = new Date(Math.max(0, Number(sinceMs) - 300000));
+            this.unsubDelta = db.collection('products')
+                .where('updatedAt', '>', safeSince)
+                .onSnapshot(snap => {
+                    const changed = [];
+                    let maxTs = this.lastServerWatermarkMs;
+                    snap.docChanges().forEach(ch => {
+                        if (ch.type === 'removed') {
+                            this.productsMap.delete(ch.doc.id);
+                            window.SolarisCatalogDB.deleteOne('products', ch.doc.id);
+                        } else {
+                            const d = { id: ch.doc.id, ...ch.doc.data() };
+                            const ts = this._extractDocTimestampMs(d);
+                            if (ts > maxTs) maxTs = ts;
+                            this.productsMap.set(ch.doc.id, d);
+                            changed.push(d);
+                        }
+                    });
+                    if (changed.length > 0) {
+                        window.SolarisCatalogDB.putBatch('products', changed, false);
+                        this._persistWatermarkDebounced(maxTs || Date.now());
+                        window.SolarisSyncEngine?.markCloudSynced?.();
+                        this.notify(false);
                     }
+                }, () => {});
+        },
+
+        // Fast server-first delta pull (wakes stale sockets on tablet resume, reconnect, or manual sync)
+        async catchUpDelta(force = false) {
+            const now = Date.now();
+            if (!force && (this.isSyncing || (now - this._lastCatchUpMs < 4000))) {
+                return { ok: true, count: 0 };
+            }
+            this._lastCatchUpMs = now;
+            try {
+                const baseMs = this.lastServerWatermarkMs || (now - 300000);
+                const safeSince = new Date(Math.max(0, baseMs - 300000));
+                const snap = await db.collection('products')
+                    .where('updatedAt', '>', safeSince)
+                    .get({ source: 'server' });
+                const changed = [];
+                let maxTs = this.lastServerWatermarkMs;
+                snap.forEach(doc => {
+                    const d = { id: doc.id, ...doc.data() };
+                    const ts = this._extractDocTimestampMs(d);
+                    if (ts > maxTs) maxTs = ts;
+                    this.productsMap.set(doc.id, d);
+                    changed.push(d);
                 });
                 if (changed.length > 0) {
-                    window.SolarisCatalogDB.putBatch('products', changed, false);
-                    window.SolarisCatalogDB.setMeta('products_last_sync_ms', Date.now());
-                    this.notify();
+                    await window.SolarisCatalogDB.putBatch('products', changed, false);
+                    this._persistWatermarkDebounced(maxTs || Date.now());
+                    this.notify(true);
                 }
-            }, () => {});
+                if (force) {
+                    this.startDeltaListener(maxTs || Date.now());
+                }
+                window.SolarisSyncEngine?.markCloudSynced?.();
+                return { ok: true, count: changed.length };
+            } catch (e) {
+                return { ok: false, count: 0 };
+            }
         },
+
         async runFullSync() {
             if (this.isSyncing) return { ok: false, count: this.productsMap.size };
             this.isSyncing = true;
             try {
-                const snap = await db.collection('products').get();
+                const snap = await db.collection('products').get({ source: 'server' }).catch(() => db.collection('products').get());
                 const all = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+                let maxTs = 0;
                 if (all.length > 0) {
                     this.productsMap.clear();
-                    all.forEach(p => this.productsMap.set(p.id, p));
+                    all.forEach(p => {
+                        this.productsMap.set(p.id, p);
+                        const ts = this._extractDocTimestampMs(p);
+                        if (ts > maxTs) maxTs = ts;
+                    });
                     await window.SolarisCatalogDB.putBatch('products', all, true);
                 }
-                const nowMs = Date.now();
-                await window.SolarisCatalogDB.setMeta('products_last_sync_ms', nowMs);
-                this.notify();
-                this.startDeltaListener(nowMs);
+                const watermark = maxTs || Date.now();
+                this.lastServerWatermarkMs = watermark;
+                await window.SolarisCatalogDB.setMeta('products_last_sync_ms', watermark);
+                this.notify(true);
+                this.startDeltaListener(watermark);
+                window.SolarisSyncEngine?.markCloudSynced?.();
                 return { ok: true, count: all.length };
             } catch (e) {
                 return { ok: false, count: this.productsMap.size };
@@ -2075,17 +2394,26 @@
             const unsubVendors = db.collection('vendors').onSnapshot(snap => {
                 const list = snap.docs.map(d => ({ id: d.id, ...d.data() }));
                 setVendors(list);
-                window.SolarisCatalogDB.putBatch('vendors', list, true);
+                const changed = [];
+                snap.docChanges().forEach(ch => {
+                    if (ch.type === 'removed') {
+                        window.SolarisCatalogDB.deleteOne('vendors', ch.doc.id);
+                    } else {
+                        changed.push({ id: ch.doc.id, ...ch.doc.data() });
+                    }
+                });
+                if (changed.length > 0) {
+                    window.SolarisCatalogDB.putBatch('vendors', changed, false);
+                }
             }, () => {});
 
             const unsubShops = db.collection('shops').onSnapshot(snap => {
                 const list = snap.docs.map(d => ({ id: d.id, ...d.data() }));
                 setShops(list);
-                window.SolarisKHQREngine.syncAllowedShops(list);
-                if (list.length > 0) {
-                    window.SolarisPayWayVerifier?.loadLocalAbaCache();
-                }
                 try { localStorage.setItem('solaris_cached_shops_list', JSON.stringify(list)); } catch (e) {}
+                window.SolarisKHQREngine.syncAllowedShops(list);
+                window.SolarisPayWayVerifier?.loadLocalAbaCache();
+                if (!snap.metadata?.fromCache) window.SolarisSyncEngine?.markCloudSynced?.();
             }, () => {});
 
             const unsubDevices = db.collection('devices').onSnapshot(snap => {
@@ -2094,30 +2422,27 @@
 
             const unsubCust = db.collection('customers').onSnapshot(snap => {
                 setCustomers(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+                if (!snap.metadata?.fromCache) window.SolarisSyncEngine?.markCloudSynced?.();
             }, () => {});
 
-            const unsubLoyalty = db.collection('loyalty_programs').onSnapshot(snap => {
+            const unsubLoyalty = db.collection('loyalty_rules').onSnapshot(snap => {
                 setLoyaltyRules(snap.docs.map(d => ({ id: d.id, ...d.data() })));
             }, () => {});
 
-            const unsubCfg = db.collection('system').doc('config').onSnapshot(doc => {
-                if (doc.exists) {
-                    const d = doc.data() || {};
-                    setSystemConfig(prev => {
-                        const next = {
-                            ...prev,
-                            ...d,
-                            receiptTemplatesByShop: d.receiptTemplatesByShop || {}
-                        };
-                        try { localStorage.setItem('solaris_cached_system_config_v1', JSON.stringify(next)); } catch (e) {}
-                        return next;
-                    });
-                    if (d.appName) {
-                        document.title = `${d.appName} — POS Terminal`;
-                        try { localStorage.setItem('solaris_cached_app_name', d.appName); } catch (e) {}
-                    }
-                    if (d.renderListenerUrl) window.SolarisRenderBridge.setBaseUrl(d.renderListenerUrl, !!window.SolarisRenderBridge.eventSource);
+            const unsubCfg = db.collection('system_settings').doc('config').onSnapshot(doc => {
+                if (!doc.exists) return;
+                const d = doc.data() || {};
+                const nextCfg = {
+                    appName: d.appName || localStorage.getItem('solaris_cached_app_name') || 'POS Terminal',
+                    receiptTemplatesByShop: {},
+                    ...d
+                };
+                setSystemConfig(nextCfg);
+                if (nextCfg.appName) {
+                    document.title = `${nextCfg.appName} — POS Terminal`;
+                    try { localStorage.setItem('solaris_cached_app_name', nextCfg.appName); } catch (e) {}
                 }
+                try { localStorage.setItem('solaris_cached_system_config_v1', JSON.stringify(nextCfg)); } catch (e) {}
             }, () => {});
 
             return () => { unsubProd(); unsubVendors(); unsubShops(); unsubDevices(); unsubCust(); unsubLoyalty(); unsubCfg(); };
@@ -2127,6 +2452,7 @@
             products, vendors, shops, devices, customers, loyaltyRules, systemConfig,
             currentDeviceId,
             setLocalDevice: (id) => { localStorage.setItem('pos_deviceId', id); setCurrentDeviceId(id); },
+            forceLiveSync: () => window.SolarisSyncEngine.forceBidirectionalSync(),
             forceFullProductSync: () => window.SolarisSmartProductEngine.runFullSync()
         }), [products, vendors, shops, devices, customers, loyaltyRules, systemConfig, currentDeviceId]);
 
@@ -3176,8 +3502,9 @@
     // 7. STANDALONE POS HEADER BAR
     // ========================================================================
     const POSHeader = ({ userProfile, activeShop, activeShift, onOpenInstallModal, onOpenShiftModal, onOpenHistoryModal, onOpenDailyReportModal, onOpenBankAutoSumModal, onOpenKhqrSimulatorModal }) => {
-        const { systemConfig, forceFullProductSync } = useData();
+        const { systemConfig, forceLiveSync, forceFullProductSync } = useData();
         const [syncing, setSyncing] = useState(false);
+        const [syncState, setSyncState] = useState(() => window.SolarisSyncEngine?.getState() || { isOnline: true, isSyncing: false, pendingWrites: 0, queuedRetries: 0 });
         const [isFs, setIsFs] = useState(() => !!(document.fullscreenElement || document.webkitFullscreenElement));
         const [keepAwake, setKeepAwake] = useState(() => window.SolarisKeepAwakeManager.getState());
         const [pwaState, setPwaState] = useState(() => window.SolarisPWAManager.getState());
@@ -3242,9 +3569,10 @@
             const unsub1 = window.SolarisKeepAwakeManager.subscribe(setKeepAwake);
             const unsub2 = window.SolarisPWAManager.subscribe(setPwaState);
             const unsub3 = window.SolarisThemeManager?.subscribe(setThemeState) || (() => {});
+            const unsub4 = window.SolarisSyncEngine?.subscribe(setSyncState) || (() => {});
             const onFs = () => setIsFs(!!(document.fullscreenElement || document.webkitFullscreenElement));
             document.addEventListener('fullscreenchange', onFs);
-            return () => { unsub1(); unsub2(); unsub3(); document.removeEventListener('fullscreenchange', onFs); };
+            return () => { unsub1(); unsub2(); unsub3(); unsub4(); document.removeEventListener('fullscreenchange', onFs); };
         }, []);
 
         const themeMeta = useMemo(() => {
@@ -3254,6 +3582,16 @@
         }, [themeState.mode]);
 
         const handleSyncCatalog = async () => {
+            if (syncing) return;
+            setSyncing(true);
+            try {
+                await forceLiveSync();
+            } finally {
+                setSyncing(false);
+            }
+        };
+
+        const handleFullCatalogRebuild = async () => {
             if (syncing) return;
             setSyncing(true);
             try {
@@ -3345,12 +3683,12 @@
                         </button>
                     )}
 
-                    {/* Bank AutoSum */}
+                    {/* Bank AutoSum (Bank Icon) */}
                     <button
                         type="button"
                         onClick={onOpenBankAutoSumModal}
-                        className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-slate-800 hover:bg-emerald-600 text-emerald-400 hover:text-white border border-slate-700 hover:border-emerald-500 flex items-center justify-center transition"
-                        title="Bank AutoSum (Live Shift ABA Feed)"
+                        className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-slate-800 hover:bg-slate-700 text-emerald-400 hover:text-white border border-slate-700 flex items-center justify-center transition"
+                        title="Bank AutoSum (Live Shift ABA PayWay Feed)"
                         aria-label="Bank AutoSum"
                     >
                         <i className="fas fa-building-columns text-xs"></i>
@@ -3360,32 +3698,55 @@
                     <button
                         type="button"
                         onClick={onOpenKhqrSimulatorModal}
-                        className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-slate-800 hover:bg-rose-600 text-rose-400 hover:text-white border border-slate-700 hover:border-rose-500 flex items-center justify-center transition"
-                        title="Live Dynamic KHQR Simulator (PIN)"
+                        className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-slate-800 hover:bg-slate-700 text-rose-400 hover:text-white border border-slate-700 flex items-center justify-center transition"
+                        title="Live Dynamic KHQR Simulator (PIN Protected)"
+                        aria-label="Live Dynamic KHQR Simulator"
                     >
                         <i className="fas fa-qrcode text-xs"></i>
                     </button>
 
-                    {/* Customer Facing Display */}
-                    <button
-                        type="button"
-                        onClick={handleOpenCustomerDisplay}
-                        className="hidden sm:flex w-9 h-9 rounded-xl bg-slate-800 hover:bg-indigo-600 text-indigo-400 hover:text-white border border-slate-700 hover:border-indigo-500 items-center justify-center transition"
-                        title="Open Customer Display (POS-KHRQ)"
-                    >
-                        <i className="fas fa-tv text-xs"></i>
-                    </button>
-
-                    {/* Sync Catalog */}
-                    <button
-                        type="button"
-                        onClick={handleSyncCatalog}
-                        disabled={syncing}
-                        className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white border border-slate-700 flex items-center justify-center transition disabled:opacity-50"
-                        title="Sync Full Product Catalog"
-                    >
-                        <i className={`fas fa-sync-alt text-xs ${syncing ? 'fa-spin text-blue-400' : ''}`}></i>
-                    </button>
+                    {/* Live Sync Status & Fast Bidirectional Catch-Up */}
+                    {(() => {
+                        const isBusy = syncing || syncState.isSyncing;
+                        const pendingTotal = (syncState.pendingWrites || 0) + (syncState.queuedRetries || 0);
+                        const isOffline = !syncState.isOnline;
+                        const statusLabel = isOffline
+                            ? 'Offline'
+                            : isBusy
+                                ? 'Syncing'
+                                : pendingTotal > 0
+                                    ? `Queued (${pendingTotal})`
+                                    : 'Live';
+                        return (
+                            <button
+                                type="button"
+                                onClick={handleSyncCatalog}
+                                disabled={syncing}
+                                className={`h-8 sm:h-9 px-2 sm:px-2.5 rounded-xl border flex items-center justify-center gap-1.5 transition text-xs font-bold disabled:opacity-60 ${
+                                    isOffline
+                                        ? 'bg-amber-500/15 text-amber-300 border-amber-500/40 hover:bg-amber-500/25'
+                                        : isBusy
+                                            ? 'bg-blue-600/20 text-blue-300 border-blue-500/40'
+                                            : pendingTotal > 0
+                                                ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
+                                                : 'bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white border-slate-700'
+                                }`}
+                                title={`Firebase Live Sync: ${statusLabel} — Tap to force instant cloud <-> local catch-up`}
+                            >
+                                <span className={`w-2 h-2 rounded-full shrink-0 ${
+                                    isOffline
+                                        ? 'bg-amber-400'
+                                        : isBusy
+                                            ? 'bg-blue-400 animate-ping'
+                                            : pendingTotal > 0
+                                                ? 'bg-amber-400 animate-pulse'
+                                                : 'bg-emerald-400'
+                                }`}></span>
+                                <i className={`fas fa-sync-alt text-xs ${isBusy ? 'fa-spin text-blue-400' : ''}`}></i>
+                                <span className="hidden xl:inline">{statusLabel}</span>
+                            </button>
+                        );
+                    })()}
 
                     {/* Theme Mode Quick Toggle (System -> Daylight -> Current) */}
                     <button
@@ -3502,6 +3863,15 @@
                                     >
                                         <i className="fas fa-tv text-indigo-400 w-4 text-center"></i>
                                         <span>Customer Display</span>
+                                    </button>
+                                    <button
+                                        type="button"
+                                        disabled={syncing}
+                                        onClick={() => { setShowUserMenu(false); handleFullCatalogRebuild(); }}
+                                        className="w-full px-3 py-2 rounded-xl hover:bg-slate-800 text-slate-200 text-xs font-semibold flex items-center gap-2.5 transition text-left disabled:opacity-50"
+                                    >
+                                        <i className={`fas fa-database text-cyan-400 w-4 text-center ${syncing ? 'fa-spin' : ''}`}></i>
+                                        <span>Full Catalog Rebuild</span>
                                     </button>
                                     {!pwaState.isInstalled && (
                                         <button
@@ -8782,12 +9152,34 @@
             const unsub = db.collection('sales')
                 .where('timestamp', '>=', startOfDay)
                 .onSnapshot({ includeMetadataChanges: true }, snap => {
-                    const cloudToday = snap.docs
-                        .map(d => ({ id: d.id, ...d.data() }))
-                        .filter(s => s.shopId === activeShop.id)
+                    const cloudMap = new Map();
+                    snap.docs.forEach(d => {
+                        const data = d.data();
+                        if (data.shopId === activeShop.id) {
+                            cloudMap.set(d.id, {
+                                id: d.id,
+                                ...data,
+                                _syncPending: Boolean(d.metadata?.hasPendingWrites)
+                            });
+                        }
+                    });
+                    // Preserve any brand-new local sales not yet echoed by snapshot so UI never flickers
+                    if (window.SolarisLocalSalesStore) {
+                        window.SolarisLocalSalesStore.getSales().forEach(s => {
+                            if (!s?.id || s.shopId !== activeShop.id || cloudMap.has(s.id)) return;
+                            const dt = safeToDate(s.timestamp || s.createdAt);
+                            if (dt && dt >= startOfDay) {
+                                cloudMap.set(s.id, { ...s, _syncPending: true });
+                            }
+                        });
+                    }
+                    const mergedToday = Array.from(cloudMap.values())
                         .sort((a, b) => (safeToDate(b.timestamp || b.createdAt) || 0) - (safeToDate(a.timestamp || a.createdAt) || 0));
-                    setTodaySales(cloudToday);
+                    setTodaySales(mergedToday);
                     setTodaySalesLoading(false);
+                    if (!snap.metadata?.fromCache) {
+                        window.SolarisSyncEngine?.markCloudSynced?.();
+                    }
                 }, () => setTodaySalesLoading(false));
             return () => unsub();
         }, [activeShop?.id]);
@@ -9119,65 +9511,33 @@
             if (e.key !== 'Enter') return;
             const rawVal = String(e.currentTarget.value ?? searchTerm ?? '').trim();
             if (!rawVal) return;
-
             e.preventDefault();
 
-            const q = rawVal.toLowerCase();
-            const qCompact = q.replace(/[\s\-]/g, '');
-            const isLongNumeric = /^\d{8,}$/.test(qCompact);
+            const qLow = rawVal.toLowerCase();
+            const qCompact = qLow.replace(/[\s\-]/g, '');
+            const qNumStripped = /^\d{8,}$/.test(qCompact) ? qCompact.replace(/^0+/, '') : '';
 
-            // 1. O(1) exact barcode or product code lookup (fast path for barcode scanners across 9,000+ SKUs)
-            let matchedProduct =
-                barcodeIndex.exactMap.get(q) ||
-                barcodeIndex.compactMap.get(qCompact) ||
-                (isLongNumeric ? barcodeIndex.numericStrippedMap.get(qCompact.replace(/^0+/, '')) : null) ||
-                null;
+            let matched = barcodeIndex.exactMap.get(qLow)
+                || barcodeIndex.compactMap.get(qCompact)
+                || (qNumStripped ? barcodeIndex.numericStrippedMap.get(qNumStripped) : null);
 
-            // 2. Synchronous single-match fallback for manual typing (early-exit as soon as 2 matches are found)
-            if (!matchedProduct) {
-                let singleCandidate = null;
-                for (let i = 0; i < products.length; i++) {
-                    const p = products[i];
-                    const nameMatch = (p.name || '').toLowerCase().includes(q);
-                    const codeMatch = !nameMatch && String(p.code || '').toLowerCase().includes(q);
-                    let barcodeMatch = false;
-                    if (!nameMatch && !codeMatch) {
-                        if (p.barcode && String(p.barcode).toLowerCase().includes(q)) {
-                            barcodeMatch = true;
-                        } else if (Array.isArray(p.barcodes)) {
-                            for (let j = 0; j < p.barcodes.length; j++) {
-                                if (String(p.barcodes[j] || '').toLowerCase().includes(q)) {
-                                    barcodeMatch = true;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    if (nameMatch || codeMatch || barcodeMatch) {
-                        if (singleCandidate) {
-                            singleCandidate = null;
-                            break;
-                        }
-                        singleCandidate = p;
-                    }
-                }
-                if (singleCandidate) {
-                    matchedProduct = singleCandidate;
-                }
+            if (!matched && filteredProducts.length === 1) {
+                matched = filteredProducts[0];
             }
 
-            if (matchedProduct) {
-                addToCart(matchedProduct);
+            if (matched) {
+                addToCart(matched);
                 setSearchTerm('');
             } else {
-                showScanToast(`No product found for "${rawVal}"`, 'error');
+                showScanToast(`Product not found for "${rawVal}"`, 'error');
                 setSearchTerm('');
             }
             refocusSearchInput(true);
         };
 
         const handleProcessSale = async (paymentDetails) => {
-            if (!activeShop || !activeShift || activeShift.status !== 'open') {
+            if (!activeShop) return;
+            if (!activeShift || activeShift.status !== 'open') {
                 setShowPaymentModal(false);
                 setShowShiftModal(true);
                 setModalMsg({
@@ -9335,47 +9695,66 @@
                     }
                 }
 
-                // 3. Background Firestore Batch Commit (Merge-Safe Nested Writes + Direct Fallback)
+                // 3. Priority Split-Batch Firebase Sync (Ultra-Fast Sale/Shift/Customer Commit + Parallel Stock Sync)
                 const saleFirestoreDoc = { ...saleObj, timestamp: firebase.firestore.FieldValue.serverTimestamp() };
-                const batch = db.batch();
-                batch.set(saleRef, saleFirestoreDoc, { merge: true });
-                if (activeShop.manageStock !== false) {
-                    workingCart.forEach(item => {
-                        if (!item.productId) return;
-                        window.SolarisSmartProductEngine.applyLocalStockDelta(item.productId, activeShop.id, -item.quantity);
-                        batch.set(db.collection('products').doc(item.productId), {
-                            stockByShop: {
-                                [activeShop.id]: firebase.firestore.FieldValue.increment(-item.quantity)
-                            },
-                            updatedAt: firebase.firestore.FieldValue.serverTimestamp()
-                        }, { merge: true });
-                    });
-                }
-                if (selectedCustomerObj?.id) {
-                    const custUpdate = {
-                        visitCount: firebase.firestore.FieldValue.increment(1),
-                        totalSpent: firebase.firestore.FieldValue.increment(finalGrandTotal),
-                        lastVisit: firebase.firestore.FieldValue.serverTimestamp()
-                    };
-                    if (loyaltyEval.isExpired) custUpdate.points = updatedPointsBalance;
-                    else if (pointsEarned - pointsRedeemed !== 0) custUpdate.points = firebase.firestore.FieldValue.increment(pointsEarned - pointsRedeemed);
-                    batch.set(db.collection('customers').doc(selectedCustomerObj.id), custUpdate, { merge: true });
-                }
-                if (activeShift?.id) {
-                    const shiftInc = {
-                        totalSales: firebase.firestore.FieldValue.increment(finalGrandTotal),
-                        transactionCount: firebase.firestore.FieldValue.increment(1)
-                    };
-                    if (splitCashAmount > 0) shiftInc.totalCashSales = firebase.firestore.FieldValue.increment(splitCashAmount);
-                    if (splitKhqrAmount > 0) shiftInc.totalKHQRSales = firebase.firestore.FieldValue.increment(splitKhqrAmount);
-                    batch.set(db.collection('shifts').doc(activeShift.id), shiftInc, { merge: true });
-                }
-                batch.commit().catch((batchErr) => {
-                    console.warn('Sale batch commit failed, attempting direct saleRef fallback:', batchErr);
-                    saleRef.set(saleFirestoreDoc, { merge: true }).catch((fallbackErr) => {
-                        console.error('Direct saleRef fallback also failed:', fallbackErr);
-                    });
+
+                // Priority 1: Critical 1-3 doc batch (Sale + Shift + Customer) commits to Firebase in <200ms
+                const commitCriticalBatch = () => {
+                    const primaryBatch = db.batch();
+                    primaryBatch.set(saleRef, saleFirestoreDoc, { merge: true });
+                    if (selectedCustomerObj?.id) {
+                        const custUpdate = {
+                            visitCount: firebase.firestore.FieldValue.increment(1),
+                            totalSpent: firebase.firestore.FieldValue.increment(finalGrandTotal),
+                            lastVisit: firebase.firestore.FieldValue.serverTimestamp()
+                        };
+                        if (loyaltyEval.isExpired) custUpdate.points = updatedPointsBalance;
+                        else if (pointsEarned - pointsRedeemed !== 0) custUpdate.points = firebase.firestore.FieldValue.increment(pointsEarned - pointsRedeemed);
+                        primaryBatch.set(db.collection('customers').doc(selectedCustomerObj.id), custUpdate, { merge: true });
+                    }
+                    if (activeShift?.id) {
+                        const shiftInc = {
+                            totalSales: firebase.firestore.FieldValue.increment(finalGrandTotal),
+                            transactionCount: firebase.firestore.FieldValue.increment(1)
+                        };
+                        if (splitCashAmount > 0) shiftInc.totalCashSales = firebase.firestore.FieldValue.increment(splitCashAmount);
+                        if (splitKhqrAmount > 0) shiftInc.totalKHQRSales = firebase.firestore.FieldValue.increment(splitKhqrAmount);
+                        primaryBatch.set(db.collection('shifts').doc(activeShift.id), shiftInc, { merge: true });
+                    }
+                    return primaryBatch.commit();
+                };
+
+                window.SolarisSyncEngine.trackWrite(`Sale ${receiptNo}`, commitCriticalBatch, 3).catch((batchErr) => {
+                    console.warn('Primary sale batch failed, queuing direct saleRef fallback:', batchErr);
+                    window.SolarisSyncEngine.trackWrite(`Sale Fallback ${receiptNo}`, () => saleRef.set(saleFirestoreDoc, { merge: true }), 3).catch(() => {});
                 });
+
+                // Priority 2: Local 0ms stock update + parallel Firestore stock batch (avoids blocking Sale commit)
+                if (activeShop.manageStock !== false) {
+                    const stockTargets = workingCart.filter(item => item.productId);
+                    stockTargets.forEach(item => {
+                        window.SolarisSmartProductEngine.applyLocalStockDelta(item.productId, activeShop.id, -item.quantity);
+                    });
+                    if (stockTargets.length > 0) {
+                        const commitStockBatch = async () => {
+                            const CHUNK = 400;
+                            for (let i = 0; i < stockTargets.length; i += CHUNK) {
+                                const slice = stockTargets.slice(i, i + CHUNK);
+                                const stockBatch = db.batch();
+                                slice.forEach(item => {
+                                    stockBatch.set(db.collection('products').doc(item.productId), {
+                                        stockByShop: {
+                                            [activeShop.id]: firebase.firestore.FieldValue.increment(-item.quantity)
+                                        },
+                                        updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+                                    }, { merge: true });
+                                });
+                                await stockBatch.commit();
+                            }
+                        };
+                        window.SolarisSyncEngine.trackWrite(`Stock ${receiptNo}`, commitStockBatch, 3).catch(() => {});
+                    }
+                }
 
                 setShowPaymentModal(false);
                 setCart([]);
