@@ -6670,6 +6670,7 @@
         const [claimFreeProduct, setClaimFreeProduct] = useState(false);
         const [selectedRewardKey, setSelectedRewardKey] = useState('');
         const [manualDiscount, setManualDiscount] = useState('');
+        const [manualDiscountType, setManualDiscountType] = useState('pct'); // 'pct' (%) | 'amt' (៛)
         const [changeMode, setChangeMode] = useState('khr');
         const [khqrCurrency, setKhqrCurrency] = useState('KHR');
 
@@ -6817,8 +6818,13 @@
         const extraCatalogRewardPrice = (claimFreeProduct && resolvedRewardSelection?.source === 'catalog') ? resolvedRewardSelection.price : 0;
         const effectiveGrossTotal = total + extraCatalogRewardPrice;
 
-        const parsedManualDiscountPct = Math.max(0, Math.min(100, parseFloat(manualDiscount) || 0));
-        const parsedManualDiscount = Math.min(total, Math.round(total * (parsedManualDiscountPct / 100)));
+        const rawManualDiscountVal = parseFloat(String(manualDiscount || '').replace(/,/g, '')) || 0;
+        const parsedManualDiscount = manualDiscountType === 'pct'
+            ? Math.min(total, Math.round(total * (Math.max(0, Math.min(100, rawManualDiscountVal)) / 100)))
+            : Math.min(total, Math.max(0, Math.round(rawManualDiscountVal)));
+        const parsedManualDiscountPct = manualDiscountType === 'pct'
+            ? Math.max(0, Math.min(100, rawManualDiscountVal))
+            : (total > 0 ? Math.min(100, Number(((parsedManualDiscount / total) * 100).toFixed(2))) : 0);
         const maxRedeemable = Math.max(0, Math.min(availablePoints, total - parsedManualDiscount));
 
         const parsedRedemption = (claimFreeProduct && canClaimFreeReward && resolvedRewardSelection)
@@ -7178,6 +7184,7 @@
                 addedRewardProduct: (claimFreeProduct && resolvedRewardSelection?.source === 'catalog') ? resolvedRewardSelection.product : null,
                 manualDiscount: parsedManualDiscount,
                 manualDiscountPct: parsedManualDiscountPct,
+                manualDiscountType,
                 apvRef: parsedAba.apv || apvRefInput.trim(),
                 verifiedAba: parsedAba,
                 khqrCurrency
@@ -7398,15 +7405,31 @@
             setRedeemPoints(num.toString());
         };
 
-        const handleDiscountChange = (val) => {
-            if (val === '') { setManualDiscount(''); return; }
-            const pct = Math.max(0, Math.min(100, parseFloat(val) || 0));
-            setManualDiscount(String(pct));
-            const discountKhr = Math.min(total, Math.round(total * (pct / 100)));
-            const newMaxRedeem = Math.max(0, Math.min(availablePoints, total - discountKhr));
-            if ((parseInt(redeemPoints) || 0) > newMaxRedeem) {
-                setRedeemPoints(newMaxRedeem > 0 ? newMaxRedeem.toString() : '');
+        const handleDiscountChange = (val, typeOverride = manualDiscountType) => {
+            const cleanVal = String(val ?? '').replace(/,/g, '');
+            if (cleanVal === '') { setManualDiscount(''); return; }
+            if (typeOverride === 'amt') {
+                const amt = Math.max(0, Math.min(total, Math.round(parseFloat(cleanVal) || 0)));
+                setManualDiscount(String(amt));
+                const newMaxRedeem = Math.max(0, Math.min(availablePoints, total - amt));
+                if ((parseInt(redeemPoints) || 0) > newMaxRedeem) {
+                    setRedeemPoints(newMaxRedeem > 0 ? newMaxRedeem.toString() : '');
+                }
+            } else {
+                const pct = Math.max(0, Math.min(100, parseFloat(cleanVal) || 0));
+                setManualDiscount(String(pct));
+                const discountKhr = Math.min(total, Math.round(total * (pct / 100)));
+                const newMaxRedeem = Math.max(0, Math.min(availablePoints, total - discountKhr));
+                if ((parseInt(redeemPoints) || 0) > newMaxRedeem) {
+                    setRedeemPoints(newMaxRedeem > 0 ? newMaxRedeem.toString() : '');
+                }
             }
+        };
+
+        const handleDiscountTypeChange = (nextType) => {
+            if (nextType === manualDiscountType) return;
+            setManualDiscountType(nextType);
+            setManualDiscount('');
         };
 
         return (
@@ -8171,15 +8194,19 @@
                     </div>
 
                     <div className="p-4 bg-slate-900/60 border-t border-slate-700 space-y-3 shrink-0">
-                        {/* Manual Dis (%), Inline PIN Code Field & Payment Method Selector in Footer */}
+                        {/* Manual Dis (% or ៛ Amount), Inline PIN Code Field & Payment Method Selector in Footer */}
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 items-end">
                             <div>
                                 <div className="flex items-center justify-between gap-1 mb-1">
                                     <label className="text-[11px] font-bold text-slate-400 flex items-center gap-1 min-w-0 truncate">
-                                        <i className="fas fa-percent text-emerald-400 shrink-0"></i>
-                                        <span>Manual Dis (%)</span>
+                                        <i className={`fas ${manualDiscountType === 'pct' ? 'fa-percent' : 'fa-tag'} text-emerald-400 shrink-0`}></i>
+                                        <span>Manual Dis ({manualDiscountType === 'pct' ? '%' : '៛'})</span>
                                         {parsedManualDiscount > 0 && (
-                                            <span className="text-[10px] font-black text-emerald-400 truncate">(-៛{khrFormatter.format(parsedManualDiscount)})</span>
+                                            <span className="text-[10px] font-black text-emerald-400 truncate">
+                                                {manualDiscountType === 'pct'
+                                                    ? `(-៛${khrFormatter.format(parsedManualDiscount)})`
+                                                    : `(-${parsedManualDiscountPct}%)`}
+                                            </span>
                                         )}
                                     </label>
                                     {requiredDiscountPin && isDiscountUnlocked && (
@@ -8205,19 +8232,50 @@
                                             title="6-Digit Discount Authorization PIN"
                                         />
                                     )}
+                                    <div className="flex items-center bg-slate-800 p-0.5 rounded-lg border border-slate-600 h-[40px] shrink-0">
+                                        <button
+                                            type="button"
+                                            disabled={requiredDiscountPin && !isDiscountUnlocked}
+                                            onClick={() => handleDiscountTypeChange('pct')}
+                                            className={`px-2.5 h-full rounded-md text-xs font-black transition disabled:opacity-50 disabled:cursor-not-allowed ${
+                                                manualDiscountType === 'pct'
+                                                    ? 'bg-emerald-600 text-white shadow'
+                                                    : 'text-slate-400 hover:text-white'
+                                            }`}
+                                            title="Discount by Percentage (%)"
+                                        >
+                                            %
+                                        </button>
+                                        <button
+                                            type="button"
+                                            disabled={requiredDiscountPin && !isDiscountUnlocked}
+                                            onClick={() => handleDiscountTypeChange('amt')}
+                                            className={`px-2.5 h-full rounded-md text-xs font-black transition disabled:opacity-50 disabled:cursor-not-allowed ${
+                                                manualDiscountType === 'amt'
+                                                    ? 'bg-emerald-600 text-white shadow'
+                                                    : 'text-slate-400 hover:text-white'
+                                            }`}
+                                            title="Discount by Fixed Amount (៛)"
+                                        >
+                                            ៛
+                                        </button>
+                                    </div>
                                     <div className="relative flex-1 min-w-0">
                                         <input
-                                            type="number"
-                                            value={manualDiscount}
+                                            type={manualDiscountType === 'amt' ? 'text' : 'number'}
+                                            inputMode={manualDiscountType === 'amt' ? 'numeric' : 'decimal'}
+                                            value={manualDiscountType === 'amt' ? formatNumber(manualDiscount) : manualDiscount}
                                             onChange={e => handleDiscountChange(e.target.value)}
                                             disabled={requiredDiscountPin && !isDiscountUnlocked}
                                             placeholder="0"
                                             className="w-full bg-slate-800 text-emerald-300 font-bold pl-3 pr-7 py-2 rounded-lg border border-slate-600 focus:border-emerald-500 outline-none text-sm h-[40px] disabled:opacity-50 disabled:cursor-not-allowed"
                                             min="0"
-                                            max="100"
+                                            max={manualDiscountType === 'pct' ? '100' : total}
                                             step="any"
                                         />
-                                        <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-xs font-black text-slate-400 pointer-events-none">%</span>
+                                        <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-xs font-black text-slate-400 pointer-events-none">
+                                            {manualDiscountType === 'pct' ? '%' : '៛'}
+                                        </span>
                                     </div>
                                 </div>
                             </div>
@@ -8282,6 +8340,7 @@
                                     addedRewardProduct: (claimFreeProduct && resolvedRewardSelection?.source === 'catalog') ? resolvedRewardSelection.product : null,
                                     manualDiscount: parsedManualDiscount,
                                     manualDiscountPct: parsedManualDiscountPct,
+                                    manualDiscountType,
                                     apvRef: apvRefInput.trim(),
                                     verifiedAba: verifiedAbaPayload,
                                     khqrCurrency
@@ -8347,7 +8406,23 @@
         const debouncedSearch = useDebounce(searchTerm, 120);
         const searchInputRef = useRef(null);
         const [isVirtualKeyboardEnabled, setIsVirtualKeyboardEnabled] = useState(false);
+        const isVirtualKeyboardEnabledRef = useRef(false);
+        const isTogglingKeyboardRef = useRef(false);
+        const refocusTimerRef = useRef(null);
+        const pointerDownPosRef = useRef(null);
         const canViewDailySalesSummary = canAccessDailySalesSummary(userProfile);
+
+        const syncVirtualKeyboardState = useCallback((enabled) => {
+            const next = Boolean(enabled);
+            isVirtualKeyboardEnabledRef.current = next;
+            setIsVirtualKeyboardEnabled(next);
+            const el = searchInputRef.current;
+            if (el) {
+                const mode = next ? 'text' : 'none';
+                el.inputMode = mode;
+                el.setAttribute('inputmode', mode);
+            }
+        }, []);
 
         const isAnyModalOpen = Boolean(
             modalMsg.show ||
@@ -8384,53 +8459,143 @@
         const isAnyModalOpenRef = useRef(isAnyModalOpen);
         useEffect(() => {
             isAnyModalOpenRef.current = isAnyModalOpen;
-        }, [isAnyModalOpen]);
+            if (isAnyModalOpen && isVirtualKeyboardEnabledRef.current) {
+                syncVirtualKeyboardState(false);
+            }
+        }, [isAnyModalOpen, syncVirtualKeyboardState]);
+
+        const cancelPendingRefocus = useCallback(() => {
+            if (refocusTimerRef.current) {
+                clearTimeout(refocusTimerRef.current);
+                refocusTimerRef.current = null;
+            }
+        }, []);
 
         const refocusSearchInput = useCallback((force = false) => {
-            if (!force && isAnyModalOpenRef.current) return;
-            setTimeout(() => {
-                if (!force && isAnyModalOpenRef.current) return;
-                if (!searchInputRef.current) return;
+            if (isTogglingKeyboardRef.current) return;
+            if (!force && (isAnyModalOpenRef.current || isVirtualKeyboardEnabledRef.current)) return;
+            cancelPendingRefocus();
+            refocusTimerRef.current = setTimeout(() => {
+                refocusTimerRef.current = null;
+                if (isTogglingKeyboardRef.current) return;
+                if (!force && (isAnyModalOpenRef.current || isVirtualKeyboardEnabledRef.current)) return;
+                const el = searchInputRef.current;
+                if (!el) return;
                 const activeEl = document.activeElement;
                 const isTypingElsewhere = activeEl &&
                     activeEl !== document.body &&
-                    activeEl !== searchInputRef.current &&
+                    activeEl !== el &&
                     ['INPUT', 'TEXTAREA', 'SELECT'].includes(activeEl.tagName);
                 if (!isTypingElsewhere || force) {
-                    try {
-                        searchInputRef.current.focus({ preventScroll: true });
-                    } catch (e) {
-                        searchInputRef.current.focus();
+                    if (activeEl !== el) {
+                        try {
+                            el.focus({ preventScroll: true });
+                        } catch (e) {
+                            el.focus();
+                        }
                     }
                 }
-            }, 30);
-        }, []);
+            }, 40);
+        }, [cancelPendingRefocus]);
 
-        // Keep barcode scanner cursor continuously active across Desktop & Tablet whenever no modal or other input is focused
+        // Synchronous user-gesture toggle so iOS/iPadOS/Android reliably open or dismiss the soft keyboard on first tap
+        const handleToggleVirtualKeyboard = useCallback((e) => {
+            if (e) {
+                e.preventDefault();
+                e.stopPropagation();
+            }
+            cancelPendingRefocus();
+            isTogglingKeyboardRef.current = true;
+
+            const nextEnabled = !isVirtualKeyboardEnabledRef.current;
+            isVirtualKeyboardEnabledRef.current = nextEnabled;
+            setIsVirtualKeyboardEnabled(nextEnabled);
+
+            const el = searchInputRef.current;
+            if (el) {
+                const nextMode = nextEnabled ? 'text' : 'none';
+                el.inputMode = nextMode;
+                el.setAttribute('inputmode', nextMode);
+
+                if (nextEnabled) {
+                    // Force mobile OS to re-read inputMode="text" synchronously within the tap gesture
+                    if (document.activeElement === el) {
+                        el.blur();
+                    }
+                    try {
+                        el.focus({ preventScroll: true });
+                    } catch (err) {
+                        el.focus();
+                    }
+                    try {
+                        const len = el.value.length;
+                        el.setSelectionRange(len, len);
+                    } catch (err) {}
+                } else {
+                    // Dismiss on-screen keyboard cleanly, then silently re-arm hardware barcode scanner
+                    el.blur();
+                    requestAnimationFrame(() => {
+                        if (!isAnyModalOpenRef.current && !isVirtualKeyboardEnabledRef.current && searchInputRef.current) {
+                            try {
+                                searchInputRef.current.focus({ preventScroll: true });
+                            } catch (err) {
+                                searchInputRef.current.focus();
+                            }
+                        }
+                    });
+                }
+            }
+
+            requestAnimationFrame(() => {
+                isTogglingKeyboardRef.current = false;
+            });
+        }, [cancelPendingRefocus]);
+
+        useEffect(() => () => cancelPendingRefocus(), [cancelPendingRefocus]);
+
+        // Keep barcode scanner cursor continuously active across Desktop & Tablet whenever no modal or soft keyboard is active
         useEffect(() => {
-            if (!isAnyModalOpen) {
-                refocusSearchInput(true);
+            if (!isAnyModalOpen && !isVirtualKeyboardEnabledRef.current) {
+                refocusSearchInput(false);
             }
         }, [isAnyModalOpen, activeMobileTab, selectedCategory, selectedVendor, selectedQuickGroupId, viewMode, refocusSearchInput]);
 
         useEffect(() => {
+            const handlePointerDown = (e) => {
+                pointerDownPosRef.current = { x: e.clientX, y: e.clientY };
+            };
             const handleGlobalReclaimFocus = (e) => {
-                if (isAnyModalOpenRef.current) return;
+                const startPos = pointerDownPosRef.current;
+                pointerDownPosRef.current = null;
+
+                if (isAnyModalOpenRef.current || isTogglingKeyboardRef.current) return;
+
+                // Ignore scroll / swipe gestures so touch scrolling stays 60fps smooth
+                if (startPos && (Math.abs(e.clientX - startPos.x) > 10 || Math.abs(e.clientY - startPos.y) > 10)) {
+                    return;
+                }
+
                 const target = e.target;
-                if (target && target.closest && target.closest('input, textarea, select, [contenteditable="true"]')) {
+                if (target && target.closest && target.closest('input, textarea, select, [contenteditable="true"], [data-search-control="true"]')) {
+                    return;
+                }
+
+                if (isVirtualKeyboardEnabledRef.current) {
                     return;
                 }
                 refocusSearchInput(false);
             };
             const handleVisibilityOrFocus = () => {
-                if (!document.hidden && !isAnyModalOpenRef.current) {
+                if (!document.hidden && !isAnyModalOpenRef.current && !isVirtualKeyboardEnabledRef.current) {
                     refocusSearchInput(false);
                 }
             };
-            document.addEventListener('pointerup', handleGlobalReclaimFocus, true);
+            document.addEventListener('pointerdown', handlePointerDown, { capture: true, passive: true });
+            document.addEventListener('pointerup', handleGlobalReclaimFocus, { capture: true, passive: true });
             window.addEventListener('focus', handleVisibilityOrFocus);
             document.addEventListener('visibilitychange', handleVisibilityOrFocus);
             return () => {
+                document.removeEventListener('pointerdown', handlePointerDown, true);
                 document.removeEventListener('pointerup', handleGlobalReclaimFocus, true);
                 window.removeEventListener('focus', handleVisibilityOrFocus);
                 document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
@@ -9471,24 +9636,31 @@
 
                 {/* MAIN WORKSPACE SPLIT: LEFT CATALOG + RIGHT CURRENT TICKET */}
                 <div className="flex-1 flex gap-2.5 lg:gap-4 overflow-hidden relative min-h-0 p-2 sm:p-3">
-                    {/* LEFT: PRODUCT CATALOG */}
-                    <div className={`flex-1 flex flex-col min-w-0 min-h-0 bg-slate-900/40 rounded-xl border border-slate-800/80 p-2.5 sm:p-3 gap-2.5 overflow-hidden ${activeMobileTab === 'products' ? 'flex' : 'hidden md:flex'}`}>
-                        {/* Top Search, Shop Selector & View Switcher */}
-                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    {/* LEFT: Product Catalog & Barcode Search */}
+                    <div className={`flex-1 flex flex-col gap-2 min-w-0 overflow-hidden ${activeMobileTab === 'products' ? 'flex' : 'hidden md:flex'}`}>
+                        {/* Top Search & Branch Bar */}
+                        <div className="flex items-center gap-2 shrink-0">
                             {availableShops.length > 1 && (
                                 <select
                                     value={activeShop?.id || ''}
-                                    onChange={e => setActiveShopId(e.target.value)}
-                                    className="h-10 bg-slate-900 text-white px-3 rounded-xl border border-slate-700 text-xs font-bold outline-none focus:border-blue-500"
+                                    onChange={e => {
+                                        setActiveShopId(e.target.value);
+                                        refocusSearchInput(true);
+                                    }}
+                                    className="h-10 bg-slate-900 text-slate-200 px-3 rounded-xl border border-slate-700 focus:border-blue-500 outline-none text-xs font-bold shrink-0 max-w-[150px] sm:max-w-[180px] truncate"
+                                    title="Switch Active Shop"
                                 >
-                                    {availableShops.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
+                                    {availableShops.map(s => (
+                                        <option key={s.id} value={s.id}>{s.name}</option>
+                                    ))}
                                 </select>
                             )}
-                            <div className="relative flex-1 min-w-[180px]">
+                            <div className="relative flex-1 min-w-[180px]" data-search-control="true">
                                 <input
                                     ref={searchInputRef}
                                     type="text"
                                     inputMode={isVirtualKeyboardEnabled ? 'text' : 'none'}
+                                    enterKeyHint="search"
                                     autoComplete="off"
                                     autoCorrect="off"
                                     autoCapitalize="off"
@@ -9497,30 +9669,43 @@
                                     onChange={e => setSearchTerm(e.target.value)}
                                     onKeyDown={handleSearchKeyDown}
                                     onBlur={() => {
-                                        if (!isAnyModalOpenRef.current) {
-                                            setTimeout(() => {
-                                                const activeEl = document.activeElement;
-                                                const isOtherInput = activeEl &&
-                                                    activeEl !== document.body &&
-                                                    activeEl !== searchInputRef.current &&
-                                                    ['INPUT', 'TEXTAREA', 'SELECT'].includes(activeEl.tagName);
-                                                if (!isOtherInput) {
-                                                    setIsVirtualKeyboardEnabled(false);
-                                                    refocusSearchInput(false);
-                                                }
-                                            }, 20);
-                                        }
+                                        if (isTogglingKeyboardRef.current || isAnyModalOpenRef.current) return;
+                                        setTimeout(() => {
+                                            if (isTogglingKeyboardRef.current || isAnyModalOpenRef.current) return;
+                                            const activeEl = document.activeElement;
+                                            const isOtherInput = activeEl &&
+                                                activeEl !== document.body &&
+                                                activeEl !== searchInputRef.current &&
+                                                ['INPUT', 'TEXTAREA', 'SELECT'].includes(activeEl.tagName);
+                                            if (isVirtualKeyboardEnabledRef.current) {
+                                                // Cleanly return to Barcode Scanner mode once the user dismisses the soft keyboard or taps away
+                                                syncVirtualKeyboardState(false);
+                                                if (!isOtherInput) refocusSearchInput(false);
+                                            } else if (!isOtherInput) {
+                                                refocusSearchInput(false);
+                                            }
+                                        }, 50);
                                     }}
                                     placeholder={isVirtualKeyboardEnabled ? 'Type product name, code, or barcode...' : 'Ready for Barcode Scan (or tap keyboard icon)...'}
-                                    className="w-full h-10 bg-slate-900 text-white pl-9 pr-16 rounded-xl border border-slate-700 focus:border-blue-500 outline-none text-xs sm:text-sm font-medium"
+                                    className={`w-full h-10 bg-slate-900 text-white pl-9 pr-16 rounded-xl border outline-none text-xs sm:text-sm font-medium transition ${
+                                        isVirtualKeyboardEnabled
+                                            ? 'border-blue-500 ring-1 ring-blue-500/40'
+                                            : 'border-slate-700 focus:border-blue-500'
+                                    }`}
                                 />
-                                <i className={`fas ${isVirtualKeyboardEnabled ? 'fa-search text-blue-400' : 'fa-barcode text-emerald-400'} absolute left-3 top-1/2 -translate-y-1/2 text-sm`}></i>
+                                <i className={`fas ${isVirtualKeyboardEnabled ? 'fa-search text-blue-400' : 'fa-barcode text-emerald-400'} absolute left-3 top-1/2 -translate-y-1/2 text-sm pointer-events-none`}></i>
                                 <div className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-1">
                                     {searchTerm && (
                                         <button
                                             type="button"
-                                            onClick={() => { setSearchTerm(''); refocusSearchInput(true); }}
-                                            className="w-6 h-6 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-white flex items-center justify-center text-xs"
+                                            onMouseDown={e => e.preventDefault()}
+                                            onClick={() => {
+                                                setSearchTerm('');
+                                                if (searchInputRef.current) {
+                                                    try { searchInputRef.current.focus({ preventScroll: true }); } catch (err) { searchInputRef.current.focus(); }
+                                                }
+                                            }}
+                                            className="w-6 h-6 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-white flex items-center justify-center text-xs transition"
                                             title="Clear search"
                                         >
                                             <i className="fas fa-times"></i>
@@ -9528,13 +9713,12 @@
                                     )}
                                     <button
                                         type="button"
-                                        onClick={() => {
-                                            setIsVirtualKeyboardEnabled(prev => !prev);
-                                            setTimeout(() => searchInputRef.current?.focus(), 20);
-                                        }}
-                                        className={`w-7 h-7 rounded-lg flex items-center justify-center text-xs border transition ${
+                                        aria-pressed={isVirtualKeyboardEnabled}
+                                        onMouseDown={e => e.preventDefault()}
+                                        onClick={handleToggleVirtualKeyboard}
+                                        className={`w-7 h-7 rounded-lg flex items-center justify-center text-xs border transition active:scale-95 ${
                                             isVirtualKeyboardEnabled
-                                                ? 'bg-blue-600 text-white border-blue-400'
+                                                ? 'bg-blue-600 text-white border-blue-400 shadow-sm shadow-blue-900/40'
                                                 : 'bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-white border-slate-700'
                                         }`}
                                         title={isVirtualKeyboardEnabled ? 'Switch to Barcode Scanner Mode (Hide Keyboard)' : 'Enable On-Screen Keyboard'}
