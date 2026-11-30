@@ -5661,8 +5661,31 @@
         }
 
         const totalAmount = Math.max(0, Number(sale.grandTotal) || 0);
+        const voidCreditApplied = Math.max(0, Number(sale.voidCreditApplied) || 0);
+        const collectibleAmount = sale.netCollectedAmount !== undefined && sale.netCollectedAmount !== null && sale.netCollectedAmount !== ''
+            ? Math.max(0, Number(sale.netCollectedAmount) || 0)
+            : Math.max(0, totalAmount - voidCreditApplied);
         const rawMethod = String(sale.paymentMethod || 'Cash').trim();
         const lowerMethod = rawMethod.toLowerCase();
+
+        // Even Exchange (100% covered by Void Exchange Credit, ៛0 newly collected)
+        if (voidCreditApplied > 0 && collectibleAmount === 0) {
+            return {
+                cashAmount: 0,
+                khqrAmount: 0,
+                totalAmount,
+                collectibleAmount: 0,
+                voidCreditApplied,
+                isSplit: false,
+                isCash: false,
+                isBank: false,
+                isExchangeOnly: true,
+                hasCash: false,
+                hasBank: false,
+                normalizedMethod: 'Exchange Credit',
+                badgeLabel: 'EXCHANGE CREDIT'
+            };
+        }
 
         const hasExplicitSplitCash = sale.splitCashAmount !== undefined && sale.splitCashAmount !== null && sale.splitCashAmount !== '';
         const hasExplicitSplitKhqr = sale.splitKhqrAmount !== undefined && sale.splitKhqrAmount !== null && sale.splitKhqrAmount !== '';
@@ -5683,25 +5706,28 @@
                 cashAmount = explicitSplitCash;
                 khqrAmount = explicitSplitKhqr;
             } else if (explicitSplitCash !== null) {
-                cashAmount = Math.min(totalAmount, explicitSplitCash);
-                khqrAmount = Math.max(0, totalAmount - cashAmount);
+                cashAmount = Math.min(collectibleAmount, explicitSplitCash);
+                khqrAmount = Math.max(0, collectibleAmount - cashAmount);
             } else if (explicitSplitKhqr !== null) {
-                khqrAmount = Math.min(totalAmount, explicitSplitKhqr);
-                cashAmount = Math.max(0, totalAmount - khqrAmount);
+                khqrAmount = Math.min(collectibleAmount, explicitSplitKhqr);
+                cashAmount = Math.max(0, collectibleAmount - khqrAmount);
             } else {
                 // Fallback if a split record lacks explicit split fields
                 const tenderedCash = Math.max(0, Number(sale.amountTendered) || 0);
-                cashAmount = Math.min(totalAmount, tenderedCash);
-                khqrAmount = Math.max(0, totalAmount - cashAmount);
+                cashAmount = Math.min(collectibleAmount, tenderedCash);
+                khqrAmount = Math.max(0, collectibleAmount - cashAmount);
             }
 
             return {
                 cashAmount,
                 khqrAmount,
                 totalAmount,
+                collectibleAmount,
+                voidCreditApplied,
                 isSplit: true,
                 isCash: false,
                 isBank: false,
+                isExchangeOnly: false,
                 hasCash: cashAmount > 0,
                 hasBank: khqrAmount > 0,
                 normalizedMethod: 'Split (Cash + KHQR)',
@@ -5719,26 +5745,32 @@
         if (isBank) {
             return {
                 cashAmount: 0,
-                khqrAmount: totalAmount,
+                khqrAmount: collectibleAmount,
                 totalAmount,
+                collectibleAmount,
+                voidCreditApplied,
                 isSplit: false,
                 isCash: false,
                 isBank: true,
+                isExchangeOnly: false,
                 hasCash: false,
-                hasBank: totalAmount > 0,
+                hasBank: collectibleAmount > 0,
                 normalizedMethod: 'KHQR (ABA)',
                 badgeLabel: 'BANK (KHQR)'
             };
         }
 
         return {
-            cashAmount: totalAmount,
+            cashAmount: collectibleAmount,
             khqrAmount: 0,
             totalAmount,
+            collectibleAmount,
+            voidCreditApplied,
             isSplit: false,
             isCash: true,
             isBank: false,
-            hasCash: totalAmount > 0,
+            isExchangeOnly: false,
+            hasCash: collectibleAmount > 0,
             hasBank: false,
             normalizedMethod: 'Cash',
             badgeLabel: 'Cash'
@@ -8476,24 +8508,48 @@
                 const subtotal = finalItems.reduce((sum, i) => sum + ((Number(i.price) || 0) * (Number(i.quantity) || 1)), 0);
                 const totalCost = finalItems.reduce((sum, i) => sum + ((Number(i.cost) || 0) * (Number(i.quantity) || 1)), 0);
                 const discount = Number(paymentInfo.discount) || 0;
-                const grandTotal = Math.max(0, subtotal - discount);
+                const billAfterDiscount = Math.max(0, subtotal - discount);
+                const voidCreditApplied = Math.max(0, Number(paymentInfo.voidCreditApplied) || 0);
+                const linkedVoidSaleId = paymentInfo.linkedVoidSaleId || '';
+                const linkedVoidReceiptNo = paymentInfo.linkedVoidReceiptNo || '';
+                const linkedVoidItemsSummary = paymentInfo.linkedVoidItemsSummary || '';
+
+                // Strict No-Refund Policy Gate: New Bill After Discount must be >= Linked Void Credit
+                if (voidCreditApplied > 0 && billAfterDiscount < voidCreditApplied) {
+                    const shortfall = voidCreditApplied - billAfterDiscount;
+                    showPosAlert(
+                        'No-Refund Policy Enforced',
+                        `New bill (៛${khrFormatter.format(billAfterDiscount)}) is less than the linked void credit (៛${khrFormatter.format(voidCreditApplied)}). Please add at least ៛${khrFormatter.format(shortfall)} more.`,
+                        true
+                    );
+                    setIsProcessing(false);
+                    return;
+                }
+
+                const grandTotal = billAfterDiscount;
+                const netCollectedAmount = Math.max(0, billAfterDiscount - voidCreditApplied);
+                const isEvenExchange = voidCreditApplied > 0 && netCollectedAmount === 0;
 
                 const invoiceNo = window.SolarisInvoiceEngine
                     ? window.SolarisInvoiceEngine.allocateInvoiceNumber(currentShopObj, paymentInfo.invoiceNo)
                     : (paymentInfo.invoiceNo || `POS-${Date.now().toString().slice(-6)}`);
 
                 const saleRef = db.collection('sales').doc();
-                const isSplit = paymentInfo.method === 'Split' || paymentInfo.isSplitPayment === true;
-                const isCash = !isSplit && paymentInfo.method === 'Cash';
+                const isSplit = !isEvenExchange && (paymentInfo.method === 'Split' || paymentInfo.isSplitPayment === true);
+                const isCash = !isEvenExchange && !isSplit && paymentInfo.method === 'Cash';
                 const verifiedAba = paymentInfo.verifiedAba || null;
 
-                // Resolve exact Cash vs. Bank/KHQR split portions for shift & reporting propagation
-                const splitCashAmount = isSplit
-                    ? Math.min(grandTotal, Math.max(0, Number(paymentInfo.splitCashAmount) || 0))
-                    : (isCash ? grandTotal : 0);
-                const splitKhqrAmount = isSplit
-                    ? Math.max(0, grandTotal - splitCashAmount)
-                    : (!isCash ? grandTotal : 0);
+                // Resolve exact newly collected Cash vs. Bank/KHQR portions (excluding already-collected Void Credit)
+                const splitCashAmount = isEvenExchange
+                    ? 0
+                    : isSplit
+                        ? Math.min(netCollectedAmount, Math.max(0, Number(paymentInfo.splitCashAmount) || 0))
+                        : (isCash ? netCollectedAmount : 0);
+                const splitKhqrAmount = isEvenExchange
+                    ? 0
+                    : isSplit
+                        ? Math.max(0, netCollectedAmount - splitCashAmount)
+                        : (!isCash ? netCollectedAmount : 0);
 
                 let pointsEarned = 0;
                 if (selectedCustomerObj && grandTotal > 0) {
@@ -8533,17 +8589,23 @@
                     rewardProductClaimed: paymentInfo.rewardProductClaimed || null,
                     manualDiscount: Number(paymentInfo.manualDiscount) || 0,
                     manualDiscountPct: Number(paymentInfo.manualDiscountPct) || 0,
+                    manualDiscountType: paymentInfo.manualDiscountType || 'percent',
                     discount,
                     subtotal,
                     grandTotal,
                     totalCost,
-                    paymentMethod: isSplit ? 'Split (Cash + KHQR)' : (isCash ? 'Cash' : 'KHQR (ABA)'),
+                    linkedVoidSaleId: linkedVoidSaleId || '',
+                    linkedVoidReceiptNo: linkedVoidReceiptNo || '',
+                    linkedVoidItemsSummary: linkedVoidItemsSummary || '',
+                    voidCreditApplied,
+                    netCollectedAmount,
+                    paymentMethod: isEvenExchange ? 'Exchange Credit' : (isSplit ? 'Split (Cash + KHQR)' : (isCash ? 'Cash' : 'KHQR (ABA)')),
                     isSplitPayment: isSplit,
                     splitCashAmount,
                     splitKhqrAmount,
                     splitCashUSD: isSplit ? (Number(paymentInfo.splitCashUSD) || 0) : 0,
                     splitCashKHR: isSplit ? (Number(paymentInfo.splitCashKHR) || 0) : 0,
-                    amountTendered: Number(paymentInfo.tendered) || grandTotal,
+                    amountTendered: isEvenExchange ? 0 : (Number(paymentInfo.tendered) || netCollectedAmount),
                     tenderedUSD: Number(paymentInfo.tenderedUSD) || 0,
                     tenderedKHR: Number(paymentInfo.tenderedKHR) || 0,
                     exchangeRate: Number(paymentInfo.exchangeRate) || 4000,
@@ -8564,6 +8626,34 @@
                 // 0ms Local Ledger Record & Stock Decrement
                 if (window.SolarisLocalSalesStore) {
                     window.SolarisLocalSalesStore.recordSale(saleData);
+                    // One-Time Use Guard: Mark the original voided sale as EXCHANGED immediately in local ledger
+                    if (linkedVoidSaleId) {
+                        const existingLocalOrig = window.SolarisLocalSalesStore.getSales().find(s => s && s.id === linkedVoidSaleId);
+                        if (existingLocalOrig) {
+                            window.SolarisLocalSalesStore.recordSale({
+                                ...existingLocalOrig,
+                                voidCreditRedeemed: true,
+                                linkedReplacementSaleId: saleRef.id,
+                                linkedReplacementReceiptNo: invoiceNo,
+                                voidCreditRedeemedAt: nowIso
+                            });
+                        }
+                    }
+                }
+
+                // Update in-memory todaySales for the original voided sale immediately
+                if (linkedVoidSaleId) {
+                    setTodaySales(prev => prev.map(s =>
+                        s.id === linkedVoidSaleId
+                            ? {
+                                ...s,
+                                voidCreditRedeemed: true,
+                                linkedReplacementSaleId: saleRef.id,
+                                linkedReplacementReceiptNo: invoiceNo,
+                                voidCreditRedeemedAt: nowIso
+                            }
+                            : s
+                    ));
                 }
 
                 const batch = db.batch();
@@ -8572,6 +8662,18 @@
                     timestamp: firebase.firestore.FieldValue.serverTimestamp(),
                     createdAt: firebase.firestore.FieldValue.serverTimestamp()
                 });
+
+                // Atomic One-Time Use Lock on the Original Voided Sale in the same Firestore batch
+                if (linkedVoidSaleId) {
+                    const origVoidRef = db.collection('sales').doc(linkedVoidSaleId);
+                    batch.set(origVoidRef, {
+                        voidCreditRedeemed: true,
+                        linkedReplacementSaleId: saleRef.id,
+                        linkedReplacementReceiptNo: invoiceNo,
+                        voidCreditRedeemedAt: firebase.firestore.FieldValue.serverTimestamp(),
+                        updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+                    }, { merge: true });
+                }
 
                 if (currentShopObj?.manageStock !== false) {
                     finalItems.forEach(item => {
@@ -8959,6 +9061,7 @@
                         total={cartTotal}
                         cart={cart}
                         products={shopAvailableProducts}
+                        todaySales={todaySales}
                         loyaltyRule={activeLoyaltyRule}
                         customer={selectedCustomerObj}
                         shop={currentShopObj}
@@ -10664,6 +10767,15 @@
                     voidBankAmount += breakdown.khqrAmount;
                     return;
                 }
+                // Include partial voided item amounts under No-Refund Policy (original funds stay in Cash/Bank)
+                if (Array.isArray(d.voidedItems) && d.voidedItems.length > 0) {
+                    const partialVoidAmt = d.voidedItems.reduce((sum, vi) => sum + (Number(vi.amount) || ((Number(vi.price) || 0) * (Number(vi.quantity) || 0))), 0);
+                    if (partialVoidAmt > 0) {
+                        voidAmount += partialVoidAmt;
+                        if (breakdown.isBank) voidBankAmount += partialVoidAmt;
+                        else voidCashAmount += partialVoidAmt;
+                    }
+                }
                 activeCount++;
                 const disc = Number(d.discount) || (Number(d.manualDiscount || 0) + Number(d.redemptionAmount || 0));
                 const sub = Number(d.subtotal) || (rev + disc);
@@ -11648,7 +11760,7 @@
     };
 
     // --- PHASE 2 & 4: Payment Modal (Cash, ABA KHQR & Split Cash + KHQR with Live Dynamic KHQR & Auto-Verification) ---
-    const PaymentModal = ({ total, cart = [], products = [], loyaltyRule = null, customer, shop, systemConfig, onConfirm, onCancel, isProcessing }) => {
+    const PaymentModal = ({ total, cart = [], products = [], todaySales = [], loyaltyRule = null, customer, shop, systemConfig, onConfirm, onCancel, isProcessing }) => {
         const [method, setMethod] = useState('Cash'); // 'Cash' | 'KHQR' | 'Split'
         const [tenderedKHR, setTenderedKHR] = useState('');
         const [tenderedUSD, setTenderedUSD] = useState('');
@@ -11659,109 +11771,155 @@
         const [claimFreeProduct, setClaimFreeProduct] = useState(false);
         const [selectedRewardKey, setSelectedRewardKey] = useState(''); // 'cart:{productId}' or 'catalog:{productId}'
         const [manualDiscount, setManualDiscount] = useState('');
+        const [manualDiscountType, setManualDiscountType] = useState('percent'); // 'percent' | 'amount'
         const [changeMode, setChangeMode] = useState('khr'); // 'dual' ($ + ៛) or 'khr' (All ៛)
         const [khqrCurrency, setKhqrCurrency] = useState('KHR'); // 'KHR' or 'USD'
 
-        // Solaris KHQR & ABA PayWay Live Verification States
-        const [freshKhqrConfig, setFreshKhqrConfig] = useState(shop?.khqrConfig || null);
-        const [apvRefInput, setApvRefInput] = useState('');
-        const [localToast, setLocalToast] = useState('');
-        const [isCheckingLiveAba, setIsCheckingLiveAba] = useState(false);
-        const [verifiedAbaPayload, setVerifiedAbaPayload] = useState(null);
-        const [collisionCandidateAba, setCollisionCandidateAba] = useState(null);
-        const [unmatchedLiveAbaList, setUnmatchedLiveAbaList] = useState([]);
-        const [liveDiagTelemetry, setLiveDiagTelemetry] = useState({
-            pollCount: 0,
-            lastLatencyMs: 0,
-            source: 'Ready',
-            lastCheckedTime: '',
-            lastSeenTrx: null
-        });
-        const hasAutoConfirmedRef = useRef(false);
-        const pollCounterRef = useRef(0);
+        // Phase 2B: Link Voided Invoice / Item (Open Exchange Credit) States
+        const [showVoidPicker, setShowVoidPicker] = useState(false);
+        const [voidSearchTerm, setVoidSearchTerm] = useState('');
+        const [selectedVoidCredit, setSelectedVoidCredit] = useState(null);
+        const [cloudVoidedSales, setCloudVoidedSales] = useState([]);
+        const [loadingVoidCredits, setLoadingVoidCredits] = useState(false);
 
-        // Manual Discount 6-Digit PIN Authorization States (Per-Branch via shop.discountPin)
-        const requiredDiscountPin = useMemo(() => {
-            const rawPin = String(shop?.discountPin || '').replace(/\D/g, '');
-            return rawPin.length === 6 ? rawPin : '';
-        }, [shop?.discountPin]);
+        // Fetch recent unredeemed voided sales (last 14 days) for this shop from Firestore
+        useEffect(() => {
+            if (!shop?.id || window.SolarisPayWayVerifier?.isQuotaExceeded) return;
+            let active = true;
+            setLoadingVoidCredits(true);
+            const fourteenDaysAgo = new Date();
+            fourteenDaysAgo.setDate(fourteenDaysAgo.getDate() - 14);
+            fourteenDaysAgo.setHours(0, 0, 0, 0);
+
+            db.collection('sales')
+                .where('timestamp', '>=', fourteenDaysAgo)
+                .limit(300)
+                .get()
+                .then(snap => {
+                    if (!active) return;
+                    const list = snap.docs
+                        .map(d => ({ id: d.id, ...d.data() }))
+                        .filter(s => s.shopId === shop.id && (s.status === 'void' || (Array.isArray(s.voidedItems) && s.voidedItems.length > 0)));
+                    setCloudVoidedSales(list);
+                })
+                .catch(() => {})
+                .finally(() => {
+                    if (active) setLoadingVoidCredits(false);
+                });
+            return () => { active = false; };
+        }, [shop?.id]);
+
+        // Consolidate all unredeemed OPEN CREDIT voided invoices/items for the current shop
+        const openVoidCredits = useMemo(() => {
+            const mergedMap = new Map();
+            const addCandidate = (s) => {
+                if (!s || !s.id) return;
+                if (shop?.id && s.shopId && s.shopId !== shop.id) return;
+                mergedMap.set(s.id, { ...(mergedMap.get(s.id) || {}), ...s });
+            };
+
+            if (window.SolarisLocalSalesStore) {
+                window.SolarisLocalSalesStore.getSales().forEach(addCandidate);
+            }
+            (cloudVoidedSales || []).forEach(addCandidate);
+            (todaySales || []).forEach(addCandidate);
+
+            const credits = [];
+            mergedMap.forEach(s => {
+                // One-Time Use Guard: exclude already-exchanged voided sales
+                if (s.voidCreditRedeemed || s.linkedReplacementReceiptNo) return;
+
+                if (s.status === 'void') {
+                    const amt = Math.max(0, Number(s.grandTotal) || 0);
+                    if (amt <= 0) return;
+                    const itemsSummary = (s.items || []).map(i => `${i.quantity}x ${i.name}`).join(', ');
+                    credits.push({
+                        saleId: s.id,
+                        receiptNo: s.receiptNo || s.id.slice(0, 8),
+                        voidType: 'Full Void',
+                        creditAmount: amt,
+                        itemsSummary: itemsSummary || 'Voided Bill',
+                        voidReason: s.voidReason || 'Full Bill Void',
+                        voidedBy: s.voidedBy || s.cashierName || 'Staff',
+                        voidDate: s.voidedAt || s.updatedAt || s.timestamp || s.createdAt
+                    });
+                } else if (Array.isArray(s.voidedItems) && s.voidedItems.length > 0) {
+                    const amt = s.voidedItems.reduce(
+                        (sum, vi) => sum + (Number(vi.amount) || ((Number(vi.price) || 0) * (Number(vi.quantity) || 0))),
+                        0
+                    );
+                    if (amt <= 0) return;
+                    const itemsSummary = s.voidedItems.map(vi => `${vi.quantity}x ${vi.name}`).join(', ');
+                    credits.push({
+                        saleId: s.id,
+                        receiptNo: s.receiptNo || s.id.slice(0, 8),
+                        voidType: 'Partial Void',
+                        creditAmount: amt,
+                        itemsSummary,
+                        voidReason: s.lastVoidReason || s.voidedItems[0]?.reason || 'Partial Item Void',
+                        voidedBy: s.lastVoidedBy || s.voidedItems[0]?.voidedBy || 'Staff',
+                        voidDate: s.lastVoidedAt || s.voidedItems[0]?.voidedAt || s.timestamp || s.createdAt
+                    });
+                }
+            });
+
+            return credits.sort((a, b) => (safeToDate(b.voidDate) || 0) - (safeToDate(a.voidDate) || 0));
+        }, [shop?.id, todaySales, cloudVoidedSales]);
+
+        const filteredOpenVoidCredits = useMemo(() => {
+            const q = voidSearchTerm.trim().toLowerCase();
+            if (!q) return openVoidCredits;
+            return openVoidCredits.filter(c =>
+                c.receiptNo.toLowerCase().includes(q) ||
+                c.itemsSummary.toLowerCase().includes(q) ||
+                c.voidReason.toLowerCase().includes(q)
+            );
+        }, [openVoidCredits, voidSearchTerm]);
+
+        // 6-Digit Manual Discount PIN Security (Branch-scoped via Shop & Location)
         const [discountPinInput, setDiscountPinInput] = useState('');
+        const requiredDiscountPin = useMemo(() => {
+            const clean = String(shop?.discountPin || '').replace(/\D/g, '');
+            return clean.length === 6 ? clean : '';
+        }, [shop?.discountPin]);
         const isDiscountUnlocked = !requiredDiscountPin || discountPinInput === requiredDiscountPin;
 
-        const [billRef] = useState(() => {
-            if (window.SolarisInvoiceEngine) {
-                return window.SolarisInvoiceEngine.peekNextInvoiceNumber(shop);
-            }
-            const fallbackPrefix = String(shop?.name || 'POS').replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(-3).padStart(3, 'X');
-            return `${fallbackPrefix}-000000001`;
-        });
-        const [khqrInitiatedAt] = useState(() => Date.now());
-        const validDurationSec = Math.max(60, (Number(shop?.khqrConfig?.qrValidMinutes) || 2) * 60);
-        const [khqrExpiresAt, setKhqrExpiresAt] = useState(() => Date.now() + validDurationSec * 1000);
-        const [remainingValidSec, setRemainingValidSec] = useState(validDurationSec);
-
-        // Fetch fresh khqrConfig backup from `payway_secrets/{shop.id}` using quota-safe cache if needed
-        useEffect(() => {
-            if (shop?.khqrConfig) {
-                setFreshKhqrConfig(shop.khqrConfig);
-                if (Number(shop.khqrConfig.exchangeRate) >= 100) {
-                    setExchangeRate(Number(shop.khqrConfig.exchangeRate));
-                }
-            }
-            if (shop?.id && window.SolarisKHQREngine) {
-                window.SolarisKHQREngine.getStaffPaywaySecrets(shop.id).then(sec => {
-                    if (sec?.khqrConfigBackup) {
-                        const backup = sec.khqrConfigBackup;
-                        setFreshKhqrConfig(prev => ({ ...backup, ...(prev || {}) }));
-                        if (Number(backup.exchangeRate) >= 100 && !shop?.khqrConfig?.exchangeRate) {
-                            setExchangeRate(Number(backup.exchangeRate));
-                        }
-                    }
-                }).catch(() => {});
-            }
-        }, [shop?.id, shop?.khqrConfig]);
-
-        const cfg = freshKhqrConfig || shop?.khqrConfig || {};
-        const effectiveShop = useMemo(() => ({ ...(shop || {}), khqrConfig: cfg }), [shop, cfg]);
-
-        // Evaluate Customer Points & Expiration Status against Branch Rule
-        const loyaltyStatus = useMemo(() => {
-            return evaluateCustomerLoyaltyStatus(customer, loyaltyRule);
-        }, [customer, loyaltyRule]);
-
+        // Loyalty Program Evaluation & Eligible Free Reward Products
+        const loyaltyStatus = useMemo(
+            () => evaluateCustomerLoyaltyStatus(customer, loyaltyRule),
+            [customer, loyaltyRule]
+        );
         const availablePoints = loyaltyStatus.effectivePoints;
-        const requiredRedeemPts = loyaltyRule ? (Number(loyaltyRule.redeemPointsRequired) || 0) : 0;
-        const canClaimFreeReward = !!(customer && loyaltyRule && requiredRedeemPts > 0 && availablePoints >= requiredRedeemPts);
+        const requiredRedeemPts = Number(loyaltyRule?.redeemPointsRequired) || 0;
+        const canClaimFreeReward = Boolean(
+            customer && loyaltyRule && requiredRedeemPts > 0 && availablePoints >= requiredRedeemPts
+        );
 
-        // 1. Eligible items ALREADY in the current cart
         const eligibleCartRewardItems = useMemo(() => {
-            if (!loyaltyRule || !customer || !Array.isArray(cart) || cart.length === 0) return [];
-            const maxPrice = Number(loyaltyRule.maxRewardPriceKhr) || Infinity;
-            const eligibleIds = Array.isArray(loyaltyRule.eligibleProductIds) ? loyaltyRule.eligibleProductIds : [];
-
-            return cart
+            if (!loyaltyRule || !customer) return [];
+            const maxPrice = Number(loyaltyRule.maxRewardPriceKhr) || 0;
+            const allowedIds = Array.isArray(loyaltyRule.eligibleProductIds) ? loyaltyRule.eligibleProductIds : [];
+            return (cart || [])
                 .filter(item => {
                     const price = Number(item.price) || 0;
-                    const priceOk = price > 0 && price <= maxPrice;
-                    const idOk = eligibleIds.length === 0 || eligibleIds.includes(item.productId);
-                    return priceOk && idOk;
+                    const priceOk = maxPrice <= 0 || price <= maxPrice;
+                    const idOk = allowedIds.length === 0 || allowedIds.includes(item.productId);
+                    return price > 0 && priceOk && idOk;
                 })
                 .sort((a, b) => (Number(b.price) || 0) - (Number(a.price) || 0));
         }, [loyaltyRule, customer, cart]);
 
-        // 2. Eligible catalog products (so cashier can still add & redeem a free reward product even if not in cart yet!)
         const eligibleCatalogRewardProducts = useMemo(() => {
-            if (!loyaltyRule || !customer || !Array.isArray(products) || products.length === 0) return [];
-            const maxPrice = Number(loyaltyRule.maxRewardPriceKhr) || Infinity;
-            const eligibleIds = Array.isArray(loyaltyRule.eligibleProductIds) ? loyaltyRule.eligibleProductIds : [];
-            const inCartIds = new Set((cart || []).map(i => i.productId));
-
-            return products
-                .filter(p => !inCartIds.has(p.id))
+            if (!loyaltyRule || !customer) return [];
+            const maxPrice = Number(loyaltyRule.maxRewardPriceKhr) || 0;
+            const allowedIds = Array.isArray(loyaltyRule.eligibleProductIds) ? loyaltyRule.eligibleProductIds : [];
+            const inCartSet = new Set((cart || []).map(i => i.productId));
+            return (products || [])
                 .filter(p => {
-                    const price = getEffectiveShopPrice(p, shop?.id);
-                    const priceOk = price > 0 && price <= maxPrice;
-                    const idOk = eligibleIds.length === 0 || eligibleIds.includes(p.id);
+                    if (!p || inCartSet.has(p.id)) return false;
+                    const shopPrice = getEffectiveShopPrice(p, shop?.id);
+                    const priceOk = shopPrice > 0 && (maxPrice <= 0 || shopPrice <= maxPrice);
+                    const idOk = allowedIds.length === 0 || allowedIds.includes(p.id);
                     return priceOk && idOk;
                 })
                 .sort((a, b) => getEffectiveShopPrice(b, shop?.id) - getEffectiveShopPrice(a, shop?.id))
@@ -11808,8 +11966,12 @@
             : 0;
         const effectiveGrossTotal = total + extraCatalogRewardPrice;
 
-        const parsedManualDiscountPct = Math.max(0, Math.min(100, parseFloat(manualDiscount) || 0));
-        const parsedManualDiscount = Math.min(total, Math.round(total * (parsedManualDiscountPct / 100)));
+        const parsedManualDiscountPct = manualDiscountType === 'percent'
+            ? Math.max(0, Math.min(100, parseFloat(manualDiscount) || 0))
+            : 0;
+        const parsedManualDiscount = manualDiscountType === 'percent'
+            ? Math.min(total, Math.round(total * (parsedManualDiscountPct / 100)))
+            : Math.min(total, Math.max(0, Math.round(parseFloat(String(manualDiscount).replace(/,/g, '')) || 0)));
         const maxRedeemable = Math.max(0, Math.min(availablePoints, total - parsedManualDiscount));
 
         const parsedRedemption = (claimFreeProduct && canClaimFreeReward && resolvedRewardSelection)
@@ -11821,11 +11983,14 @@
             : parsedRedemption;
         
         const totalDiscount = parsedRedemption + parsedManualDiscount;
-        const netTotal = Math.max(0, effectiveGrossTotal - totalDiscount);
+        const billAfterDiscount = Math.max(0, effectiveGrossTotal - totalDiscount);
+        const voidCreditApplied = selectedVoidCredit ? Math.max(0, Number(selectedVoidCredit.creditAmount) || 0) : 0;
+        const isVoidCreditShortfall = Boolean(selectedVoidCredit && billAfterDiscount < voidCreditApplied);
+        const voidShortfallAmount = isVoidCreditShortfall ? (voidCreditApplied - billAfterDiscount) : 0;
+        const isEvenExchange = Boolean(selectedVoidCredit && !isVoidCreditShortfall && billAfterDiscount === voidCreditApplied);
+        const netTotal = isVoidCreditShortfall ? 0 : Math.max(0, billAfterDiscount - voidCreditApplied);
 
-        // --- NEW: Auto-select Exact Amount & Live Format Logic ---
         const [autoExact, setAutoExact] = useState(true);
-
         useEffect(() => {
             if (autoExact && method === 'Cash') {
                 setTenderedKHR(String(netTotal));
@@ -11905,18 +12070,50 @@
         const isSplitValid = method === 'Split' && netTotal > 0 && splitCashAmount > 0 && splitKhqrAmount > 0;
 
         // Unified Active KHQR Target (Full Net Total for KHQR tab, or Exact Remaining Balance for Split tab)
-        const isKhqrActive = method === 'KHQR' || isSplitValid;
+        const isKhqrActive = !isVoidCreditShortfall && netTotal > 0 && (method === 'KHQR' || isSplitValid);
         const activeKhqrAmountKhr = method === 'Split' ? splitKhqrAmount : netTotal;
         const usdEquivalent = (activeKhqrAmountKhr / validRate).toFixed(2);
 
-        const canPay = method === 'KHQR'
-            ? true
-            : method === 'Split'
-                ? isSplitValid
-                : totalTendered >= netTotal;
+        const canPay = isVoidCreditShortfall
+            ? false
+            : isEvenExchange
+                ? true
+                : method === 'KHQR'
+                    ? true
+                    : method === 'Split'
+                        ? isSplitValid
+                        : totalTendered >= netTotal;
 
-        const isBranchKhqrEnabled = !!(cfg?.enabled || cfg?.baseEmvPayload || cfg?.staticQrImage);
+        // KHQR & ABA PayWay Auto-Verification States
+        const effectiveShop = shop || {};
+        const cfg = effectiveShop?.khqrConfig || {};
         const isPaywayAutoVerifyEnabled = cfg?.paywayVerifyEnabled !== false;
+        const [billRef] = useState(() =>
+            window.SolarisInvoiceEngine
+                ? window.SolarisInvoiceEngine.peekNextInvoiceNumber(effectiveShop)
+                : `POS-${Date.now().toString().slice(-6)}`
+        );
+        const [khqrInitiatedAt] = useState(() => Date.now());
+        const [khqrExpiresAt, setKhqrExpiresAt] = useState(() => {
+            const validMins = Math.max(1, Number(cfg?.qrValidMinutes) || 2);
+            return Date.now() + validMins * 60 * 1000;
+        });
+        const [remainingValidSec, setRemainingValidSec] = useState(() => Math.max(60, (Number(cfg?.qrValidMinutes) || 2) * 60));
+        const [apvRefInput, setApvRefInput] = useState('');
+        const [verifiedAbaPayload, setVerifiedAbaPayload] = useState(null);
+        const [collisionCandidateAba, setCollisionCandidateAba] = useState(null);
+        const [unmatchedLiveAbaList, setUnmatchedLiveAbaList] = useState([]);
+        const [isCheckingLiveAba, setIsCheckingLiveAba] = useState(false);
+        const [localToast, setLocalToast] = useState('');
+        const [liveDiagTelemetry, setLiveDiagTelemetry] = useState({
+            pollCount: 0,
+            lastLatencyMs: 0,
+            source: 'Ready',
+            lastCheckedTime: '',
+            lastSeenTrx: null
+        });
+        const pollCounterRef = useRef(0);
+        const hasAutoConfirmedRef = useRef(false);
 
         const extractedEmvMeta = useMemo(() => {
             if (!cfg?.baseEmvPayload || !window.SolarisKHQREngine) return { merchantName: null, mid: null };
@@ -12234,6 +12431,11 @@
                 addedRewardProduct: (claimFreeProduct && resolvedRewardSelection?.source === 'catalog') ? resolvedRewardSelection.product : null,
                 manualDiscount: parsedManualDiscount,
                 manualDiscountPct: parsedManualDiscountPct,
+                manualDiscountType,
+                linkedVoidSaleId: selectedVoidCredit?.saleId || '',
+                linkedVoidReceiptNo: selectedVoidCredit?.receiptNo || '',
+                linkedVoidItemsSummary: selectedVoidCredit?.itemsSummary || '',
+                voidCreditApplied,
                 apvRef: parsedAba.apv || apvRefInput.trim(),
                 verifiedAba: parsedAba,
                 khqrCurrency
@@ -12324,28 +12526,16 @@
                         })
                         .slice(0, 5); // Increased from 3 to 5 for better rush visibility
                     setUnmatchedLiveAbaList(recentUnclaimedAfterQr);
-
-                    const latestSeen = candidates[0]?.parsedAba || null;
-                    const activeTransport = window.SolarisBrowserMTProto?.isConnected
-                        ? 'MTProto Direct'
-                        : (window.SolarisRenderBridge?.isConnected
-                            ? 'Render Live SSE'
-                            : (window.SolarisPayWayVerifier?.lastPollTelemetry?.source || 'Bot+Cloud Stream'));
-
                     setLiveDiagTelemetry({
                         pollCount: pollCounterRef.current,
-                        lastLatencyMs: window.SolarisPayWayVerifier?.lastPollTelemetry?.latencyMs || elapsedMs,
-                        source: activeTransport,
-                        lastCheckedTime: new Date().toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' }),
-                        lastSeenTrx: latestSeen ? `${latestSeen.currency === 'KHR' ? '៛' : '$'}${latestSeen.amount} (APV:${latestSeen.apv})` : null
+                        lastLatencyMs: elapsedMs,
+                        source: updatesRes.sourceMode || 'Live',
+                        lastCheckedTime: new Date().toLocaleTimeString(),
+                        lastSeenTrx: candidates[0]?.parsedAba?.trxId || null
                     });
                 }
-
-                if (includeClipboard) {
-                    triggerToast(`No matching payment (${Number(activeKhqrAmountKhr || 0).toLocaleString()} ៛) after ${new Date(khqrInitiatedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })} yet.`);
-                }
             } catch (err) {
-                console.warn("Live ABA check warning:", err);
+                console.warn('Live ABA payment check warning:', err);
             } finally {
                 if (includeClipboard) setIsCheckingLiveAba(false);
             }
@@ -12480,18 +12670,31 @@
             setRedeemPoints(String(parsed));
         };
 
-        const handleDiscountChange = (val) => {
+        const handleDiscountChange = (val, nextType = manualDiscountType) => {
             if (val === '') {
                 setManualDiscount('');
                 return;
             }
-            const clampedPct = Math.max(0, Math.min(100, parseFloat(val) || 0));
-            setManualDiscount(val);
-            const newManualAmt = Math.min(total, Math.round(total * (clampedPct / 100)));
+            let newManualAmt = 0;
+            if (nextType === 'percent') {
+                const clampedPct = Math.max(0, Math.min(100, parseFloat(val) || 0));
+                setManualDiscount(val);
+                newManualAmt = Math.min(total, Math.round(total * (clampedPct / 100)));
+            } else {
+                const rawAmt = Math.max(0, Math.min(total, Math.round(parseFloat(String(val).replace(/,/g, '')) || 0)));
+                setManualDiscount(String(rawAmt));
+                newManualAmt = rawAmt;
+            }
             const newMaxRedeem = Math.max(0, Math.min(availablePoints, total - newManualAmt));
             if ((parseInt(redeemPoints, 10) || 0) > newMaxRedeem) {
                 setRedeemPoints(newMaxRedeem > 0 ? newMaxRedeem.toString() : '');
             }
+        };
+
+        const handleToggleDiscountType = (nextType) => {
+            if (nextType === manualDiscountType) return;
+            setManualDiscountType(nextType);
+            setManualDiscount('');
         };
 
         // Shared Live Dynamic ABA KHQR & Auto-Verification Panel (Reused by both ABA KHQR tab & Split right column)
@@ -12584,7 +12787,7 @@
                             ) : (
                                 <>
                                     <span className="text-xs sm:text-sm font-black text-[#26A9C8]">
-                                        ${usdEquivalent}
+                                        ${usdEquivalent} USD
                                     </span>
                                     <span className="text-stone-300">•</span>
                                     <span className="text-[10px] font-bold text-[#004861]">
@@ -12592,13 +12795,15 @@
                                     </span>
                                 </>
                             )}
-                            <span className="text-stone-300">•</span>
-                            <span className="text-[9px] font-mono font-bold text-stone-500">
-                                {billRef}
-                            </span>
+                            {billRef && (
+                                <>
+                                    <span className="text-stone-300">•</span>
+                                    <span className="text-[9px] font-mono font-bold text-stone-500">{billRef}</span>
+                                </>
+                            )}
                         </div>
 
-                        {/* QR Frame with Corner Brackets */}
+                        {/* QR Code Container with Corner Brackets */}
                         <div className="relative p-3 my-0.5 flex items-center justify-center">
                             <div className="w-6 h-6 border-t-[2.5px] border-l-[2.5px] border-stone-300 rounded-tl-xl absolute top-0 left-0 pointer-events-none"></div>
                             <div className="w-6 h-6 border-t-[2.5px] border-r-[2.5px] border-stone-300 rounded-tr-xl absolute top-0 right-0 pointer-events-none"></div>
@@ -12610,47 +12815,49 @@
                                     <>
                                         <img
                                             src={qrImageDataUrl}
-                                            alt={`ABA KHQR (${khqrCurrency})`}
-                                            className="w-40 h-40 sm:w-44 sm:h-44 object-contain"
+                                            alt="Dynamic ABA KHQR"
+                                            className="w-full h-full object-contain"
                                         />
-                                        {(!cfg?.staticQrImage || cfg?.baseEmvPayload) && (
-                                            <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
-                                                <div className="w-8 h-8 rounded-full bg-white p-[2px] shadow-md flex items-center justify-center">
-                                                    <div className="w-full h-full rounded-full bg-[#E1232E] flex items-center justify-center">
-                                                        <svg viewBox="0 0 36 36" className="w-4 h-4 text-white">
-                                                            <rect x="9.5" y="9.5" width="17" height="17" rx="1.5" fill="none" stroke="currentColor" strokeWidth="2.2" />
-                                                            <rect x="9.5" y="9.5" width="17" height="17" rx="1.5" fill="none" stroke="currentColor" strokeWidth="2.2" transform="rotate(45 18 18)" />
-                                                            <path d="M20.5 14.8 A 4.2 4.2 0 1 0 20.5 21.2" fill="none" stroke="currentColor" strokeWidth="2.3" strokeLinecap="round" />
-                                                        </svg>
-                                                    </div>
+                                        <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
+                                            <div className="w-8 h-8 rounded-full bg-white p-[2px] shadow-md flex items-center justify-center">
+                                                <div className="w-full h-full rounded-full bg-[#E1232E] flex items-center justify-center">
+                                                    <svg viewBox="0 0 36 36" className="w-4 h-4 text-white">
+                                                        <rect x="9.5" y="9.5" width="17" height="17" rx="1.5" fill="none" stroke="currentColor" strokeWidth="2.2" />
+                                                        <rect x="9.5" y="9.5" width="17" height="17" rx="1.5" fill="none" stroke="currentColor" strokeWidth="2.2" transform="rotate(45 18 18)" />
+                                                        <path d="M20.5 14.8 A 4.2 4.2 0 1 0 20.5 21.2" fill="none" stroke="currentColor" strokeWidth="2.3" strokeLinecap="round" />
+                                                    </svg>
                                                 </div>
                                             </div>
-                                        )}
+                                        </div>
                                     </>
                                 ) : (
-                                    <div className="w-40 h-40 rounded-xl border-2 border-dashed border-stone-200 flex flex-col items-center justify-center text-stone-400 p-3 text-center text-xs">
-                                        <i className="fas fa-qrcode text-2xl mb-1.5 opacity-40"></i>
-                                        <span>Configure QR in Settings &rarr; KHQR</span>
+                                    <div className="w-full h-full rounded-xl border-2 border-dashed border-stone-200 flex flex-col items-center justify-center text-stone-400 p-3 text-center text-xs">
+                                        <i className="fas fa-qrcode text-2xl mb-1 opacity-40"></i>
+                                        <span>Configure KHQR in Settings</span>
                                     </div>
                                 )}
                             </div>
                         </div>
 
-                        {/* Merchant Name & Account Details */}
-                        <div className="mt-2 text-center z-10">
-                            <div className="text-[14px] font-extrabold text-stone-700 tracking-wide uppercase leading-snug">
-                                {String(accountName).toUpperCase()}
+                        {/* Merchant Info */}
+                        <div className="mt-1.5 text-center z-10">
+                            <div className="text-[13px] font-extrabold text-stone-700 tracking-wide uppercase leading-snug">
+                                {accountName}
                             </div>
-                            <div className="text-[10px] font-bold text-stone-500 mt-0.5 tracking-wider">
-                                MID: {displayMid}
-                            </div>
-                            <div className="text-[9.5px] font-mono font-bold text-stone-400 mt-0.5">
-                                {khqrCurrency === 'USD' ? `USD: ${usdAccount}` : `KHR: ${khrAccount}`}
-                            </div>
+                            {displayMid && (
+                                <div className="text-[9.5px] font-bold text-stone-500 mt-0.5 tracking-wider">
+                                    MID: {displayMid}
+                                </div>
+                            )}
+                            {(khrAccount || usdAccount) && (
+                                <div className="text-[9px] font-mono font-bold text-stone-400 mt-0.5">
+                                    {khqrCurrency === 'USD' ? `USD: ${usdAccount || 'N/A'}` : `KHR: ${khrAccount || 'N/A'}`}
+                                </div>
+                            )}
                         </div>
 
-                        {/* KHQR & Accepted Cards Footer */}
-                        <div className="w-full mt-3.5 pt-2 flex items-end justify-start gap-2.5 z-10 pr-10 border-t border-stone-100">
+                        {/* Member of KHQR Footer */}
+                        <div className="w-full mt-3 pt-2 flex items-end justify-start gap-2.5 z-10 pr-10 border-t border-stone-100">
                             <div className="flex flex-col items-start pr-2.5 border-r border-stone-300">
                                 <span className="text-[7px] italic text-stone-500 leading-none mb-0.5">Member of</span>
                                 <span className="text-[12px] font-black tracking-wider text-[#E1232E] leading-none">KHQR</span>
@@ -12658,10 +12865,10 @@
                             <div className="flex flex-col items-start">
                                 <span className="text-[7px] italic text-stone-500 leading-none mb-0.5">Accepted here</span>
                                 <div className="flex items-center gap-1">
-                                    <div className="h-[16px] px-1.5 rounded-[3px] bg-[#26A9C8] text-white flex items-center justify-center text-[6px] font-black tracking-wider">
+                                    <div className="h-[15px] px-1.5 rounded-[3px] bg-[#26A9C8] text-white flex items-center justify-center text-[6px] font-black tracking-wider">
                                         ABA PAY
                                     </div>
-                                    <div className="h-[16px] px-1.5 rounded-[3px] bg-white border border-stone-200 flex items-center justify-center text-[6px] font-black italic text-[#1A1F71]">
+                                    <div className="h-[15px] px-1.5 rounded-[3px] bg-white border border-stone-200 flex items-center justify-center text-[6px] font-black italic text-[#1A1F71]">
                                         VISA
                                     </div>
                                 </div>
@@ -12799,17 +13006,187 @@
                     )}
 
                     <div className="p-3.5 sm:p-4 border-b border-slate-700 text-center shrink-0">
-                        <h2 className="text-slate-400 text-[11px] uppercase font-bold tracking-wider mb-0.5">Total Amount Due</h2>
-                        {totalDiscount > 0 && (
-                            <div className="text-xs text-slate-400 line-through">
-                                Subtotal: ៛{new Intl.NumberFormat('en-US').format(total)}
+                        <h2 className="text-slate-400 text-[11px] uppercase font-bold tracking-wider mb-0.5">
+                            {selectedVoidCredit ? 'Net Balance Due to Pay' : 'Total Amount Due'}
+                        </h2>
+                        {(totalDiscount > 0 || selectedVoidCredit) && (
+                            <div className="text-xs text-slate-400 flex flex-wrap items-center justify-center gap-2">
+                                <span>New Bill: <strong className="text-slate-200 font-mono">៛{khrFormatter.format(billAfterDiscount)}</strong></span>
+                                {selectedVoidCredit && (
+                                    <span className="text-purple-300 font-mono font-bold">
+                                        • Void Credit ({selectedVoidCredit.receiptNo}): -៛{khrFormatter.format(voidCreditApplied)}
+                                    </span>
+                                )}
                             </div>
                         )}
-                        <div className="text-2xl sm:text-3xl md:text-4xl font-bold text-white">៛{new Intl.NumberFormat('en-US').format(netTotal)}</div>
-                        <div className="text-xs text-slate-400 mt-0.5">≈ ${new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(netTotal / validRate)}</div>
+                        <div className={`text-2xl sm:text-3xl md:text-4xl font-bold ${isVoidCreditShortfall ? 'text-rose-400' : isEvenExchange ? 'text-purple-300' : 'text-white'}`}>
+                            {isVoidCreditShortfall
+                                ? `Add ៛${khrFormatter.format(voidShortfallAmount)}`
+                                : `៛${new Intl.NumberFormat('en-US').format(netTotal)}`}
+                        </div>
+                        <div className="text-xs text-slate-400 mt-0.5">
+                            {isEvenExchange
+                                ? 'Even Exchange • ៛0 Balance Due'
+                                : `≈ $${new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(netTotal / validRate)}`}
+                        </div>
                     </div>
                     
                     <div className="p-3.5 sm:p-4 space-y-3 overflow-y-auto flex-1 flex flex-col">
+                        {/* Phase 2B: Link Voided Bill / Item (No-Refund Exchange Credit) Picker */}
+                        <div className={`p-3 rounded-xl border transition-colors ${
+                            isVoidCreditShortfall
+                                ? 'bg-rose-950/35 border-rose-500/60'
+                                : selectedVoidCredit
+                                    ? 'bg-purple-950/30 border-purple-500/50'
+                                    : 'bg-slate-900/60 border-slate-700'
+                        }`}>
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="flex items-center gap-2 min-w-0">
+                                    <i className={`fas fa-exchange-alt text-xs ${selectedVoidCredit ? 'text-purple-400' : 'text-amber-400'}`}></i>
+                                    <span className="text-xs font-bold text-slate-200 truncate">
+                                        {selectedVoidCredit
+                                            ? `Linked Void Credit: ${selectedVoidCredit.receiptNo} (-៛${khrFormatter.format(voidCreditApplied)})`
+                                            : 'Link Voided Bill / Item (Exchange Credit)'}
+                                    </span>
+                                    {!selectedVoidCredit && openVoidCredits.length > 0 && (
+                                        <span className="px-1.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40 text-[10px] font-black font-mono">
+                                            {openVoidCredits.length} Open
+                                        </span>
+                                    )}
+                                </div>
+
+                                <div className="flex items-center gap-1.5 shrink-0">
+                                    {selectedVoidCredit && (
+                                        <button
+                                            type="button"
+                                            onClick={() => setSelectedVoidCredit(null)}
+                                            className="px-2.5 py-1 rounded-lg bg-red-500/20 hover:bg-red-600 text-red-300 hover:text-white border border-red-500/40 text-[11px] font-bold transition"
+                                        >
+                                            <i className="fas fa-unlink mr-1"></i>Unlink
+                                        </button>
+                                    )}
+                                    <button
+                                        type="button"
+                                        onClick={() => setShowVoidPicker(prev => !prev)}
+                                        className="px-3 py-1 rounded-lg bg-purple-600/25 hover:bg-purple-600 text-purple-200 hover:text-white border border-purple-500/40 text-[11px] font-bold transition flex items-center gap-1.5"
+                                    >
+                                        <i className={`fas ${showVoidPicker ? 'fa-chevron-up' : 'fa-search'}`}></i>
+                                        <span>{showVoidPicker ? 'Hide List' : (selectedVoidCredit ? 'Change' : 'Select Void Credit')}</span>
+                                    </button>
+                                </div>
+                            </div>
+
+                            {/* Strict No-Refund Policy Shortfall Warning */}
+                            {isVoidCreditShortfall && (
+                                <div className="mt-2.5 p-2.5 rounded-lg bg-rose-500/20 border border-rose-500/50 text-rose-200 text-xs flex items-start gap-2">
+                                    <i className="fas fa-ban text-rose-400 mt-0.5 shrink-0"></i>
+                                    <span>
+                                        <strong>No-Refund Policy:</strong> New bill after discount (<strong>៛{khrFormatter.format(billAfterDiscount)}</strong>) is lower than the linked voided credit (<strong>៛{khrFormatter.format(voidCreditApplied)}</strong>). Please add at least <strong className="text-amber-300 font-mono">៛{khrFormatter.format(voidShortfallAmount)}</strong> more to match or exceed the voided credit.
+                                    </span>
+                                </div>
+                            )}
+
+                            {/* Breakdown Strip when Validly Linked */}
+                            {selectedVoidCredit && !isVoidCreditShortfall && (
+                                <div className="mt-2 pt-2 border-t border-purple-500/30 grid grid-cols-3 gap-2 text-[11px] font-mono">
+                                    <div className="bg-slate-900/80 px-2.5 py-1.5 rounded-lg border border-slate-700">
+                                        <span className="text-[9px] font-sans uppercase text-slate-400 block">New Bill After Disc.</span>
+                                        <strong className="text-slate-100">៛{khrFormatter.format(billAfterDiscount)}</strong>
+                                    </div>
+                                    <div className="bg-purple-950/60 px-2.5 py-1.5 rounded-lg border border-purple-500/40">
+                                        <span className="text-[9px] font-sans uppercase text-purple-300 block">Void Credit ({selectedVoidCredit.voidType})</span>
+                                        <strong className="text-purple-300">-៛{khrFormatter.format(voidCreditApplied)}</strong>
+                                    </div>
+                                    <div className="bg-emerald-950/50 px-2.5 py-1.5 rounded-lg border border-emerald-500/40">
+                                        <span className="text-[9px] font-sans uppercase text-emerald-300 block">Net Balance Due</span>
+                                        <strong className="text-emerald-400">៛{khrFormatter.format(netTotal)}</strong>
+                                    </div>
+                                </div>
+                            )}
+
+                            {/* Collapsible Open Void Credits Picker */}
+                            {showVoidPicker && (
+                                <div className="mt-2.5 pt-2.5 border-t border-slate-700/80 space-y-2 animate-fade-in-up">
+                                    <div className="relative">
+                                        <input
+                                            type="text"
+                                            value={voidSearchTerm}
+                                            onChange={e => setVoidSearchTerm(e.target.value)}
+                                            placeholder="Search Open Void Credits by Original Invoice # or product..."
+                                            className="w-full bg-slate-800 text-white pl-8 pr-7 py-1.5 rounded-lg border border-slate-600 focus:border-purple-500 outline-none text-xs"
+                                        />
+                                        <i className="fas fa-search absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 text-[11px]"></i>
+                                        {voidSearchTerm && (
+                                            <button
+                                                type="button"
+                                                onClick={() => setVoidSearchTerm('')}
+                                                className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                                            >
+                                                <i className="fas fa-times-circle text-xs"></i>
+                                            </button>
+                                        )}
+                                    </div>
+
+                                    <div className="max-h-40 overflow-y-auto rounded-lg border border-slate-700 divide-y divide-slate-800 bg-slate-950/60">
+                                        {loadingVoidCredits && filteredOpenVoidCredits.length === 0 ? (
+                                            <div className="p-4 text-center text-xs text-slate-400">Loading open void credits...</div>
+                                        ) : filteredOpenVoidCredits.length === 0 ? (
+                                            <div className="p-4 text-center text-xs text-slate-500">
+                                                No unredeemed OPEN CREDIT voids found for this shop.
+                                            </div>
+                                        ) : filteredOpenVoidCredits.map(vc => {
+                                            const isSelected = selectedVoidCredit?.saleId === vc.saleId;
+                                            const wouldShortfall = billAfterDiscount < vc.creditAmount;
+                                            return (
+                                                <button
+                                                    key={vc.saleId}
+                                                    type="button"
+                                                    onClick={() => {
+                                                        setSelectedVoidCredit(vc);
+                                                        setShowVoidPicker(false);
+                                                    }}
+                                                    className={`w-full text-left px-3 py-2 flex items-center justify-between gap-2 text-xs transition ${
+                                                        isSelected
+                                                            ? 'bg-purple-600/25 border-l-2 border-purple-400'
+                                                            : 'hover:bg-slate-800/80'
+                                                    }`}
+                                                >
+                                                    <div className="min-w-0 flex-1">
+                                                        <div className="flex items-center gap-1.5 flex-wrap">
+                                                            <span className="font-mono font-black text-blue-300">{vc.receiptNo}</span>
+                                                            <span className={`px-1.5 py-0.2 rounded text-[9px] font-black uppercase border ${
+                                                                vc.voidType === 'Full Void'
+                                                                    ? 'bg-red-500/20 text-red-300 border-red-500/40'
+                                                                    : 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                                                            }`}>
+                                                                {vc.voidType}
+                                                            </span>
+                                                            <span className="text-[10px] text-slate-500 font-mono">
+                                                                {safeFormatDateTime(vc.voidDate, '')}
+                                                            </span>
+                                                        </div>
+                                                        <div className="text-[11px] text-slate-300 truncate mt-0.5" title={vc.itemsSummary}>
+                                                            {vc.itemsSummary}
+                                                        </div>
+                                                    </div>
+                                                    <div className="text-right shrink-0">
+                                                        <div className="font-mono font-black text-purple-300">
+                                                            ៛{khrFormatter.format(vc.creditAmount)}
+                                                        </div>
+                                                        {wouldShortfall ? (
+                                                            <span className="text-[9px] text-rose-400 font-bold">Need +៛{khrFormatter.format(vc.creditAmount - billAfterDiscount)}</span>
+                                                        ) : (
+                                                            <span className="text-[9px] text-emerald-400 font-bold">Ready to Link</span>
+                                                        )}
+                                                    </div>
+                                                </button>
+                                            );
+                                        })}
+                                    </div>
+                                </div>
+                            )}
+                        </div>
+
                         {/* Loyalty Points Section */}
                         {customer && (
                             <div className="bg-slate-900/60 p-3 rounded-lg border border-slate-700 space-y-2">
@@ -13467,13 +13844,13 @@
                     </div>
 
                     <div className="p-4 bg-slate-900/60 border-t border-slate-700 space-y-3 shrink-0">
-                        {/* Manual Dis (%), Inline PIN Code Field & Payment Method Selector in Footer */}
+                        {/* Manual Dis (% / ៛), Inline PIN Code Field & Payment Method Selector in Footer */}
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 items-end">
                             <div>
                                 <div className="flex items-center justify-between gap-1 mb-1">
                                     <label className="text-[11px] font-bold text-slate-400 flex items-center gap-1 min-w-0 truncate">
-                                        <i className="fas fa-percent text-emerald-400 shrink-0"></i>
-                                        <span>Manual Dis (%)</span>
+                                        <i className={`fas ${manualDiscountType === 'percent' ? 'fa-percent' : 'fa-tag'} text-emerald-400 shrink-0`}></i>
+                                        <span>Manual Dis ({manualDiscountType === 'percent' ? '%' : '៛'})</span>
                                         {parsedManualDiscount > 0 && (
                                             <span className="text-[10px] font-black text-emerald-400 truncate">
                                                 (-៛{khrFormatter.format(parsedManualDiscount)})
@@ -13509,6 +13886,34 @@
                                             title="6-Digit Discount Authorization PIN"
                                         />
                                     )}
+                                    <div className="flex bg-slate-800 p-0.5 rounded-lg border border-slate-700 h-[40px] shrink-0">
+                                        <button
+                                            type="button"
+                                            disabled={requiredDiscountPin && !isDiscountUnlocked}
+                                            onClick={() => handleToggleDiscountType('percent')}
+                                            className={`px-2.5 rounded-md text-xs font-black transition disabled:opacity-40 disabled:cursor-not-allowed ${
+                                                manualDiscountType === 'percent'
+                                                    ? 'bg-emerald-600 text-white shadow'
+                                                    : 'text-slate-400 hover:text-white'
+                                            }`}
+                                            title="Discount by Percentage (%)"
+                                        >
+                                            %
+                                        </button>
+                                        <button
+                                            type="button"
+                                            disabled={requiredDiscountPin && !isDiscountUnlocked}
+                                            onClick={() => handleToggleDiscountType('amount')}
+                                            className={`px-2.5 rounded-md text-xs font-black transition disabled:opacity-40 disabled:cursor-not-allowed ${
+                                                manualDiscountType === 'amount'
+                                                    ? 'bg-emerald-600 text-white shadow'
+                                                    : 'text-slate-400 hover:text-white'
+                                            }`}
+                                            title="Discount by Fixed Amount (៛)"
+                                        >
+                                            ៛
+                                        </button>
+                                    </div>
                                     <div className="relative flex-1 min-w-0">
                                         <input
                                             type="number"
@@ -13518,10 +13923,12 @@
                                             placeholder="0"
                                             className="w-full bg-slate-800 text-emerald-300 font-bold pl-3 pr-7 py-2 rounded-lg border border-slate-600 focus:border-emerald-500 outline-none text-sm h-[40px] disabled:opacity-50 disabled:cursor-not-allowed"
                                             min="0"
-                                            max="100"
-                                            step="any"
+                                            max={manualDiscountType === 'percent' ? 100 : total}
+                                            step={manualDiscountType === 'percent' ? 'any' : '100'}
                                         />
-                                        <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-xs font-black text-slate-400 pointer-events-none">%</span>
+                                        <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-xs font-black text-slate-400 pointer-events-none">
+                                            {manualDiscountType === 'percent' ? '%' : '៛'}
+                                        </span>
                                     </div>
                                 </div>
                             </div>
@@ -13585,17 +13992,17 @@
                                 type="button"
                                 disabled={!canPay || isProcessing}
                                 onClick={() => {
-                                    const isSplitMode = method === 'Split';
-                                    const isCashMode = method === 'Cash';
+                                    const isSplitMode = !isEvenExchange && method === 'Split';
+                                    const isCashMode = !isEvenExchange && method === 'Cash';
                                     onConfirm({
-                                        method: isSplitMode ? 'Split' : (isCashMode ? 'Cash' : 'KHQR'),
+                                        method: isEvenExchange ? 'Exchange' : (isSplitMode ? 'Split' : (isCashMode ? 'Cash' : 'KHQR')),
                                         isSplitPayment: isSplitMode,
-                                        splitCashAmount: isSplitMode ? splitCashAmount : (isCashMode ? netTotal : 0),
-                                        splitKhqrAmount: isSplitMode ? splitKhqrAmount : (isCashMode ? 0 : netTotal),
+                                        splitCashAmount: isEvenExchange ? 0 : (isSplitMode ? splitCashAmount : (isCashMode ? netTotal : 0)),
+                                        splitKhqrAmount: isEvenExchange ? 0 : (isSplitMode ? splitKhqrAmount : (isCashMode ? 0 : netTotal)),
                                         splitCashUSD: isSplitMode ? splitCashUsdNum : 0,
                                         splitCashKHR: isSplitMode ? splitCashKhrNum : 0,
                                         invoiceNo: billRef,
-                                        tendered: isCashMode ? totalTendered : netTotal,
+                                        tendered: isEvenExchange ? 0 : (isCashMode ? totalTendered : netTotal),
                                         tenderedUSD: isCashMode ? usdAmount : (isSplitMode ? splitCashUsdNum : 0),
                                         tenderedKHR: isCashMode ? khrAmount : (isSplitMode ? splitCashKhrNum : 0),
                                         exchangeRate: validRate,
@@ -13608,32 +14015,43 @@
                                         addedRewardProduct: (claimFreeProduct && resolvedRewardSelection?.source === 'catalog') ? resolvedRewardSelection.product : null,
                                         manualDiscount: parsedManualDiscount,
                                         manualDiscountPct: parsedManualDiscountPct,
+                                        manualDiscountType,
+                                        linkedVoidSaleId: selectedVoidCredit?.saleId || '',
+                                        linkedVoidReceiptNo: selectedVoidCredit?.receiptNo || '',
+                                        linkedVoidItemsSummary: selectedVoidCredit?.itemsSummary || '',
+                                        voidCreditApplied,
                                         apvRef: verifiedAbaPayload?.apv || apvRefInput.trim(),
                                         verifiedAba: verifiedAbaPayload || null,
                                         khqrCurrency
                                     });
                                 }}
                                 className={`flex-1 py-3 px-6 rounded-xl font-black text-sm sm:text-base text-white shadow-lg transition active:scale-[0.99] flex items-center justify-center gap-2 disabled:opacity-40 disabled:cursor-not-allowed ${
-                                    method === 'Split'
-                                        ? 'bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 shadow-purple-900/30'
-                                        : method === 'KHQR'
-                                            ? 'bg-gradient-to-r from-sky-600 to-blue-600 hover:from-sky-500 hover:to-blue-500 shadow-sky-900/30'
-                                            : 'bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 shadow-emerald-900/30'
+                                    isEvenExchange
+                                        ? 'bg-gradient-to-r from-purple-600 to-fuchsia-600 hover:from-purple-500 hover:to-fuchsia-500 shadow-purple-900/30'
+                                        : method === 'Split'
+                                            ? 'bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 shadow-purple-900/30'
+                                            : method === 'KHQR'
+                                                ? 'bg-gradient-to-r from-sky-600 to-blue-600 hover:from-sky-500 hover:to-blue-500 shadow-sky-900/30'
+                                                : 'bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 shadow-emerald-900/30'
                                 }`}
                             >
                                 {isProcessing ? (
                                     <div className="loader w-5 h-5 border-white/30 border-t-white"></div>
                                 ) : (
-                                    <i className={`fas ${method === 'Split' ? 'fa-columns' : method === 'KHQR' ? 'fa-check-double' : 'fa-check-circle'}`}></i>
+                                    <i className={`fas ${isEvenExchange ? 'fa-exchange-alt' : method === 'Split' ? 'fa-columns' : method === 'KHQR' ? 'fa-check-double' : 'fa-check-circle'}`}></i>
                                 )}
                                 <span>
                                     {isProcessing
                                         ? 'Processing...'
-                                        : method === 'Split'
-                                            ? `Confirm Split Sale (Cash ៛${khrFormatter.format(splitCashAmount)} + KHQR ៛${khrFormatter.format(splitKhqrAmount)})`
-                                            : method === 'KHQR'
-                                                ? `Confirm KHQR Payment • ៛${khrFormatter.format(netTotal)}`
-                                                : `Complete Cash Sale • ៛${khrFormatter.format(netTotal)}`}
+                                        : isVoidCreditShortfall
+                                            ? `Blocked: Add ៛${khrFormatter.format(voidShortfallAmount)} More (No-Refund)`
+                                            : isEvenExchange
+                                                ? `Complete Even Exchange (៛0 Due • Ref: ${selectedVoidCredit?.receiptNo})`
+                                                : method === 'Split'
+                                                    ? `Confirm Split Sale (Cash ៛${khrFormatter.format(splitCashAmount)} + KHQR ៛${khrFormatter.format(splitKhqrAmount)})`
+                                                    : method === 'KHQR'
+                                                        ? `Confirm KHQR Payment • ៛${khrFormatter.format(netTotal)}`
+                                                        : `Complete Cash Sale • ៛${khrFormatter.format(netTotal)}`}
                                 </span>
                             </button>
                         </div>
@@ -13811,9 +14229,21 @@
                                     <span>TOTAL</span>
                                     <span>{khrFormatter.format(grandTotal)} ៛</span>
                                 </div>
+                                {Number(saleData.voidCreditApplied) > 0 && (
+                                    <>
+                                        <div className="flex justify-between text-[11px] font-bold text-purple-700 pt-0.5">
+                                            <span>Void Credit ({saleData.linkedVoidReceiptNo || 'Exch'})</span>
+                                            <span>-{khrFormatter.format(saleData.voidCreditApplied)} ៛</span>
+                                        </div>
+                                        <div className="flex justify-between items-baseline font-black text-[13px] text-black border-t border-dashed border-gray-300 pt-0.5">
+                                            <span>NET PAID</span>
+                                            <span>{khrFormatter.format(breakdown.collectibleAmount)} ៛</span>
+                                        </div>
+                                    </>
+                                )}
                                 <div className="flex justify-between text-[10.5px] font-bold text-gray-600">
                                     <span>USD Equiv. (1$={khrFormatter.format(rate)}៛)</span>
-                                    <span>${(grandTotal / rate).toFixed(2)}</span>
+                                    <span>${((Number(saleData.voidCreditApplied) > 0 ? breakdown.collectibleAmount : grandTotal) / rate).toFixed(2)}</span>
                                 </div>
                             </div>
 
@@ -13822,18 +14252,16 @@
                             {/* Payment Details */}
                             <div className="text-center space-y-1 py-0.5">
                                 <div className="font-black text-[12px] tracking-wider uppercase text-black">
-                                    PAID BY: {breakdown.isSplit ? 'SPLIT (CASH + KHQR)' : breakdown.isBank ? 'BANK (KHQR)' : 'CASH'}
+                                    PAID BY: {breakdown.isExchangeOnly ? 'EXCHANGE CREDIT (EVEN)' : breakdown.isSplit ? 'SPLIT (CASH + KHQR)' : breakdown.isBank ? 'BANK (KHQR)' : 'CASH'}
                                 </div>
-                                {breakdown.isSplit && (
-                                    <div className="text-[10.5px] font-bold text-gray-800 space-y-0.5">
-                                        <div className="flex justify-between">
-                                            <span>Cash Portion:</span>
-                                            <span>{khrFormatter.format(breakdown.cashAmount)} ៛</span>
-                                        </div>
-                                        <div className="flex justify-between">
-                                            <span>Bank (KHQR):</span>
-                                            <span>{khrFormatter.format(breakdown.khqrAmount)} ៛</span>
-                                        </div>
+                                {saleData.linkedVoidReceiptNo && (
+                                    <div className="text-[10.5px] font-mono font-bold text-purple-800">
+                                        Exchange Ref: {saleData.linkedVoidReceiptNo}
+                                    </div>
+                                )}
+                                {saleData.linkedReplacementReceiptNo && (
+                                    <div className="text-[10.5px] font-mono font-bold text-emerald-800">
+                                        Exchanged On: {saleData.linkedReplacementReceiptNo}
                                     </div>
                                 )}
                                 {breakdown.isCash && (
@@ -22983,8 +23411,8 @@
             return Object.values(cashiers).sort((a, b) => b.revenue - a.revenue);
         }, [salesData]);
 
-        // --- MERGED: Unified Sale Detail Report State (Combines Receipts + Sale Details by Item) ---
-        const [detailViewMode, setDetailViewMode] = useState('receipts'); // 'receipts' (Master-Detail) | 'items' (Flat Line-Items)
+        // --- MERGED: Unified Sale Detail Report State (Combines Receipts + Sale Details by Item + Voided Items) ---
+        const [detailViewMode, setDetailViewMode] = useState('receipts'); // 'receipts' (Master-Detail) | 'items' (Flat Line-Items) | 'voided' (Voided Items Audit)
         const [expandedReceiptIds, setExpandedReceiptIds] = useState({});
         const [detailSearchTerm, setDetailSearchTerm] = useState('');
         const [hoveredSalePopover, setHoveredSalePopover] = useState(null);
@@ -23030,7 +23458,18 @@
                         (item.code || '').toLowerCase().includes(q) ||
                         String(item.barcode || '').toLowerCase().includes(q)
                     );
-                    return matchReceipt || matchCashier || matchCustomer || matchShop || matchApvOrTrx || matchItem;
+                    const matchVoidedMeta =
+                        (sale.voidReason || '').toLowerCase().includes(q) ||
+                        (sale.voidedBy || '').toLowerCase().includes(q) ||
+                        (sale.linkedVoidReceiptNo || '').toLowerCase().includes(q) ||
+                        (sale.linkedReplacementReceiptNo || '').toLowerCase().includes(q) ||
+                        (Array.isArray(sale.voidedItems) && sale.voidedItems.some(vi =>
+                            (vi.name || '').toLowerCase().includes(q) ||
+                            (vi.code || '').toLowerCase().includes(q) ||
+                            (vi.reason || '').toLowerCase().includes(q) ||
+                            (vi.voidedBy || '').toLowerCase().includes(q)
+                        ));
+                    return matchReceipt || matchCashier || matchCustomer || matchShop || matchApvOrTrx || matchItem || matchVoidedMeta;
                 })
                 .sort((a, b) => safeToDate(b.timestamp) - safeToDate(a.timestamp));
         }, [salesData, detailSearchTerm, resolveSaleBankVerifyMeta]);
@@ -23099,6 +23538,101 @@
             });
             return items;
         }, [sortedDetailSales, detailSearchTerm, productMap, computeSaleFinancials, resolveSaleBankVerifyMeta]);
+
+        // Unified Voided Items Audit List (Combines Full Bill Voids + Partial Voided Items)
+        const voidedItemsList = useMemo(() => {
+            const entries = [];
+            const q = detailSearchTerm.trim().toLowerCase();
+
+            (salesData || []).forEach(sale => {
+                if (!sale) return;
+                const isLinked = !!(sale.voidCreditRedeemed || sale.linkedReplacementReceiptNo);
+                const replacementInv = sale.linkedReplacementReceiptNo || '';
+                const exchangeStatusLabel = isLinked
+                    ? `LINKED TO ${replacementInv || 'NEW BILL'}`
+                    : 'OPEN CREDIT';
+
+                // 1. Partial Voided Items (`sale.voidedItems[]`)
+                if (Array.isArray(sale.voidedItems) && sale.voidedItems.length > 0) {
+                    sale.voidedItems.forEach((vi, idx) => {
+                        const qty = Math.max(0, Number(vi.quantity) || 0);
+                        const price = Number(vi.price) || 0;
+                        const amount = vi.amount !== undefined && vi.amount !== null
+                            ? (Number(vi.amount) || 0)
+                            : (qty * price);
+                        const voidedAt = vi.voidedAt || sale.lastVoidedAt || sale.updatedAt || sale.timestamp || sale.createdAt;
+                        const voidedBy = vi.voidedBy || sale.lastVoidedBy || sale.cashierName || 'Unknown';
+                        const reason = vi.reason || sale.lastVoidReason || 'Partial Item Void';
+
+                        entries.push({
+                            uniqueKey: `${sale.id}_pvoid_${idx}`,
+                            saleObj: sale,
+                            voidType: 'Partial Void',
+                            voidDate: voidedAt,
+                            originalReceiptNo: sale.receiptNo || '-',
+                            shopName: sale.shopName || 'Unknown',
+                            voidedBy,
+                            productName: vi.name || 'Unknown Product',
+                            code: vi.code || '-',
+                            voidedQty: qty,
+                            unitPrice: price,
+                            voidedAmount: amount,
+                            voidReason: reason,
+                            isLinked,
+                            replacementReceiptNo: replacementInv,
+                            exchangeStatusLabel
+                        });
+                    });
+                }
+
+                // 2. Full Bill Voids (`sale.status === 'void'`)
+                if (sale.status === 'void') {
+                    const voidedAt = sale.voidedAt || sale.updatedAt || sale.timestamp || sale.createdAt;
+                    const voidedBy = sale.voidedBy || sale.cashierName || 'Unknown';
+                    const reason = sale.voidReason || 'Full Bill Void';
+                    const saleItems = Array.isArray(sale.items) ? sale.items : [];
+
+                    saleItems.forEach((item, idx) => {
+                        const qty = Math.max(0, Number(item.quantity) || 0);
+                        const price = Number(item.price) || 0;
+                        const amount = qty * price;
+
+                        entries.push({
+                            uniqueKey: `${sale.id}_fvoid_${idx}`,
+                            saleObj: sale,
+                            voidType: 'Full Void',
+                            voidDate: voidedAt,
+                            originalReceiptNo: sale.receiptNo || '-',
+                            shopName: sale.shopName || 'Unknown',
+                            voidedBy,
+                            productName: item.name || 'Unknown Product',
+                            code: item.code || '-',
+                            voidedQty: qty,
+                            unitPrice: price,
+                            voidedAmount: amount,
+                            voidReason: reason,
+                            isLinked,
+                            replacementReceiptNo: replacementInv,
+                            exchangeStatusLabel
+                        });
+                    });
+                }
+            });
+
+            const filtered = q
+                ? entries.filter(e =>
+                    e.originalReceiptNo.toLowerCase().includes(q) ||
+                    e.shopName.toLowerCase().includes(q) ||
+                    e.voidedBy.toLowerCase().includes(q) ||
+                    e.productName.toLowerCase().includes(q) ||
+                    e.code.toLowerCase().includes(q) ||
+                    e.voidReason.toLowerCase().includes(q) ||
+                    e.exchangeStatusLabel.toLowerCase().includes(q)
+                )
+                : entries;
+
+            return filtered.sort((a, b) => (safeToDate(b.voidDate) || 0) - (safeToDate(a.voidDate) || 0));
+        }, [salesData, detailSearchTerm]);
 
         // --- NEW: Handle Export Logic ---
         const handleExport = () => {
@@ -23259,11 +23793,30 @@
                 
                 const wsReceipts = XLSX.utils.json_to_sheet(receiptData);
                 wsReceipts['!cols'] = [{wch:20}, {wch:16}, {wch:16}, {wch:15}, {wch:16}, {wch:40}, {wch:20}, {wch:18}, {wch:20}, {wch:26}, {wch:15}, {wch:15}, {wch:15}, {wch:15}, {wch:15}, {wch:10}, {wch:18}];
+
+                const voidedSheetData = voidedItemsList.map(v => ({
+                    'Void Date/Time': safeFormatDateTime(v.voidDate, ''),
+                    'Original Invoice #': v.originalReceiptNo,
+                    'Void Type': v.voidType,
+                    'Shop': v.shopName,
+                    'Voided By': v.voidedBy,
+                    'Product Name': v.productName,
+                    'Product Code': v.code,
+                    'Voided QTY': v.voidedQty,
+                    'Unit Price (KHR)': v.unitPrice,
+                    'Voided Amount (KHR)': v.voidedAmount,
+                    'Void Reason': v.voidReason,
+                    'Exchange Status': v.exchangeStatusLabel,
+                    'Replacement Invoice #': v.replacementReceiptNo || ''
+                }));
+                const wsVoided = XLSX.utils.json_to_sheet(voidedSheetData);
+                wsVoided['!cols'] = [{wch:20}, {wch:18}, {wch:14}, {wch:18}, {wch:16}, {wch:28}, {wch:14}, {wch:12}, {wch:16}, {wch:18}, {wch:26}, {wch:20}, {wch:18}];
                 
                 XLSX.utils.book_append_sheet(wb, wsReceipts, "Receipts");
                 XLSX.utils.book_append_sheet(wb, ws, "Line Items"); // ws is itemData
+                XLSX.utils.book_append_sheet(wb, wsVoided, "Voided Items");
                 XLSX.writeFile(wb, `${filename}.xlsx`);
-                return; // Return early since we appended 2 sheets
+                return; // Return early since we appended 3 sheets
             }
             else if (activeTab === 'cashier') {
                 const data = cashierStats.map(c => ({
@@ -24626,7 +25179,11 @@
                                                 <span>Sale Detail Report</span>
                                             </h4>
                                             <span className="px-2 py-0.5 rounded-full text-[11px] font-mono font-bold bg-blue-500/15 text-blue-300 border border-blue-500/30">
-                                                {detailViewMode === 'receipts' ? `${sortedDetailSales.length} Rcpt` : `${saleByItems.length} Items`}
+                                                {detailViewMode === 'receipts'
+                                                    ? `${sortedDetailSales.length} Rcpt`
+                                                    : detailViewMode === 'items'
+                                                        ? `${saleByItems.length} Items`
+                                                        : `${voidedItemsList.length} Voided`}
                                             </span>
                                         </div>
 
@@ -24637,7 +25194,7 @@
                                                     type="text"
                                                     value={detailSearchTerm}
                                                     onChange={e => setDetailSearchTerm(e.target.value)}
-                                                    placeholder="Search receipt #, product, code, cashier..."
+                                                    placeholder="Search receipt #, product, code, cashier, void reason..."
                                                     className="w-full bg-slate-700 text-slate-100 pl-8 pr-7 py-2 rounded-xl border border-slate-600 focus:ring-2 focus:ring-blue-500 outline-none text-xs sm:text-sm h-[38px]"
                                                 />
                                                 <i className="fas fa-search absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 text-xs"></i>
@@ -24653,29 +25210,8 @@
                                                 )}
                                             </div>
 
-                                            {detailViewMode === 'receipts' && sortedDetailSales.length > 0 && (
-                                                <>
-                                                    <button
-                                                        type="button"
-                                                        onClick={expandAllReceipts}
-                                                        className="w-[38px] h-[38px] rounded-xl bg-slate-700 hover:bg-slate-600 text-blue-400 hover:text-white border border-slate-600 transition flex items-center justify-center shrink-0"
-                                                        title="Expand All Receipts"
-                                                    >
-                                                        <i className="fas fa-angle-double-down text-xs"></i>
-                                                    </button>
-                                                    <button
-                                                        type="button"
-                                                        onClick={collapseAllReceipts}
-                                                        className="w-[38px] h-[38px] rounded-xl bg-slate-700 hover:bg-slate-600 text-slate-300 hover:text-white border border-slate-600 transition flex items-center justify-center shrink-0"
-                                                        title="Collapse All Receipts"
-                                                    >
-                                                        <i className="fas fa-angle-double-up text-xs"></i>
-                                                    </button>
-                                                </>
-                                            )}
-
-                                            {/* Icon-Only View Switcher: By Receipt vs. All Line Items */}
-                                            <div className="flex bg-slate-900/90 p-0.5 rounded-xl border border-slate-700 shrink-0 h-[38px] items-center">
+                                            {/* Icon-Only View Switcher: By Receipt vs. All Line Items vs. Voided Items */}
+                                            <div className="flex bg-slate-900/90 p-0.5 rounded-xl border border-slate-700 shrink-0 h-[38px] items-center gap-0.5">
                                                 <button
                                                     type="button"
                                                     onClick={() => setDetailViewMode('receipts')}
@@ -24699,6 +25235,27 @@
                                                     title={`View All Line Items (${saleByItems.length})`}
                                                 >
                                                     <i className="fas fa-list-ul text-xs"></i>
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => setDetailViewMode('voided')}
+                                                    className={`px-2.5 h-[32px] rounded-lg transition flex items-center justify-center gap-1 ${
+                                                        detailViewMode === 'voided'
+                                                            ? 'bg-rose-600 text-white shadow'
+                                                            : 'text-rose-400 hover:text-rose-300'
+                                                    }`}
+                                                    title={`View Voided Items (${voidedItemsList.length})`}
+                                                >
+                                                    <i className="fas fa-ban text-xs"></i>
+                                                    {voidedItemsList.length > 0 && (
+                                                        <span className={`px-1.5 py-0.2 rounded-full text-[10px] font-black font-mono leading-tight ${
+                                                            detailViewMode === 'voided'
+                                                                ? 'bg-white text-rose-600'
+                                                                : 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
+                                                        }`}>
+                                                            {voidedItemsList.length}
+                                                        </span>
+                                                    )}
                                                 </button>
                                             </div>
                                         </div>
@@ -24957,6 +25514,7 @@
                                                         const bankMeta = resolveSaleBankVerifyMeta(sale);
                                                         const isBank = bankMeta.isBank || breakdown.hasBank;
                                                         const isExpanded = !!expandedReceiptIds[sale.id];
+                                                        const hasPartialVoid = !!(sale.hasPartialVoid || (Array.isArray(sale.voidedItems) && sale.voidedItems.length > 0));
                                                         const totalQty = (sale.items || []).reduce((sum, i) => sum + (Number(i.quantity) || 0), 0);
                                                         const firstItemName = sale.items?.[0]?.name || 'No items';
                                                         const extraItemsCount = Math.max(0, (sale.items?.length || 0) - 1);
@@ -25039,22 +25597,39 @@
                                                                         onMouseEnter={(e) => handleShowSaleHoverPopover(e, sale, bankMeta, computeSaleFinancials(sale))}
                                                                         onMouseLeave={handleHideSaleHoverPopover}
                                                                     >
-                                                                        {sale.status === 'void' ? (
-                                                                            <span className="bg-red-900/50 text-red-300 border border-red-500/40 px-2 py-0.5 rounded text-[11px] font-black uppercase">VOID</span>
-                                                                        ) : isBank ? (
-                                                                            bankMeta.isVerified ? (
-                                                                                <span className="inline-flex items-center gap-1 bg-emerald-900/60 text-emerald-300 border border-emerald-500/50 px-2 py-0.5 rounded text-[11px] font-black uppercase">
-                                                                                    <i className="fas fa-check-double text-[9px] text-emerald-400"></i>
-                                                                                    <span>PAID / VERIFIED</span>
-                                                                                </span>
+                                                                        <div className="flex flex-col items-center gap-1">
+                                                                            {sale.status === 'void' ? (
+                                                                                <span className="bg-red-900/50 text-red-300 border border-red-500/40 px-2 py-0.5 rounded text-[11px] font-black uppercase">VOID</span>
+                                                                            ) : isBank ? (
+                                                                                bankMeta.isVerified ? (
+                                                                                    <span className="inline-flex items-center gap-1 bg-emerald-900/60 text-emerald-300 border border-emerald-500/50 px-2 py-0.5 rounded text-[11px] font-black uppercase">
+                                                                                        <i className="fas fa-check-double text-[9px] text-emerald-400"></i>
+                                                                                        <span>PAID / VERIFIED</span>
+                                                                                    </span>
+                                                                                ) : (
+                                                                                    <span className="inline-flex items-center gap-1 bg-amber-900/50 text-amber-300 border border-amber-500/40 px-2 py-0.5 rounded text-[11px] font-black uppercase">
+                                                                                        <span>PAID / UNVERIFIED</span>
+                                                                                    </span>
+                                                                                )
                                                                             ) : (
-                                                                                <span className="inline-flex items-center gap-1 bg-amber-900/50 text-amber-300 border border-amber-500/40 px-2 py-0.5 rounded text-[11px] font-black uppercase">
-                                                                                    <span>PAID / UNVERIFIED</span>
+                                                                                <span className="bg-green-900/50 text-green-300 border border-green-500/40 px-2 py-0.5 rounded text-[11px] font-black uppercase">PAID</span>
+                                                                            )}
+                                                                            {sale.status !== 'void' && hasPartialVoid && (
+                                                                                <span className="px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/40 text-[9px] font-black uppercase">
+                                                                                    Partial Void ({sale.voidedItems?.length || 1})
                                                                                 </span>
-                                                                            )
-                                                                        ) : (
-                                                                            <span className="bg-green-900/50 text-green-300 border border-green-500/40 px-2 py-0.5 rounded text-[11px] font-black uppercase">PAID</span>
-                                                                        )}
+                                                                            )}
+                                                                            {sale.linkedVoidReceiptNo && (
+                                                                                <span className="px-1.5 py-0.5 rounded bg-purple-500/20 text-purple-300 border border-purple-500/40 text-[9px] font-mono font-bold">
+                                                                                    Exch: {sale.linkedVoidReceiptNo}
+                                                                                </span>
+                                                                            )}
+                                                                            {sale.linkedReplacementReceiptNo && (
+                                                                                <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 text-[9px] font-mono font-bold">
+                                                                                    Linked: {sale.linkedReplacementReceiptNo}
+                                                                                </span>
+                                                                            )}
+                                                                        </div>
                                                                     </td>
                                                                     <td
                                                                         className="px-4 py-3 text-xs font-mono whitespace-nowrap cursor-help"
@@ -25108,6 +25683,19 @@
                                                                                         <span>
                                                                                             Customer: <strong className="text-slate-200">{sale.customerName || 'Walk-in'}</strong>
                                                                                         </span>
+                                                                                        {sale.linkedVoidReceiptNo && (
+                                                                                            <span className="px-2 py-0.5 rounded bg-purple-500/20 text-purple-300 border border-purple-500/40 font-mono text-[11px] font-bold">
+                                                                                                <i className="fas fa-link mr-1"></i>
+                                                                                                Exchange Credit From: {sale.linkedVoidReceiptNo}
+                                                                                                {Number(sale.voidCreditApplied) > 0 ? ` (-៛${khrFormatter.format(sale.voidCreditApplied)})` : ''}
+                                                                                            </span>
+                                                                                        )}
+                                                                                        {sale.linkedReplacementReceiptNo && (
+                                                                                            <span className="px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 font-mono text-[11px] font-bold">
+                                                                                                <i className="fas fa-exchange-alt mr-1"></i>
+                                                                                                Exchanged On: {sale.linkedReplacementReceiptNo}
+                                                                                            </span>
+                                                                                        )}
                                                                                         {isSplit && (
                                                                                             <span className="inline-flex items-center gap-1.5 font-mono text-[11px]">
                                                                                                 <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
@@ -25176,6 +25764,55 @@
                                                                                         })}
                                                                                     </tbody>
                                                                                 </table>
+
+                                                                                {/* Dedicated Voided Items Audit Section inside Expanded Receipt Drawer */}
+                                                                                {(sale.status === 'void' || (Array.isArray(sale.voidedItems) && sale.voidedItems.length > 0)) && (
+                                                                                    <div className="mt-3 pt-2.5 border-t border-rose-500/30">
+                                                                                        <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
+                                                                                            <span className="text-[11px] font-black uppercase tracking-wider text-rose-400 flex items-center gap-1.5">
+                                                                                                <i className="fas fa-ban"></i>
+                                                                                                <span>
+                                                                                                    {sale.status === 'void'
+                                                                                                        ? `Full Receipt Void Audit${sale.voidReason ? ` — Reason: ${sale.voidReason}` : ''}`
+                                                                                                        : `Voided Items Audit (${sale.voidedItems.length})`}
+                                                                                                </span>
+                                                                                            </span>
+                                                                                            <span className={`px-2 py-0.5 rounded text-[10px] font-black uppercase border ${
+                                                                                                (sale.voidCreditRedeemed || sale.linkedReplacementReceiptNo)
+                                                                                                    ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                                                                                                    : 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                                                                                            }`}>
+                                                                                                {(sale.voidCreditRedeemed || sale.linkedReplacementReceiptNo)
+                                                                                                    ? `LINKED TO ${sale.linkedReplacementReceiptNo || 'NEW BILL'}`
+                                                                                                    : 'OPEN CREDIT (NO-REFUND)'}
+                                                                                            </span>
+                                                                                        </div>
+                                                                                        {sale.status === 'void' && (
+                                                                                            <div className="text-[11px] text-rose-200/80 mb-2 flex flex-wrap gap-3 bg-rose-950/30 px-2.5 py-1.5 rounded border border-rose-800/50">
+                                                                                                <span>Voided By: <strong className="text-white">{sale.voidedBy || 'Unknown'}</strong></span>
+                                                                                                <span>At: <strong className="font-mono text-slate-200">{safeFormatDateTime(sale.voidedAt || sale.updatedAt, '-')}</strong></span>
+                                                                                                <span>Reason: <strong className="text-amber-300">{sale.voidReason || 'N/A'}</strong></span>
+                                                                                            </div>
+                                                                                        )}
+                                                                                        {Array.isArray(sale.voidedItems) && sale.voidedItems.length > 0 && (
+                                                                                            <div className="space-y-1">
+                                                                                                {sale.voidedItems.map((vi, vIdx) => (
+                                                                                                    <div key={vIdx} className="flex flex-wrap justify-between items-center gap-2 text-xs bg-rose-950/30 px-2.5 py-1.5 rounded border border-rose-900/50">
+                                                                                                        <span className="text-rose-200 font-semibold">
+                                                                                                            <strong className="font-mono text-rose-400">{vi.quantity}x</strong> {vi.name} <span className="text-slate-400 font-mono text-[11px]">({vi.code || '-'})</span>
+                                                                                                        </span>
+                                                                                                        <span className="text-[11px] text-slate-300 italic">
+                                                                                                            {vi.reason || 'Partial Void'} • by <strong className="text-white not-italic">{vi.voidedBy || 'Staff'}</strong> • <span className="font-mono">{safeFormatDateTime(vi.voidedAt, '-')}</span>
+                                                                                                        </span>
+                                                                                                        <span className="font-mono font-black text-rose-400">
+                                                                                                            -៛{khrFormatter.format(vi.amount || ((Number(vi.price) || 0) * (Number(vi.quantity) || 0)))}
+                                                                                                        </span>
+                                                                                                    </div>
+                                                                                                ))}
+                                                                                            </div>
+                                                                                        )}
+                                                                                    </div>
+                                                                                )}
                                                                             </div>
                                                                         </td>
                                                                     </tr>
@@ -25231,7 +25868,7 @@
                                                     );
                                                 })()}
                                             </table>
-                                        ) : (
+                                        ) : detailViewMode === 'items' ? (
                                             /* MODE 2: Flat Line-Items Table with Dedicated Product, QTY, Net Profit, Sale Margin, Status (Paid/Verified) & Reference: APV/Trx Columns */
                                             <table className="min-w-full divide-y divide-slate-700">
                                                 <thead className="bg-slate-900/50">
@@ -25395,6 +26032,118 @@
                                                                     </span>
                                                                 </td>
                                                                 <td colSpan="4"></td>
+                                                            </tr>
+                                                        </tfoot>
+                                                    );
+                                                })()}
+                                            </table>
+                                        ) : (
+                                            /* MODE 3: Voided Items Audit Table (Full Voids + Partial Voids + Exchange Status) */
+                                            <table className="min-w-full divide-y divide-slate-700">
+                                                <thead className="bg-slate-900/50">
+                                                    <tr>
+                                                        <th className="px-4 py-3 text-left text-xs font-semibold text-slate-400 uppercase">Void Date &amp; Time</th>
+                                                        <th className="px-4 py-3 text-left text-xs font-semibold text-slate-400 uppercase">Original Invoice #</th>
+                                                        <th className="px-4 py-3 text-left text-xs font-semibold text-slate-400 uppercase">Shop &amp; Voided By</th>
+                                                        <th className="px-4 py-3 text-left text-xs font-semibold text-slate-400 uppercase">Product Name &amp; Code</th>
+                                                        <th className="px-4 py-3 text-center text-xs font-semibold text-slate-400 uppercase">Voided QTY</th>
+                                                        <th className="px-4 py-3 text-right text-xs font-semibold text-slate-400 uppercase">Voided Amount (៛)</th>
+                                                        <th className="px-4 py-3 text-left text-xs font-semibold text-slate-400 uppercase">Void Reason</th>
+                                                        <th className="px-4 py-3 text-center text-xs font-semibold text-slate-400 uppercase">Exchange Status</th>
+                                                        <th className="px-4 py-3 text-center text-xs font-semibold text-slate-400 uppercase">Receipt</th>
+                                                    </tr>
+                                                </thead>
+                                                <tbody className="divide-y divide-slate-700">
+                                                    {voidedItemsList.length === 0 ? (
+                                                        <tr>
+                                                            <td colSpan="9" className="px-4 py-10 text-center text-slate-500">
+                                                                <i className="fas fa-check-circle text-3xl text-emerald-500/40 mb-2 block"></i>
+                                                                No voided items or voided bills found for the selected period and filters.
+                                                            </td>
+                                                        </tr>
+                                                    ) : voidedItemsList.map(v => (
+                                                        <tr key={v.uniqueKey} className="hover:bg-slate-700/40 transition-colors">
+                                                            <td className="px-4 py-3 text-xs sm:text-sm text-slate-300 font-mono whitespace-nowrap">
+                                                                {safeFormatDateTime(v.voidDate, '-')}
+                                                            </td>
+                                                            <td className="px-4 py-3 whitespace-nowrap">
+                                                                <div className="text-sm font-mono font-bold text-blue-300">{v.originalReceiptNo}</div>
+                                                                <span className={`inline-block mt-0.5 px-1.5 py-0.2 rounded text-[9px] font-black uppercase border ${
+                                                                    v.voidType === 'Full Void'
+                                                                        ? 'bg-red-500/20 text-red-300 border-red-500/40'
+                                                                        : 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                                                                }`}>
+                                                                    {v.voidType}
+                                                                </span>
+                                                            </td>
+                                                            <td className="px-4 py-3 whitespace-nowrap">
+                                                                <div className="text-sm font-semibold text-slate-200">{v.shopName}</div>
+                                                                <div className="text-xs text-slate-400">
+                                                                    <i className="fas fa-user text-[10px] mr-1 text-slate-500"></i>{v.voidedBy}
+                                                                </div>
+                                                            </td>
+                                                            <td className="px-4 py-3">
+                                                                <div className="text-sm font-bold text-slate-100">{v.productName}</div>
+                                                                <div className="text-xs font-mono text-slate-400">{v.code}</div>
+                                                            </td>
+                                                            <td className="px-4 py-3 text-center whitespace-nowrap">
+                                                                <span className="px-2.5 py-0.5 rounded-full bg-rose-500/20 text-rose-300 border border-rose-500/40 font-mono font-black text-xs">
+                                                                    -{v.voidedQty}
+                                                                </span>
+                                                            </td>
+                                                            <td className="px-4 py-3 text-right font-mono font-black text-rose-400 text-sm whitespace-nowrap">
+                                                                ៛{khrFormatter.format(v.voidedAmount)}
+                                                            </td>
+                                                            <td className="px-4 py-3 text-xs sm:text-sm text-slate-300 max-w-[220px]">
+                                                                <span className="italic text-amber-200/90">{v.voidReason}</span>
+                                                            </td>
+                                                            <td className="px-4 py-3 text-center whitespace-nowrap">
+                                                                {v.isLinked ? (
+                                                                    <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 text-[10px] font-black uppercase">
+                                                                        <i className="fas fa-link text-[9px]"></i>
+                                                                        <span>{v.exchangeStatusLabel}</span>
+                                                                    </span>
+                                                                ) : (
+                                                                    <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-500/20 text-amber-300 border border-amber-500/40 text-[10px] font-black uppercase">
+                                                                        <i className="fas fa-ticket-alt text-[9px]"></i>
+                                                                        <span>OPEN CREDIT</span>
+                                                                    </span>
+                                                                )}
+                                                            </td>
+                                                            <td className="px-4 py-3 text-center whitespace-nowrap">
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={() => setViewReceipt(v.saleObj)}
+                                                                    className="p-1.5 text-blue-400 hover:text-blue-300 hover:bg-blue-900/30 rounded-lg transition"
+                                                                    title="View Original Receipt"
+                                                                >
+                                                                    <i className="fas fa-eye"></i>
+                                                                </button>
+                                                            </td>
+                                                        </tr>
+                                                    ))}
+                                                </tbody>
+                                                {voidedItemsList.length > 0 && (() => {
+                                                    const totalVoidQty = voidedItemsList.reduce((sum, v) => sum + (Number(v.voidedQty) || 0), 0);
+                                                    const totalVoidAmt = voidedItemsList.reduce((sum, v) => sum + (Number(v.voidedAmount) || 0), 0);
+                                                    const openCreditAmt = voidedItemsList
+                                                        .filter(v => !v.isLinked)
+                                                        .reduce((sum, v) => sum + (Number(v.voidedAmount) || 0), 0);
+                                                    return (
+                                                        <tfoot className="bg-slate-900/60 border-t border-slate-700">
+                                                            <tr>
+                                                                <td colSpan="4" className="px-4 py-3 text-right text-xs font-bold text-slate-400 uppercase">
+                                                                    Total Voided ({voidedItemsList.length} {voidedItemsList.length === 1 ? 'Entry' : 'Entries'})
+                                                                </td>
+                                                                <td className="px-4 py-3 text-center text-sm font-black font-mono text-rose-300">
+                                                                    -{totalVoidQty}
+                                                                </td>
+                                                                <td className="px-4 py-3 text-right text-sm font-black font-mono text-rose-400 whitespace-nowrap">
+                                                                    ៛{khrFormatter.format(totalVoidAmt)}
+                                                                </td>
+                                                                <td colSpan="3" className="px-4 py-3 text-right text-xs font-mono text-amber-300 whitespace-nowrap">
+                                                                    Open Credit: <strong>៛{khrFormatter.format(openCreditAmt)}</strong>
+                                                                </td>
                                                             </tr>
                                                         </tfoot>
                                                     );
