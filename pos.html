@@ -8960,10 +8960,10 @@
 
         const debouncedSearch = useDebounce(searchTerm, 120);
         const searchInputRef = useRef(null);
+        const scannerBufferRef = useRef('');
         const isVirtualKeyboardEnabledRef = useRef(Boolean(isVirtualKeyboardEnabled));
         const isTogglingKeyboardRef = useRef(false);
         const refocusTimerRef = useRef(null);
-        const pointerDownPosRef = useRef(null);
         const canViewDailySalesSummary = canAccessDailySalesSummary(userProfile);
 
         useEffect(() => {
@@ -8976,9 +8976,13 @@
             setIsVirtualKeyboardEnabled(next);
             const el = searchInputRef.current;
             if (el) {
+                el.readOnly = !next;
                 const mode = next ? 'text' : 'none';
                 el.inputMode = mode;
                 el.setAttribute('inputmode', mode);
+                if (!next && document.activeElement === el) {
+                    el.blur();
+                }
             }
         }, [setIsVirtualKeyboardEnabled]);
 
@@ -9031,12 +9035,21 @@
 
         const refocusSearchInput = useCallback((force = false) => {
             if (isTogglingKeyboardRef.current) return;
-            if (!force && (isAnyModalOpenRef.current || isVirtualKeyboardEnabledRef.current)) return;
             cancelPendingRefocus();
+            // Never auto-focus the search input when On-Screen Keyboard is OFF;
+            // hardware barcode scans are captured globally without opening the soft keyboard.
+            if (!isVirtualKeyboardEnabledRef.current) {
+                const el = searchInputRef.current;
+                if (el && document.activeElement === el) {
+                    el.blur();
+                }
+                return;
+            }
+            if (!force && isAnyModalOpenRef.current) return;
             refocusTimerRef.current = setTimeout(() => {
                 refocusTimerRef.current = null;
-                if (isTogglingKeyboardRef.current) return;
-                if (!force && (isAnyModalOpenRef.current || isVirtualKeyboardEnabledRef.current)) return;
+                if (isTogglingKeyboardRef.current || !isVirtualKeyboardEnabledRef.current) return;
+                if (!force && isAnyModalOpenRef.current) return;
                 const el = searchInputRef.current;
                 if (!el) return;
                 const activeEl = document.activeElement;
@@ -9056,7 +9069,7 @@
             }, 40);
         }, [cancelPendingRefocus]);
 
-        // Synchronous user-gesture toggle so iOS/iPadOS/Android reliably open or dismiss the soft keyboard on first tap
+        // Strict 1-click ON / 1-click OFF toggle for On-Screen Keyboard
         const handleToggleVirtualKeyboard = useCallback((e) => {
             if (e) {
                 e.preventDefault();
@@ -9071,6 +9084,7 @@
 
             const el = searchInputRef.current;
             if (el) {
+                el.readOnly = !nextEnabled;
                 const nextMode = nextEnabled ? 'text' : 'none';
                 el.inputMode = nextMode;
                 el.setAttribute('inputmode', nextMode);
@@ -9079,10 +9093,7 @@
                     if (activeMobileTab !== 'products') {
                         setActiveMobileTab('products');
                     }
-                    // Force mobile OS to re-read inputMode="text" synchronously within the tap gesture
-                    if (document.activeElement === el) {
-                        el.blur();
-                    }
+                    // Synchronously focus editable input within the tap gesture to open soft keyboard
                     try {
                         el.focus({ preventScroll: true });
                     } catch (err) {
@@ -9093,17 +9104,8 @@
                         el.setSelectionRange(len, len);
                     } catch (err) {}
                 } else {
-                    // Dismiss on-screen keyboard cleanly, then silently re-arm hardware barcode scanner
+                    // Dismiss on-screen keyboard cleanly; global barcode scanner stays active without input focus
                     el.blur();
-                    requestAnimationFrame(() => {
-                        if (!isAnyModalOpenRef.current && !isVirtualKeyboardEnabledRef.current && searchInputRef.current) {
-                            try {
-                                searchInputRef.current.focus({ preventScroll: true });
-                            } catch (err) {
-                                searchInputRef.current.focus();
-                            }
-                        }
-                    });
                 }
             }
 
@@ -9124,55 +9126,6 @@
         }, [toggleVirtualKeyboardRef, handleToggleVirtualKeyboard]);
 
         useEffect(() => () => cancelPendingRefocus(), [cancelPendingRefocus]);
-
-        // Keep barcode scanner cursor continuously active across Desktop & Tablet whenever no modal or soft keyboard is active
-        useEffect(() => {
-            if (!isAnyModalOpen && !isVirtualKeyboardEnabledRef.current) {
-                refocusSearchInput(false);
-            }
-        }, [isAnyModalOpen, activeMobileTab, selectedCategory, selectedVendor, selectedQuickGroupId, viewMode, refocusSearchInput]);
-
-        useEffect(() => {
-            const handlePointerDown = (e) => {
-                pointerDownPosRef.current = { x: e.clientX, y: e.clientY };
-            };
-            const handleGlobalReclaimFocus = (e) => {
-                const startPos = pointerDownPosRef.current;
-                pointerDownPosRef.current = null;
-
-                if (isAnyModalOpenRef.current || isTogglingKeyboardRef.current) return;
-
-                // Ignore scroll / swipe gestures so touch scrolling stays 60fps smooth
-                if (startPos && (Math.abs(e.clientX - startPos.x) > 10 || Math.abs(e.clientY - startPos.y) > 10)) {
-                    return;
-                }
-
-                const target = e.target;
-                if (target && target.closest && target.closest('input, textarea, select, [contenteditable="true"], [data-search-control="true"]')) {
-                    return;
-                }
-
-                if (isVirtualKeyboardEnabledRef.current) {
-                    return;
-                }
-                refocusSearchInput(false);
-            };
-            const handleVisibilityOrFocus = () => {
-                if (!document.hidden && !isAnyModalOpenRef.current && !isVirtualKeyboardEnabledRef.current) {
-                    refocusSearchInput(false);
-                }
-            };
-            document.addEventListener('pointerdown', handlePointerDown, { capture: true, passive: true });
-            document.addEventListener('pointerup', handleGlobalReclaimFocus, { capture: true, passive: true });
-            window.addEventListener('focus', handleVisibilityOrFocus);
-            document.addEventListener('visibilitychange', handleVisibilityOrFocus);
-            return () => {
-                document.removeEventListener('pointerdown', handlePointerDown, true);
-                document.removeEventListener('pointerup', handleGlobalReclaimFocus, true);
-                window.removeEventListener('focus', handleVisibilityOrFocus);
-                document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
-            };
-        }, [refocusSearchInput]);
 
         const availableShops = useMemo(() => {
             if (userProfile?.role === 'Admin') return shops;
@@ -9648,19 +9601,18 @@
                     customerId: selectedCustomerId,
                     customerName: selectedCustomerObj ? selectedCustomerObj.name : 'Walk-in Customer',
                     referenceNote: referenceName,
-                    savedBy: userProfile.name,
-                    savedAt: firebase.firestore.FieldValue.serverTimestamp(),
-                    totalAmount: cartTotal
+                    totalAmount: cartTotal,
+                    savedBy: userProfile?.name || 'Cashier',
+                    savedAt: firebase.firestore.FieldValue.serverTimestamp()
                 });
                 setCart([]);
                 setSelectedCustomerId('');
                 setCustomerSearchTerm('');
-                setSearchTerm('');
                 setShowSaveTicketModal(false);
                 refocusSearchInput();
             } catch (err) {
-                console.error('Error saving ticket:', err);
-                setModalMsg({ show: true, title: 'Save Error', message: 'Failed to save ticket. Please try again.', isError: true });
+                console.error('Save ticket error:', err);
+                setModalMsg({ show: true, title: 'Error', message: 'Failed to save bill. Please try again.', isError: true });
             } finally {
                 setIsProcessing(false);
             }
@@ -9669,22 +9621,24 @@
         const executeRestoreTicket = async (ticket) => {
             if (!ticket) return;
             try {
-                setCart(ticket.items || []);
+                setCart(Array.isArray(ticket.items) ? ticket.items : []);
                 setSelectedCustomerId(ticket.customerId || '');
-                await db.collection('heldTickets').doc(ticket.id).delete();
+                setCustomerSearchTerm('');
                 setPendingRestoreTicket(null);
                 setShowHeldTicketsModal(false);
+                if (ticket.id) {
+                    db.collection('heldTickets').doc(ticket.id).delete().catch(() => {});
+                }
                 refocusSearchInput();
             } catch (err) {
-                console.error('Error restoring ticket:', err);
-                setModalMsg({ show: true, title: 'Restore Error', message: 'Failed to restore saved bill.', isError: true });
+                console.error('Restore ticket error:', err);
+                setModalMsg({ show: true, title: 'Error', message: 'Failed to restore saved bill.', isError: true });
             }
         };
 
         const handleRestoreTicket = (ticket) => {
             if (!ticket) return;
             if (cart.length > 0) {
-                setShowHeldTicketsModal(false);
                 setPendingRestoreTicket(ticket);
             } else {
                 executeRestoreTicket(ticket);
@@ -9692,28 +9646,35 @@
         };
 
         const handleNewCustomerSaved = (newCustomer) => {
-            setShowAddCustomerModal(false);
-            setSelectedCustomerId(newCustomer.id);
+            if (newCustomer?.id) {
+                setSelectedCustomerId(newCustomer.id);
+            }
             setCustomerSearchTerm('');
+            setShowAddCustomerModal(false);
+            refocusSearchInput();
         };
 
-        const showScanToast = useCallback((message, type = 'error') => {
-            if (scanFeedbackTimerRef.current) clearTimeout(scanFeedbackTimerRef.current);
+        const showScanToast = useCallback((message, type = 'info') => {
             setScanFeedback({ message, type });
-            scanFeedbackTimerRef.current = setTimeout(() => setScanFeedback(null), 2600);
+            if (scanFeedbackTimerRef.current) {
+                clearTimeout(scanFeedbackTimerRef.current);
+            }
+            scanFeedbackTimerRef.current = setTimeout(() => {
+                scanFeedbackTimerRef.current = null;
+                setScanFeedback(null);
+            }, 3000);
         }, []);
 
-        useEffect(() => {
-            return () => {
-                if (scanFeedbackTimerRef.current) clearTimeout(scanFeedbackTimerRef.current);
-            };
+        useEffect(() => () => {
+            if (scanFeedbackTimerRef.current) {
+                clearTimeout(scanFeedbackTimerRef.current);
+                scanFeedbackTimerRef.current = null;
+            }
         }, []);
 
-        const handleSearchKeyDown = (e) => {
-            if (e.key !== 'Enter') return;
-            const rawVal = String(e.currentTarget.value ?? searchTerm ?? '').trim();
-            if (!rawVal) return;
-            e.preventDefault();
+        const submitBarcodeOrSearch = useCallback((rawInput) => {
+            const rawVal = String(rawInput ?? '').trim();
+            if (!rawVal) return false;
 
             const qLow = rawVal.toLowerCase();
             const qCompact = qLow.replace(/[\s\-]/g, '');
@@ -9729,13 +9690,77 @@
 
             if (matched) {
                 addToCart(matched);
+                scannerBufferRef.current = '';
                 setSearchTerm('');
+                return true;
             } else {
                 showScanToast(`Product not found for "${rawVal}"`, 'error');
+                scannerBufferRef.current = '';
                 setSearchTerm('');
+                return false;
             }
-            refocusSearchInput(true);
+        }, [barcodeIndex, filteredProducts, addToCart, showScanToast]);
+
+        const handleSearchKeyDown = (e) => {
+            if (e.key !== 'Enter') return;
+            const rawVal = String(e.currentTarget.value ?? searchTerm ?? '').trim();
+            if (!rawVal) return;
+            e.preventDefault();
+            submitBarcodeOrSearch(rawVal);
         };
+
+        // Focus-free Global Hardware Barcode Scanner Listener (prevents OS soft keyboard from popping up during scans)
+        useEffect(() => {
+            const handleGlobalScannerKeyDown = (e) => {
+                if (isAnyModalOpenRef.current || isVirtualKeyboardEnabledRef.current) return;
+                if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+                const activeEl = document.activeElement;
+                const isOtherEditable = activeEl &&
+                    activeEl !== document.body &&
+                    activeEl !== searchInputRef.current &&
+                    ((['INPUT', 'TEXTAREA', 'SELECT'].includes(activeEl.tagName) && !activeEl.readOnly) || activeEl.isContentEditable);
+                if (isOtherEditable) return;
+
+                if (e.key === 'Enter' || (e.key === 'Tab' && scannerBufferRef.current.length > 0)) {
+                    const buffered = scannerBufferRef.current.trim();
+                    if (buffered) {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        submitBarcodeOrSearch(buffered);
+                    }
+                    return;
+                }
+
+                if (e.key === 'Escape') {
+                    if (scannerBufferRef.current) {
+                        e.preventDefault();
+                        scannerBufferRef.current = '';
+                        setSearchTerm('');
+                    }
+                    return;
+                }
+
+                if (e.key === 'Backspace') {
+                    if (scannerBufferRef.current.length > 0) {
+                        e.preventDefault();
+                        scannerBufferRef.current = scannerBufferRef.current.slice(0, -1);
+                        setSearchTerm(scannerBufferRef.current);
+                    }
+                    return;
+                }
+
+                if (e.key && e.key.length === 1) {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    scannerBufferRef.current += e.key;
+                    setSearchTerm(scannerBufferRef.current);
+                }
+            };
+
+            window.addEventListener('keydown', handleGlobalScannerKeyDown, true);
+            return () => window.removeEventListener('keydown', handleGlobalScannerKeyDown, true);
+        }, [submitBarcodeOrSearch]);
 
         const handleProcessSale = async (paymentDetails) => {
             if (!activeShop) return;
@@ -10240,6 +10265,8 @@
                                 <input
                                     ref={searchInputRef}
                                     type="text"
+                                    readOnly={!isVirtualKeyboardEnabled}
+                                    tabIndex={isVirtualKeyboardEnabled ? 0 : -1}
                                     inputMode={isVirtualKeyboardEnabled ? 'text' : 'none'}
                                     enterKeyHint="search"
                                     autoComplete="off"
@@ -10247,31 +10274,41 @@
                                     autoCapitalize="off"
                                     spellCheck={false}
                                     value={searchTerm}
-                                    onChange={e => setSearchTerm(e.target.value)}
+                                    onMouseDown={e => {
+                                        if (!isVirtualKeyboardEnabledRef.current) {
+                                            e.preventDefault();
+                                        }
+                                    }}
+                                    onTouchStart={e => {
+                                        if (!isVirtualKeyboardEnabledRef.current) {
+                                            e.preventDefault();
+                                        }
+                                    }}
+                                    onFocus={e => {
+                                        if (!isVirtualKeyboardEnabledRef.current) {
+                                            e.currentTarget.blur();
+                                        }
+                                    }}
+                                    onChange={e => {
+                                        scannerBufferRef.current = e.target.value;
+                                        setSearchTerm(e.target.value);
+                                    }}
                                     onKeyDown={handleSearchKeyDown}
                                     onBlur={() => {
                                         if (isTogglingKeyboardRef.current || isAnyModalOpenRef.current) return;
                                         setTimeout(() => {
                                             if (isTogglingKeyboardRef.current || isAnyModalOpenRef.current) return;
-                                            const activeEl = document.activeElement;
-                                            const isOtherInput = activeEl &&
-                                                activeEl !== document.body &&
-                                                activeEl !== searchInputRef.current &&
-                                                ['INPUT', 'TEXTAREA', 'SELECT'].includes(activeEl.tagName);
                                             if (isVirtualKeyboardEnabledRef.current) {
                                                 // Cleanly return to Barcode Scanner mode once the user dismisses the soft keyboard or taps away
                                                 syncVirtualKeyboardState(false);
-                                                if (!isOtherInput) refocusSearchInput(false);
-                                            } else if (!isOtherInput) {
-                                                refocusSearchInput(false);
                                             }
                                         }, 50);
                                     }}
-                                    placeholder={isVirtualKeyboardEnabled ? 'Type product name, code, or barcode...' : 'Ready for Barcode Scan (or tap keyboard icon)...'}
+                                    placeholder={isVirtualKeyboardEnabled ? 'Type product name, code, or barcode...' : 'Ready for Barcode Scan (tap Keyboard button to type)...'}
                                     className={`w-full h-10 bg-slate-900 text-white pl-9 pr-9 rounded-xl border outline-none text-xs sm:text-sm font-medium transition ${
                                         isVirtualKeyboardEnabled
                                             ? 'border-blue-500 ring-1 ring-blue-500/40'
-                                            : 'border-slate-700 focus:border-blue-500'
+                                            : 'border-slate-700 cursor-default'
                                     }`}
                                 />
                                 <i className={`fas ${isVirtualKeyboardEnabled ? 'fa-search text-blue-400' : 'fa-barcode text-emerald-400'} absolute left-3 top-1/2 -translate-y-1/2 text-sm pointer-events-none`}></i>
@@ -10281,8 +10318,9 @@
                                             type="button"
                                             onMouseDown={e => e.preventDefault()}
                                             onClick={() => {
+                                                scannerBufferRef.current = '';
                                                 setSearchTerm('');
-                                                if (searchInputRef.current) {
+                                                if (isVirtualKeyboardEnabledRef.current && searchInputRef.current) {
                                                     try { searchInputRef.current.focus({ preventScroll: true }); } catch (err) { searchInputRef.current.focus(); }
                                                 }
                                             }}
