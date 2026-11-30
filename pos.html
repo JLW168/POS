@@ -273,6 +273,506 @@
                 }, 30000);
             }
         };
+
+        // ====================================================================
+        // KHQR PAYMENT RECEIVED VOICE ANNOUNCEMENT ENGINE (KHMER FEMALE DEFAULT)
+        // Lives globally so voice continues smoothly even after PaymentModal closes
+        // ====================================================================
+        window.SolarisVoiceAnnouncer = {
+            STORAGE_KEY: 'solaris_pos_voice_announcer_v1',
+            VALID_LANGS: ['km', 'en', 'both'],
+            enabled: true,
+            lang: 'km', // Default: Khmer Female Voice ('km'), plus 'en' and 'both'
+            rate: 0.94,
+            pitch: 1.06,
+            volume: 1.0,
+            isSpeaking: false,
+            voicesLoaded: false,
+            hasKhmerVoice: false,
+            _voices: [],
+            _listeners: new Set(),
+            _lastAnnouncedKey: '',
+            _lastAnnouncedAt: 0,
+            _speakTimer: null,
+            _sequenceTimer: null,
+            _activeAudio: null,
+            _playbackToken: 0,
+            _initialized: false,
+
+            isSupported() {
+                const hasSpeech = typeof window !== 'undefined' &&
+                    'speechSynthesis' in window &&
+                    typeof window.SpeechSynthesisUtterance !== 'undefined';
+                const hasAudio = typeof window !== 'undefined' && typeof window.Audio !== 'undefined';
+                return hasSpeech || hasAudio;
+            },
+
+            hasSpeechSynthesis() {
+                return typeof window !== 'undefined' &&
+                    'speechSynthesis' in window &&
+                    typeof window.SpeechSynthesisUtterance !== 'undefined';
+            },
+
+            getState() {
+                return {
+                    enabled: this.enabled,
+                    lang: this.lang,
+                    supported: this.isSupported(),
+                    isSpeaking: this.isSpeaking,
+                    voicesLoaded: this.voicesLoaded,
+                    hasKhmerVoice: this.hasKhmerVoice
+                };
+            },
+
+            subscribe(fn) {
+                if (typeof fn !== 'function') return () => {};
+                this._listeners.add(fn);
+                try { fn(this.getState()); } catch (e) {}
+                return () => this._listeners.delete(fn);
+            },
+
+            notify() {
+                const st = this.getState();
+                this._listeners.forEach(fn => { try { fn(st); } catch (e) {} });
+            },
+
+            savePreferences() {
+                try {
+                    localStorage.setItem(this.STORAGE_KEY, JSON.stringify({
+                        enabled: this.enabled,
+                        lang: this.lang
+                    }));
+                } catch (e) {}
+            },
+
+            loadPreferences() {
+                try {
+                    const raw = JSON.parse(localStorage.getItem(this.STORAGE_KEY) || 'null');
+                    if (raw && typeof raw === 'object') {
+                        if (typeof raw.enabled === 'boolean') this.enabled = raw.enabled;
+                        if (this.VALID_LANGS.includes(raw.lang)) this.lang = raw.lang;
+                    }
+                } catch (e) {}
+            },
+
+            setEnabled(flag) {
+                this.enabled = Boolean(flag);
+                this.savePreferences();
+                if (!this.enabled) this.stop();
+                this.notify();
+            },
+
+            toggleEnabled() {
+                this.setEnabled(!this.enabled);
+            },
+
+            setLanguage(nextLang) {
+                const normalized = this.VALID_LANGS.includes(nextLang) ? nextLang : 'km';
+                this.lang = normalized;
+                this.savePreferences();
+                this.notify();
+            },
+
+            refreshVoices() {
+                if (!this.hasSpeechSynthesis()) return;
+                try {
+                    const list = window.speechSynthesis.getVoices() || [];
+                    if (list.length > 0) {
+                        this._voices = list;
+                        this.voicesLoaded = true;
+                        this.hasKhmerVoice = list.some(v => {
+                            const l = String(v.lang || '').toLowerCase();
+                            const n = String(v.name || '').toLowerCase();
+                            return l.startsWith('km') || n.includes('khmer') || n.includes('cambodia') || n.includes('sreymom');
+                        });
+                        this.notify();
+                    }
+                } catch (e) {}
+            },
+
+            // Prioritize clear, polite, professional Female / Lady voices for Khmer & English
+            pickBestVoice(targetLang) {
+                if (!this._voices.length) this.refreshVoices();
+                const voices = this._voices || [];
+
+                if (targetLang === 'km') {
+                    const kmVoices = voices.filter(v => {
+                        const l = String(v.lang || '').toLowerCase();
+                        const n = String(v.name || '').toLowerCase();
+                        return l.startsWith('km') || n.includes('khmer') || n.includes('cambodia') || n.includes('sreymom');
+                    });
+                    if (!kmVoices.length) return null;
+                    const isMaleKm = (v) => /\b(piseth|male|man|boy)\b/i.test(String(v.name || ''));
+                    const isFemaleKm = (v) => /\b(sreymom|female|woman|lady|girl)\b/i.test(String(v.name || ''));
+
+                    return (
+                        kmVoices.find(v => /sreymom/i.test(v.name || '')) ||
+                        kmVoices.find(v => isFemaleKm(v) && !isMaleKm(v)) ||
+                        kmVoices.find(v => /google/i.test(v.name || '') && !isMaleKm(v)) ||
+                        kmVoices.find(v => !isMaleKm(v)) ||
+                        kmVoices[0] ||
+                        null
+                    );
+                }
+
+                // English Female / Lady voice priority
+                const enVoices = voices.filter(v => String(v.lang || '').toLowerCase().startsWith('en'));
+                if (!enVoices.length) return null;
+                const isMaleEn = (v) => /\b(david|mark|george|daniel|alex|fred|guy|ryan|christopher|eric|andrew|brian|roger|steffan|male)\b/i.test(String(v.name || ''));
+                const isFemaleEn = (v) => /\b(aria|jenny|samantha|ava|emma|sonia|libby|zira|susan|hazel|victoria|karen|moira|tessa|fiona|allison|serena|kate|female|woman|lady)\b/i.test(String(v.name || ''));
+
+                return (
+                    enVoices.find(v => String(v.lang || '').toLowerCase() === 'en-us' && isFemaleEn(v) && /natural|online|google|samantha|aria|jenny/i.test(v.name || '')) ||
+                    enVoices.find(v => String(v.lang || '').toLowerCase() === 'en-us' && isFemaleEn(v)) ||
+                    enVoices.find(v => isFemaleEn(v) && !isMaleEn(v)) ||
+                    enVoices.find(v => String(v.lang || '').toLowerCase() === 'en-us' && !isMaleEn(v)) ||
+                    enVoices.find(v => !isMaleEn(v)) ||
+                    enVoices[0] ||
+                    null
+                );
+            },
+
+            formatNumberWithCommas(num) {
+                const n = Math.round(Number(num) || 0);
+                return n.toLocaleString('en-US');
+            },
+
+            // Convert integer amounts into natural Cambodian Khmer spoken words
+            numberToKhmerWords(rawNum) {
+                let n = Math.round(Math.abs(Number(rawNum) || 0));
+                if (n === 0) return 'សូន្យ';
+
+                const digits = ['', 'មួយ', 'ពីរ', 'បី', 'បួន', 'ប្រាំ', 'ប្រាំមួយ', 'ប្រាំពីរ', 'ប្រាំបី', 'ប្រាំបួន'];
+                const tens = ['', 'ដប់', 'ម្ភៃ', 'សាមសិប', 'សែសិប', 'ហាសិប', 'ហុកសិប', 'ចិតសិប', 'ប៉ែតសិប', 'កៅសិប'];
+                const parts = [];
+
+                const millions = Math.floor(n / 1000000);
+                if (millions > 0) {
+                    parts.push(`${this.numberToKhmerWords(millions)}លាន`);
+                    n %= 1000000;
+                }
+                const hundredThousands = Math.floor(n / 100000);
+                if (hundredThousands > 0) {
+                    parts.push(`${digits[hundredThousands]}សែន`);
+                    n %= 100000;
+                }
+                const tenThousands = Math.floor(n / 10000);
+                if (tenThousands > 0) {
+                    parts.push(`${digits[tenThousands]}ម៉ឺន`);
+                    n %= 10000;
+                }
+                const thousands = Math.floor(n / 1000);
+                if (thousands > 0) {
+                    parts.push(`${digits[thousands]}ពាន់`);
+                    n %= 1000;
+                }
+                const hundreds = Math.floor(n / 100);
+                if (hundreds > 0) {
+                    parts.push(`${digits[hundreds]}រយ`);
+                    n %= 100;
+                }
+                const ten = Math.floor(n / 10);
+                const one = n % 10;
+                if (ten > 0) {
+                    parts.push(one > 0 ? `${tens[ten]}${digits[one]}` : tens[ten]);
+                } else if (one > 0) {
+                    parts.push(digits[one]);
+                }
+
+                return parts.join(' ');
+            },
+
+            formatUsdToKhmerWords(amountUsd) {
+                const fixed = Math.max(0, Number(amountUsd) || 0).toFixed(2);
+                const [dStr, cStr] = fixed.split('.');
+                const dollars = parseInt(dStr, 10) || 0;
+                const cents = parseInt(cStr, 10) || 0;
+                if (dollars > 0 && cents > 0) {
+                    return `${this.numberToKhmerWords(dollars)} ដុល្លារ ${this.numberToKhmerWords(cents)} សេន`;
+                }
+                if (dollars > 0) {
+                    return `${this.numberToKhmerWords(dollars)} ដុល្លារ`;
+                }
+                return `${this.numberToKhmerWords(cents)} សេន`;
+            },
+
+            formatUsdToEnglishWords(amountUsd) {
+                const fixed = Math.max(0, Number(amountUsd) || 0).toFixed(2);
+                const [dStr, cStr] = fixed.split('.');
+                const dollars = parseInt(dStr, 10) || 0;
+                const cents = parseInt(cStr, 10) || 0;
+                const dollarWord = dollars === 1 ? 'dollar' : 'dollars';
+                const centWord = cents === 1 ? 'cent' : 'cents';
+                if (dollars > 0 && cents > 0) {
+                    return `${this.formatNumberWithCommas(dollars)} ${dollarWord} and ${cents} ${centWord}`;
+                }
+                if (dollars > 0) {
+                    return `${this.formatNumberWithCommas(dollars)} ${dollarWord}`;
+                }
+                return `${cents} ${centWord}`;
+            },
+
+            extractAnnouncementMoneyInfo(info = {}) {
+                const cur = String(info.currency || 'KHR').toUpperCase();
+                const isUsd = cur === 'USD' || String(info.amountDisplay || '').includes('$');
+                const rawAmount = Number(info.amount) || 0;
+                const amountUsd = isUsd ? (Number(info.amountUsd) > 0 ? Number(info.amountUsd) : rawAmount) : 0;
+                const amountKhr = !isUsd ? Math.round(Number(info.amountKhr) > 0 ? Number(info.amountKhr) : rawAmount) : 0;
+                return { isUsd, amountUsd, amountKhr };
+            },
+
+            // Build polite, professional Lady Voice announcement texts for Khmer & English
+            buildAnnouncementTexts(info = {}) {
+                const money = this.extractAnnouncementMoneyInfo(info);
+                if (money.isUsd && money.amountUsd <= 0) return { kmText: '', enText: '' };
+                if (!money.isUsd && money.amountKhr <= 0) return { kmText: '', enText: '' };
+
+                if (money.isUsd) {
+                    return {
+                        kmText: `ទទួលបានប្រាក់ចំនួន ${this.formatUsdToKhmerWords(money.amountUsd)} បានជោគជ័យ សូមអរគុណ !`,
+                        enText: `Payment of ${this.formatUsdToEnglishWords(money.amountUsd)} received. Your transaction is successful. Thank you very much, and have a wonderful day.`
+                    };
+                }
+                return {
+                    kmText: `ទទួលបានប្រាក់ចំនួន ${this.numberToKhmerWords(money.amountKhr)} រៀល បានជោគជ័យ សូមអរគុណ !`,
+                    enText: `Payment of ${this.formatNumberWithCommas(money.amountKhr)} Riel received. Your transaction is successful. Thank you very much, and have a wonderful day.`
+                };
+            },
+
+            stop() {
+                this._playbackToken += 1;
+                if (this._speakTimer) {
+                    clearTimeout(this._speakTimer);
+                    this._speakTimer = null;
+                }
+                if (this._sequenceTimer) {
+                    clearTimeout(this._sequenceTimer);
+                    this._sequenceTimer = null;
+                }
+                if (this._activeAudio) {
+                    try {
+                        this._activeAudio.pause();
+                        this._activeAudio.currentTime = 0;
+                        this._activeAudio.src = '';
+                    } catch (e) {}
+                    this._activeAudio = null;
+                }
+                if (this.hasSpeechSynthesis()) {
+                    try { window.speechSynthesis.cancel(); } catch (e) {}
+                }
+                if (this.isSpeaking) {
+                    this.isSpeaking = false;
+                    this.notify();
+                }
+            },
+
+            // Play a single Khmer or English utterance using Female voice (with Khmer Female TTS Audio fallback)
+            _speakSingle(text, targetLang, token, onComplete) {
+                const finish = () => {
+                    if (typeof onComplete === 'function') onComplete();
+                };
+                if (!text || token !== this._playbackToken) {
+                    finish();
+                    return;
+                }
+
+                const playViaAudioTts = (fallbackToNative = false) => {
+                    if (token !== this._playbackToken || typeof window.Audio === 'undefined') {
+                        if (fallbackToNative) playViaSpeechSynthesis(false);
+                        else finish();
+                        return;
+                    }
+                    try {
+                        const tl = targetLang === 'km' ? 'km' : 'en';
+                        const url = `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${tl}&q=${encodeURIComponent(text)}`;
+                        const audio = new Audio(url);
+                        audio.volume = this.volume;
+                        audio.playbackRate = targetLang === 'km' ? 0.98 : 1.0;
+                        this._activeAudio = audio;
+                        let settled = false;
+                        const done = (ok) => {
+                            if (settled) return;
+                            settled = true;
+                            if (this._activeAudio === audio) this._activeAudio = null;
+                            if (!ok && fallbackToNative && token === this._playbackToken) {
+                                playViaSpeechSynthesis(false);
+                            } else {
+                                finish();
+                            }
+                        };
+                        audio.onplay = () => {
+                            if (token === this._playbackToken) {
+                                this.isSpeaking = true;
+                                this.notify();
+                            }
+                        };
+                        audio.onended = () => done(true);
+                        audio.onerror = () => done(false);
+                        const p = audio.play();
+                        if (p && typeof p.catch === 'function') {
+                            p.catch(() => done(false));
+                        }
+                    } catch (e) {
+                        if (fallbackToNative) playViaSpeechSynthesis(false);
+                        else finish();
+                    }
+                };
+
+                const playViaSpeechSynthesis = (allowAudioFallback = true) => {
+                    if (!this.hasSpeechSynthesis() || token !== this._playbackToken) {
+                        if (allowAudioFallback) playViaAudioTts(false);
+                        else finish();
+                        return;
+                    }
+                    try {
+                        const synth = window.speechSynthesis;
+                        const bestVoice = this.pickBestVoice(targetLang);
+
+                        // If Khmer requested but device has no native km-KH voice, use Khmer Female TTS audio first
+                        if (targetLang === 'km' && !bestVoice && allowAudioFallback) {
+                            playViaAudioTts(true);
+                            return;
+                        }
+
+                        const utterance = new SpeechSynthesisUtterance(text);
+                        utterance.lang = targetLang === 'km' ? 'km-KH' : 'en-US';
+                        utterance.rate = targetLang === 'km' ? 0.94 : 0.96;
+                        utterance.pitch = targetLang === 'km' ? 1.08 : 1.06;
+                        utterance.volume = this.volume;
+                        if (bestVoice) utterance.voice = bestVoice;
+
+                        let settled = false;
+                        const done = () => {
+                            if (settled) return;
+                            settled = true;
+                            finish();
+                        };
+
+                        utterance.onstart = () => {
+                            if (token === this._playbackToken) {
+                                this.isSpeaking = true;
+                                this.notify();
+                            }
+                        };
+                        utterance.onend = done;
+                        utterance.onerror = () => {
+                            if (targetLang === 'km' && allowAudioFallback && token === this._playbackToken) {
+                                settled = true;
+                                playViaAudioTts(false);
+                            } else {
+                                done();
+                            }
+                        };
+
+                        if (synth.paused) synth.resume();
+                        synth.speak(utterance);
+                    } catch (e) {
+                        if (allowAudioFallback) playViaAudioTts(false);
+                        else finish();
+                    }
+                };
+
+                playViaSpeechSynthesis(true);
+            },
+
+            runBilingualVoiceSequence(kmText, enText, overrideLang = null, gapMs = 420) {
+                const mode = this.VALID_LANGS.includes(overrideLang) ? overrideLang : this.lang;
+                this.stop();
+                const token = this._playbackToken;
+
+                this._speakTimer = setTimeout(() => {
+                    this._speakTimer = null;
+                    if (token !== this._playbackToken) return;
+
+                    const markFinished = () => {
+                        if (token === this._playbackToken) {
+                            this.isSpeaking = false;
+                            this.notify();
+                        }
+                    };
+
+                    if (mode === 'en') {
+                        this._speakSingle(enText, 'en', token, markFinished);
+                    } else if (mode === 'both') {
+                        this._speakSingle(kmText, 'km', token, () => {
+                            if (token !== this._playbackToken) return;
+                            this._sequenceTimer = setTimeout(() => {
+                                this._sequenceTimer = null;
+                                if (token !== this._playbackToken) return;
+                                this._speakSingle(enText, 'en', token, markFinished);
+                            }, Math.max(150, Number(gapMs) || 420));
+                        });
+                    } else {
+                        // Default: Khmer Female Voice ('km')
+                        this._speakSingle(kmText, 'km', token, markFinished);
+                    }
+                }, 80);
+            },
+
+            announcePayment({ amount, amountKhr, amountUsd, amountDisplay, currency = 'KHR', trxId = '', force = false, langOverride = null } = {}) {
+                if (!this.isSupported()) return false;
+                if (!force && !this.enabled) return false;
+
+                const money = this.extractAnnouncementMoneyInfo({ amount, amountKhr, amountUsd, amountDisplay, currency });
+                const checkAmt = money.isUsd ? money.amountUsd : money.amountKhr;
+                if (checkAmt <= 0) return false;
+
+                // Duplicate-speech guard (prevents double announcement for same ABA Trx ID)
+                const dedupeKey = trxId
+                    ? `trx_${String(trxId).trim()}`
+                    : `amt_${money.isUsd ? 'USD' : 'KHR'}_${checkAmt}`;
+                const now = Date.now();
+                if (!force && dedupeKey === this._lastAnnouncedKey && (now - this._lastAnnouncedAt) < 6000) {
+                    return false;
+                }
+                this._lastAnnouncedKey = dedupeKey;
+                this._lastAnnouncedAt = now;
+
+                const { kmText, enText } = this.buildAnnouncementTexts({ amount, amountKhr, amountUsd, amountDisplay, currency });
+                if (!kmText && !enText) return false;
+
+                this.runBilingualVoiceSequence(kmText, enText, langOverride || this.lang, 420);
+                return true;
+            },
+
+            testVoice(langOverride = null) {
+                return this.announcePayment({
+                    amountDisplay: '6,000 ៛',
+                    amountKhr: 6000,
+                    amount: 6000,
+                    currency: 'KHR',
+                    trxId: `TEST_${Date.now()}`,
+                    force: true,
+                    langOverride: langOverride || this.lang
+                });
+            },
+
+            init() {
+                if (this._initialized) return;
+                this._initialized = true;
+                this.loadPreferences();
+                if (!this.hasSpeechSynthesis()) return;
+
+                this.refreshVoices();
+                try {
+                    if (typeof window.speechSynthesis.addEventListener === 'function') {
+                        window.speechSynthesis.addEventListener('voiceschanged', () => this.refreshVoices());
+                    } else {
+                        window.speechSynthesis.onvoiceschanged = () => this.refreshVoices();
+                    }
+                } catch (e) {}
+
+                // Warm up voices on first user gesture for iOS Safari / Android Chrome reliability
+                const unlockOnce = () => {
+                    this.refreshVoices();
+                    window.removeEventListener('pointerdown', unlockOnce);
+                    window.removeEventListener('touchstart', unlockOnce);
+                };
+                window.addEventListener('pointerdown', unlockOnce, { passive: true, once: true });
+                window.addEventListener('touchstart', unlockOnce, { passive: true, once: true });
+            }
+        };
+        window.SolarisVoiceAnnouncer.init();
     </script>
 
     <!-- Tailwind CSS -->
@@ -7693,6 +8193,23 @@
         const [changeMode, setChangeMode] = useState('khr');
         const [khqrCurrency, setKhqrCurrency] = useState('KHR');
 
+        // Voice Announcement Controls State (Synced with SolarisVoiceAnnouncer: Khmer default + English)
+        const [voiceState, setVoiceState] = useState(() =>
+            window.SolarisVoiceAnnouncer?.getState() || {
+                enabled: true,
+                lang: 'km',
+                supported: false,
+                isSpeaking: false,
+                voicesLoaded: false,
+                hasKhmerVoice: false
+            }
+        );
+
+        useEffect(() => {
+            if (!window.SolarisVoiceAnnouncer?.subscribe) return;
+            return window.SolarisVoiceAnnouncer.subscribe(setVoiceState);
+        }, []);
+
         // Phase 2: Open Voided Invoice / Exchange Credit Linking States
         const [showVoidCreditPicker, setShowVoidCreditPicker] = useState(false);
         const [voidCreditSearch, setVoidCreditSearch] = useState('');
@@ -8291,6 +8808,23 @@
             setCollisionCandidateAba(null);
             setVerifiedAbaPayload(parsedAba);
             playVerifiedChime();
+
+            // Phase 3: Auto-announce exact KHQR received amount after chime finishes (Khmer default / English)
+            const receivedCurrency = String(parsedAba?.currency || khqrCurrency || 'KHR').toUpperCase() === 'USD' ? 'USD' : 'KHR';
+            const receivedAmount = Number(parsedAba?.amount) > 0
+                ? Number(parsedAba.amount)
+                : (receivedCurrency === 'USD' ? Number(usdEquivalent) : Number(khqrDueKhr || 0));
+            const receivedTrxId = String(parsedAba?.trxId || parsedAba?.apv || billRef || '').trim();
+            if (window.SolarisVoiceAnnouncer && receivedAmount > 0) {
+                setTimeout(() => {
+                    window.SolarisVoiceAnnouncer.announcePayment({
+                        amount: receivedAmount,
+                        currency: receivedCurrency,
+                        trxId: receivedTrxId
+                    });
+                }, 420);
+            }
+
             triggerToast(isSplitMethod ? "Split Bank KHQR Verified! Completing Sale..." : "Payment Verified! Completing Sale...");
 
             if (effectiveShop?.id) {
@@ -8581,6 +9115,129 @@
             setManualDiscountType(nextType);
             setManualDiscount('');
         };
+
+        // Test spoken announcement using the current KHQR due amount & currency
+        const handleTestVoiceAnnouncement = (langOverride = null) => {
+            if (!window.SolarisVoiceAnnouncer) return;
+            const targetLang = langOverride || voiceState.lang;
+            const testAmount = khqrCurrency === 'USD'
+                ? (Number(usdEquivalent) > 0 ? Number(usdEquivalent) : 2.5)
+                : (Number(khqrDueKhr) > 0 ? Number(khqrDueKhr) : 6000);
+            const ok = window.SolarisVoiceAnnouncer.announcePayment({
+                amount: testAmount,
+                amountKhr: khqrCurrency === 'KHR' ? testAmount : 0,
+                amountUsd: khqrCurrency === 'USD' ? testAmount : 0,
+                currency: khqrCurrency,
+                trxId: `PREVIEW_${Date.now()}`,
+                force: true,
+                langOverride: targetLang
+            });
+            if (!ok) {
+                triggerToast('Voice announcement is not supported on this browser.');
+            }
+        };
+
+        const handleSelectVoiceLanguage = (nextLang) => {
+            if (!window.SolarisVoiceAnnouncer) return;
+            window.SolarisVoiceAnnouncer.setLanguage(nextLang);
+            if (!voiceState.enabled) {
+                window.SolarisVoiceAnnouncer.setEnabled(true);
+            }
+            handleTestVoiceAnnouncement(nextLang);
+        };
+
+        // Compact Voice Announcement Controls Bar for KHQR & Split Checkout Panels
+        const renderVoiceAnnouncementBar = (compact = false) => (
+            <div className={`bg-slate-950/75 border rounded-xl ${compact ? 'p-2' : 'p-2.5'} space-y-1.5 transition-colors ${
+                voiceState.enabled ? 'border-emerald-500/35' : 'border-slate-700/80'
+            }`}>
+                <div className="flex items-center justify-between gap-1.5 flex-wrap">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                        <button
+                            type="button"
+                            onClick={() => window.SolarisVoiceAnnouncer?.toggleEnabled()}
+                            className={`px-2 py-1 rounded-lg text-[10px] font-black border flex items-center gap-1.5 transition ${
+                                voiceState.enabled
+                                    ? 'bg-emerald-600/20 text-emerald-300 border-emerald-500/40 hover:bg-emerald-600 hover:text-white'
+                                    : 'bg-slate-800 text-slate-400 border-slate-700 hover:text-white'
+                            }`}
+                            title={voiceState.enabled ? 'Mute KHQR Voice Announcement' : 'Enable KHQR Voice Announcement'}
+                        >
+                            <i className={`fas ${voiceState.enabled ? (voiceState.isSpeaking ? 'fa-volume-up animate-pulse' : 'fa-volume-up') : 'fa-volume-mute'}`}></i>
+                            <span>{voiceState.enabled ? 'Voice ON' : 'Voice OFF'}</span>
+                        </button>
+                    </div>
+
+                    <div className="flex items-center gap-1 shrink-0">
+                        <div className="flex items-center bg-slate-900 p-0.5 rounded-lg border border-slate-700">
+                            <button
+                                type="button"
+                                onClick={() => handleSelectVoiceLanguage('km')}
+                                className={`px-2 py-0.5 rounded-md text-[10px] font-black transition ${
+                                    voiceState.lang === 'km'
+                                        ? 'bg-blue-600 text-white shadow'
+                                        : 'text-slate-400 hover:text-white'
+                                }`}
+                                title="Khmer Female Voice (Default)"
+                            >
+                                🇰🇭 KH
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => handleSelectVoiceLanguage('en')}
+                                className={`px-2 py-0.5 rounded-md text-[10px] font-black transition ${
+                                    voiceState.lang === 'en'
+                                        ? 'bg-sky-600 text-white shadow'
+                                        : 'text-slate-400 hover:text-white'
+                                }`}
+                                title="English Female Voice"
+                            >
+                                🇺🇸 EN
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => handleSelectVoiceLanguage('both')}
+                                className={`px-2 py-0.5 rounded-md text-[10px] font-black transition ${
+                                    voiceState.lang === 'both'
+                                        ? 'bg-purple-600 text-white shadow'
+                                        : 'text-slate-400 hover:text-white'
+                                }`}
+                                title="Bilingual Female Voice (Khmer + English)"
+                            >
+                                KH+EN
+                            </button>
+                        </div>
+
+                        <button
+                            type="button"
+                            onClick={() => handleTestVoiceAnnouncement()}
+                            disabled={!voiceState.supported}
+                            className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-indigo-600 text-indigo-300 hover:text-white border border-slate-700 hover:border-indigo-500 text-[10px] font-black transition disabled:opacity-40 flex items-center gap-1"
+                            title="Test spoken payment received announcement"
+                        >
+                            <i className={`fas ${voiceState.isSpeaking ? 'fa-wave-square animate-pulse' : 'fa-play'} text-[9px]`}></i>
+                            <span>Test</span>
+                        </button>
+                    </div>
+                </div>
+                {!compact && (
+                    <div className="text-[10px] text-slate-400 flex items-center justify-between gap-2 px-0.5">
+                        <span className="truncate">
+                            {!voiceState.supported
+                                ? 'Voice playback unavailable on this device'
+                                : voiceState.lang === 'km'
+                                    ? 'Khmer Female Voice (Default) • Auto-announce KHQR'
+                                    : voiceState.lang === 'en'
+                                        ? 'English Female Voice • Auto-announce KHQR'
+                                        : 'Bilingual Female Voice (KH → EN) • Auto-announce KHQR'}
+                        </span>
+                        <span className="text-pink-300 font-bold shrink-0">
+                            <i className="fas fa-venus mr-0.5 text-[9px]"></i>Female
+                        </span>
+                    </div>
+                )}
+            </div>
+        );
 
         return (
             <div className="fixed inset-0 z-50 flex items-center justify-center p-2.5 sm:p-4 bg-black bg-opacity-75 backdrop-blur-sm">
@@ -9073,6 +9730,8 @@
                                     </div>
                                 </div>
 
+                                {renderVoiceAnnouncementBar(false)}
+
                                 {collisionCandidateAba && (
                                     <div className="bg-amber-500/20 border-2 border-amber-400 rounded-xl p-3 text-xs space-y-2 animate-fade-in-up">
                                         <div className="font-black text-amber-300 flex items-center gap-1.5">
@@ -9560,6 +10219,8 @@
                                             <span className="text-sky-400 shrink-0 ml-1">Match: ៛{Number(khqrDueKhr || 0).toLocaleString()} / ${usdEquivalent}</span>
                                         </div>
                                     )}
+
+                                    {renderVoiceAnnouncementBar(true)}
 
                                     {unmatchedLiveAbaList.length > 0 && (
                                         <div className="space-y-1 pt-1 border-t border-slate-800">
