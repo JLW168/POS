@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content">
     <title>POS Terminal — Fast Standalone Cashier</title>
 
     <!-- PWA & Full-Screen Kiosk Meta Tags (iOS / iPadOS / Android) -->
@@ -597,11 +597,11 @@
     const firebaseConfig = {
         apiKey: _k1 + _k2 + _k3,
         authDomain: "pos2027-0101.firebaseapp.com",
-            projectId: "pos2027-0101",
-            storageBucket: "pos2027-0101.firebasestorage.app",
-            messagingSenderId: "11803390205",
-            appId: "1:11803390205:web:40960c7af1ab4574434e94",
-            measurementId: "G-8EMQCKQLEJ"
+            projectId: "pos2027-0101",
+            storageBucket: "pos2027-0101.firebasestorage.app",
+            messagingSenderId: "11803390205",
+            appId: "1:11803390205:web:40960c7af1ab4574434e94",
+            measurementId: "G-8EMQCKQLEJ"
     };
 
     if (!firebase.apps.length) firebase.initializeApp(firebaseConfig);
@@ -3405,12 +3405,103 @@
         const [showPassword, setShowPassword] = useState(false);
         const [error, setError] = useState('');
         const [loading, setLoading] = useState(false);
+        const [focusedField, setFocusedField] = useState(null);
+        const [viewportState, setViewportState] = useState(() => {
+            const vv = window.visualViewport;
+            const h = vv ? Math.round(vv.height) : window.innerHeight;
+            return { height: h, keyboardOpen: false };
+        });
         const [themeState, setThemeState] = useState(() => window.SolarisThemeManager?.getState() || { mode: 'current', resolved: 'current' });
         const appName = localStorage.getItem('solaris_cached_app_name') || 'POS Terminal';
+
+        const scrollContainerRef = useRef(null);
+        const emailInputRef = useRef(null);
+        const passwordInputRef = useRef(null);
+        const emailFieldRef = useRef(null);
+        const passwordFieldRef = useRef(null);
+        const submitBtnRef = useRef(null);
+        const baseViewportHeightRef = useRef(
+            Math.max(window.innerHeight || 0, window.visualViewport ? Math.round(window.visualViewport.height) : 0)
+        );
 
         useEffect(() => {
             return window.SolarisThemeManager?.subscribe(setThemeState) || (() => {});
         }, []);
+
+        // Track live visualViewport height so the login container shrinks above the on-screen keyboard
+        useEffect(() => {
+            const updateViewport = () => {
+                const vv = window.visualViewport;
+                const currentHeight = vv ? Math.round(vv.height) : window.innerHeight;
+                if (currentHeight > baseViewportHeightRef.current) {
+                    baseViewportHeightRef.current = currentHeight;
+                }
+                const heightDrop = baseViewportHeightRef.current - currentHeight;
+                const keyboardOpen = heightDrop > 110 || currentHeight < 520;
+                setViewportState({ height: currentHeight, keyboardOpen });
+            };
+
+            const handleOrientationChange = () => {
+                setTimeout(() => {
+                    baseViewportHeightRef.current = Math.max(
+                        window.innerHeight || 0,
+                        window.visualViewport ? Math.round(window.visualViewport.height) : 0
+                    );
+                    updateViewport();
+                }, 250);
+            };
+
+            updateViewport();
+            if (window.visualViewport) {
+                window.visualViewport.addEventListener('resize', updateViewport);
+                window.visualViewport.addEventListener('scroll', updateViewport);
+            }
+            window.addEventListener('resize', updateViewport);
+            window.addEventListener('orientationchange', handleOrientationChange);
+
+            return () => {
+                if (window.visualViewport) {
+                    window.visualViewport.removeEventListener('resize', updateViewport);
+                    window.visualViewport.removeEventListener('scroll', updateViewport);
+                }
+                window.removeEventListener('resize', updateViewport);
+                window.removeEventListener('orientationchange', handleOrientationChange);
+            };
+        }, []);
+
+        // Ensure the focused field (especially Password) and Sign In button stay clearly visible above the keyboard
+        const scrollFieldIntoView = useCallback((fieldName) => {
+            const targetEl = fieldName === 'password'
+                ? (passwordFieldRef.current || passwordInputRef.current)
+                : (emailFieldRef.current || emailInputRef.current);
+
+            const performScroll = () => {
+                if (targetEl && typeof targetEl.scrollIntoView === 'function') {
+                    targetEl.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+                }
+                // On very short viewports, ensure the Sign In button stays reachable right below Password
+                if (fieldName === 'password' && submitBtnRef.current && scrollContainerRef.current) {
+                    const container = scrollContainerRef.current;
+                    const btnRect = submitBtnRef.current.getBoundingClientRect();
+                    const containerRect = container.getBoundingClientRect();
+                    if (btnRect.bottom > containerRect.bottom - 12) {
+                        container.scrollBy({
+                            top: btnRect.bottom - containerRect.bottom + 20,
+                            behavior: 'smooth'
+                        });
+                    }
+                }
+            };
+
+            requestAnimationFrame(performScroll);
+            setTimeout(performScroll, 220);
+        }, []);
+
+        useEffect(() => {
+            if (focusedField) {
+                scrollFieldIntoView(focusedField);
+            }
+        }, [focusedField, viewportState.height, scrollFieldIntoView]);
 
         const handleLogin = async (e) => {
             e.preventDefault();
@@ -3425,74 +3516,149 @@
             }
         };
 
+        const isCompactLayout = viewportState.keyboardOpen || !!focusedField;
+
         return (
-            <div className="min-h-screen bg-[#0a0f1c] flex items-center justify-center p-4 relative">
-                {/* Appearance Mode Switcher (System / Daylight / Current) */}
-                <div className="absolute top-4 right-4 bg-slate-900/90 border border-slate-700 rounded-xl p-1 flex items-center gap-1 shadow-lg">
-                    {[
-                        { id: 'system', label: 'System', icon: 'fa-desktop' },
-                        { id: 'daylight', label: 'Daylight', icon: 'fa-sun' },
-                        { id: 'current', label: 'Current', icon: 'fa-moon' }
-                    ].map(opt => (
-                        <button
-                            key={opt.id}
-                            type="button"
-                            onClick={() => window.SolarisThemeManager?.apply(opt.id, true)}
-                            className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold flex items-center gap-1.5 transition ${
-                                themeState.mode === opt.id
-                                    ? 'bg-blue-600 text-white shadow'
-                                    : 'text-slate-400 hover:text-white hover:bg-slate-800'
-                            }`}
-                            title={`Switch to ${opt.label} mode`}
-                        >
-                            <i className={`fas ${opt.icon} text-[10px]`}></i>
-                            <span>{opt.label}</span>
-                        </button>
-                    ))}
+            <div
+                ref={scrollContainerRef}
+                style={{ height: viewportState.height ? `${viewportState.height}px` : '100dvh' }}
+                className="w-full bg-[#0a0f1c] overflow-y-auto overscroll-contain px-4 pt-[max(0.75rem,env(safe-area-inset-top))] pb-[max(1.25rem,env(safe-area-inset-bottom))] flex flex-col items-center transition-[height] duration-150"
+            >
+                {/* Dedicated Non-Overlapping Top Bar for Appearance Mode Switcher */}
+                <div className="w-full max-w-md flex justify-end shrink-0 mb-2">
+                    <div className="bg-slate-900/90 border border-slate-700 rounded-xl p-1 flex items-center gap-1 shadow-lg">
+                        {[
+                            { id: 'system', label: 'System', icon: 'fa-desktop' },
+                            { id: 'daylight', label: 'Daylight', icon: 'fa-sun' },
+                            { id: 'current', label: 'Current', icon: 'fa-moon' }
+                        ].map(opt => (
+                            <button
+                                key={opt.id}
+                                type="button"
+                                onMouseDown={(e) => e.preventDefault()}
+                                onClick={() => window.SolarisThemeManager?.apply(opt.id, true)}
+                                className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold flex items-center gap-1.5 transition ${
+                                    themeState.mode === opt.id
+                                        ? 'bg-blue-600 text-white shadow'
+                                        : 'text-slate-400 hover:text-white hover:bg-slate-800'
+                                }`}
+                                title={`Switch to ${opt.label} mode`}
+                            >
+                                <i className={`fas ${opt.icon} text-[10px]`}></i>
+                                <span>{opt.label}</span>
+                            </button>
+                        ))}
+                    </div>
                 </div>
 
-                <div className="w-full max-w-md bg-slate-900/90 rounded-[2rem] p-8 border border-slate-700/60 shadow-2xl space-y-6 animate-fade-in-up">
-                    <div className="text-center">
-                        <div className="w-16 h-16 mx-auto bg-gradient-to-br from-emerald-500 to-blue-600 rounded-2xl flex items-center justify-center shadow-lg mb-4">
-                            <i className="fas fa-cash-register text-3xl text-white"></i>
+                {/* Login Card: Top-aligns & compacts smoothly when keyboard opens so Password is never blocked */}
+                <div
+                    className={`w-full max-w-md bg-slate-900/90 rounded-[1.75rem] border border-slate-700/60 shadow-2xl animate-fade-in-up shrink-0 transition-all duration-200 ${
+                        isCompactLayout
+                            ? 'mt-1 mb-6 p-5 sm:p-6 space-y-3.5'
+                            : 'my-auto p-6 sm:p-8 space-y-6'
+                    }`}
+                >
+                    <div className={isCompactLayout ? 'flex items-center gap-3 text-left' : 'text-center'}>
+                        <div className={`bg-gradient-to-br from-emerald-500 to-blue-600 rounded-2xl flex items-center justify-center shadow-lg shrink-0 transition-all duration-200 ${
+                            isCompactLayout ? 'w-11 h-11' : 'w-16 h-16 mx-auto mb-4'
+                        }`}>
+                            <i className={`fas fa-cash-register text-white ${isCompactLayout ? 'text-lg' : 'text-3xl'}`}></i>
                         </div>
-                        <h1 className="text-2xl font-black text-white">{appName}</h1>
-                        <p className="text-xs text-slate-400 mt-1">Fast Standalone POS Cashier App</p>
-                        {checkingSession && (
+                        <div className="min-w-0">
+                            <h1 className={`${isCompactLayout ? 'text-lg' : 'text-2xl'} font-black text-white truncate`}>{appName}</h1>
+                            <p className="text-xs text-slate-400 mt-0.5 truncate">Fast Standalone POS Cashier App</p>
+                        </div>
+                        {checkingSession && !isCompactLayout && (
                             <div className="mt-2.5 inline-flex items-center gap-2 px-3 py-1 rounded-full bg-blue-500/10 border border-blue-500/30 text-blue-300 text-[11px] font-semibold">
                                 <span className="w-2 h-2 rounded-full bg-blue-400 animate-ping"></span>
                                 <span>Checking saved session...</span>
                             </div>
                         )}
                     </div>
-                    <form onSubmit={handleLogin} className="space-y-4">
+
+                    <form onSubmit={handleLogin} className={isCompactLayout ? 'space-y-3' : 'space-y-4'}>
                         {error && <div className="bg-red-500/15 border border-red-500/40 text-red-300 text-xs p-3 rounded-xl">{error}</div>}
-                        <div>
+                        <div ref={emailFieldRef} className="scroll-mt-4 scroll-mb-24">
                             <label className="block text-xs font-bold text-slate-400 uppercase mb-1.5">Cashier Email</label>
-                            <input type="email" required value={email} onChange={e => setEmail(e.target.value)} className="w-full bg-slate-950 text-white px-4 py-3 rounded-xl border border-slate-700 focus:border-blue-500 outline-none text-sm" placeholder="cashier@shop.com" />
+                            <input
+                                ref={emailInputRef}
+                                type="email"
+                                required
+                                autoComplete="username"
+                                inputMode="email"
+                                enterKeyHint="next"
+                                value={email}
+                                onChange={e => setEmail(e.target.value)}
+                                onFocus={() => setFocusedField('email')}
+                                onBlur={() => setTimeout(() => {
+                                    if (document.activeElement !== emailInputRef.current && document.activeElement !== passwordInputRef.current) {
+                                        setFocusedField(null);
+                                    }
+                                }, 120)}
+                                onKeyDown={e => {
+                                    if (e.key === 'Enter' && passwordInputRef.current) {
+                                        e.preventDefault();
+                                        passwordInputRef.current.focus();
+                                    }
+                                }}
+                                className="w-full bg-slate-950 text-white px-4 py-3 rounded-xl border border-slate-700 focus:border-blue-500 focus:ring-1 focus:ring-blue-500/40 outline-none text-base sm:text-sm"
+                                placeholder="cashier@shop.com"
+                            />
                         </div>
-                        <div>
+                        <div ref={passwordFieldRef} className="scroll-mt-4 scroll-mb-28">
                             <label className="block text-xs font-bold text-slate-400 uppercase mb-1.5">Password</label>
                             <div className="relative">
-                                <input type={showPassword ? 'text' : 'password'} required value={password} onChange={e => setPassword(e.target.value)} className="w-full bg-slate-950 text-white px-4 py-3 pr-11 rounded-xl border border-slate-700 focus:border-blue-500 outline-none text-sm" placeholder="••••••••" />
-                                <button type="button" onClick={() => setShowPassword(p => !p)} className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"><i className={`fas ${showPassword ? 'fa-eye-slash' : 'fa-eye'}`}></i></button>
+                                <input
+                                    ref={passwordInputRef}
+                                    type={showPassword ? 'text' : 'password'}
+                                    required
+                                    autoComplete="current-password"
+                                    enterKeyHint="go"
+                                    value={password}
+                                    onChange={e => setPassword(e.target.value)}
+                                    onFocus={() => setFocusedField('password')}
+                                    onBlur={() => setTimeout(() => {
+                                        if (document.activeElement !== emailInputRef.current && document.activeElement !== passwordInputRef.current) {
+                                            setFocusedField(null);
+                                        }
+                                    }, 120)}
+                                    className="w-full bg-slate-950 text-white px-4 py-3 pr-12 rounded-xl border border-slate-700 focus:border-blue-500 focus:ring-1 focus:ring-blue-500/40 outline-none text-base sm:text-sm"
+                                    placeholder="••••••••"
+                                />
+                                <button
+                                    type="button"
+                                    onMouseDown={e => e.preventDefault()}
+                                    onClick={() => setShowPassword(p => !p)}
+                                    aria-label={showPassword ? 'Hide password' : 'Show password'}
+                                    className="absolute right-1.5 top-1/2 -translate-y-1/2 w-10 h-10 rounded-lg text-slate-400 hover:text-white flex items-center justify-center"
+                                >
+                                    <i className={`fas ${showPassword ? 'fa-eye-slash' : 'fa-eye'}`}></i>
+                                </button>
                             </div>
                         </div>
-                        <button type="submit" disabled={loading} className="w-full py-3.5 rounded-xl bg-gradient-to-r from-emerald-600 to-blue-600 hover:from-emerald-500 hover:to-blue-500 text-white font-black text-sm shadow-lg flex items-center justify-center gap-2 disabled:opacity-60">
+                        <button
+                            ref={submitBtnRef}
+                            type="submit"
+                            disabled={loading}
+                            className="w-full py-3.5 rounded-xl bg-gradient-to-r from-emerald-600 to-blue-600 hover:from-emerald-500 hover:to-blue-500 text-white font-black text-sm shadow-lg flex items-center justify-center gap-2 disabled:opacity-60 active:scale-[0.99] transition"
+                        >
                             {loading ? <div className="loader w-5 h-5"></div> : <><i className="fas fa-sign-in-alt"></i> Sign In to POS Terminal</>}
                         </button>
                     </form>
-                    <div className="text-center pt-3 border-t border-slate-800">
-                        <a
-                            href="https://jlw168.github.io/POS/"
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="group inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-slate-800/80 hover:bg-blue-600 text-slate-300 hover:text-white border border-slate-700 hover:border-blue-500 text-xs font-bold transition shadow-sm"
-                        >
-                            <i className="fas fa-chart-line text-blue-400 group-hover:text-white transition"></i>
-                            <span>Back Office</span>
-                        </a>
-                    </div>
+                    {!isCompactLayout && (
+                        <div className="text-center pt-3 border-t border-slate-800">
+                            <a
+                                href="https://jlw168.github.io/POS/"
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="group inline-flex items-center justify-center gap-2 px-4 py-2 rounded-xl bg-slate-800/80 hover:bg-blue-600 text-slate-300 hover:text-white border border-slate-700 hover:border-blue-500 text-xs font-bold transition shadow-sm"
+                            >
+                                <i className="fas fa-chart-line text-blue-400 group-hover:text-white transition"></i>
+                                <span>Back Office</span>
+                            </a>
+                        </div>
+                    )}
                 </div>
             </div>
         );
