@@ -1620,6 +1620,9 @@
     const SHIFT_OVERRIDE_ALLOWED_ROLES = ['Admin', 'Shop Manager'];
     const canForceCloseOtherShift = (userProfile) =>
         SHIFT_OVERRIDE_ALLOWED_ROLES.includes(String(userProfile?.role || '').trim());
+    const SHIFT_SHOP_SELECT_ALLOWED_ROLES = ['Admin', 'Shop Manager'];
+    const canSelectShiftShop = (userProfile) =>
+        SHIFT_SHOP_SELECT_ALLOWED_ROLES.includes(String(userProfile?.role || '').trim());
     const isShiftOwnedByUser = (shift, userProfile) =>
         Boolean(
             shift &&
@@ -7179,12 +7182,48 @@
     // --- Shift Report Sub-Tab Panel (Opening & Closed Shifts for Cashier / Managers) ---
     const ShiftReportPanel = ({ active = true, shopId, shopName = 'Shop', userProfile, activeShift = null, todaySales = [], onSwitchToShiftTab }) => {
         const { shops } = useData();
-        const shopObj = useMemo(() => (shops || []).find(s => s.id === shopId) || null, [shops, shopId]);
-        const resolvedShopName = shopObj?.name || shopName || 'Shop';
-        const defaultExchangeRate = Math.max(100, Number(shopObj?.khqrConfig?.exchangeRate) || 4000);
+        const canFreelySelectShop = canSelectShiftShop(userProfile);
         const canViewAllCashiers = canAccessDailySalesSummary(userProfile);
 
+        const selectableShops = useMemo(
+            () => [...(shops || [])].sort((a, b) => String(a?.name || '').localeCompare(String(b?.name || ''))),
+            [shops]
+        );
+        const shopById = useMemo(() => {
+            const map = new Map();
+            (shops || []).forEach(s => {
+                if (s?.id) map.set(s.id, s);
+            });
+            return map;
+        }, [shops]);
+
+        const [selectedShopFilter, setSelectedShopFilter] = useState(() => shopId || (canFreelySelectShop ? 'ALL' : ''));
+
+        useEffect(() => {
+            if (!canFreelySelectShop) {
+                setSelectedShopFilter(shopId || '');
+            } else if (shopId) {
+                setSelectedShopFilter(prev => (prev === 'ALL' ? prev : shopId));
+            }
+        }, [shopId, canFreelySelectShop]);
+
+        const effectiveShopFilter = canFreelySelectShop ? (selectedShopFilter || 'ALL') : (shopId || '');
+        const isAllShopsMode = canFreelySelectShop && effectiveShopFilter === 'ALL';
+        const baseShopObj = useMemo(() => shopById.get(shopId) || null, [shopById, shopId]);
+        const activeFilterShopObj = useMemo(
+            () => (!isAllShopsMode ? (shopById.get(effectiveShopFilter) || baseShopObj) : null),
+            [isAllShopsMode, shopById, effectiveShopFilter, baseShopObj]
+        );
+        const resolvedShopName = isAllShopsMode
+            ? 'All Shops'
+            : (activeFilterShopObj?.name || shopName || 'Shop');
+        const defaultExchangeRate = Math.max(
+            100,
+            Number(activeFilterShopObj?.khqrConfig?.exchangeRate) || Number(baseShopObj?.khqrConfig?.exchangeRate) || 4000
+        );
+
         const [shiftsList, setShiftsList] = useState([]);
+        const [extraTodaySales, setExtraTodaySales] = useState([]);
         const [loading, setLoading] = useState(false);
         const [statusFilter, setStatusFilter] = useState('ALL'); // 'ALL' | 'OPEN' | 'CLOSED'
         const [scopeFilter, setScopeFilter] = useState('MINE'); // 'MINE' | 'ALL' (Managers/Admins can toggle)
@@ -7204,7 +7243,7 @@
 
             const ingest = (raw) => {
                 if (!raw || !raw.id) return;
-                if (shopId && raw.shopId && String(raw.shopId) !== String(shopId)) return;
+                if (!isAllShopsMode && effectiveShopFilter && raw.shopId && String(raw.shopId) !== String(effectiveShopFilter)) return;
                 const prev = byId.get(raw.id) || {};
                 const merged = { ...prev, ...raw };
                 if (prev.status === 'closed' || raw.status === 'closed') {
@@ -7255,15 +7294,48 @@
             });
 
             return list;
-        }, [shopId, activeShift]);
+        }, [isAllShopsMode, effectiveShopFilter, activeShift]);
 
         useEffect(() => {
-            if (!active || !shopId) return;
+            if (!active) return;
+            if (!isAllShopsMode && !effectiveShopFilter) return;
+
             setShiftsList(mergeShiftSources([]));
             setLoading(true);
 
+            if (isAllShopsMode) {
+                const startOfDay = new Date();
+                startOfDay.setHours(0, 0, 0, 0);
+                let openDocs = [];
+                let todayDocs = [];
+
+                const flushMerged = () => {
+                    setShiftsList(mergeShiftSources([...openDocs, ...todayDocs]));
+                    setLoading(false);
+                };
+
+                const unsubOpen = db.collection('shifts')
+                    .where('status', '==', 'open')
+                    .onSnapshot(snap => {
+                        openDocs = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+                        flushMerged();
+                    }, () => setLoading(false));
+
+                const unsubToday = db.collection('shifts')
+                    .where('startTime', '>=', startOfDay)
+                    .onSnapshot(snap => {
+                        todayDocs = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+                        flushMerged();
+                    }, () => setLoading(false));
+
+                return () => {
+                    unsubOpen();
+                    unsubToday();
+                };
+            }
+
             const unsub = db.collection('shifts')
-                .where('shopId', '==', shopId)
+                .where('shopId', '==', effectiveShopFilter)
                 .onSnapshot(snap => {
                     const docs = snap.docs.map(d => ({ id: d.id, ...d.data() }));
                     setShiftsList(mergeShiftSources(docs));
@@ -7273,24 +7345,50 @@
                 });
 
             return () => unsub();
-        }, [active, shopId, mergeShiftSources]);
+        }, [active, isAllShopsMode, effectiveShopFilter, mergeShiftSources]);
 
-        // Index today's sales by shiftId (merged with local ledger) for accurate real-time Open Shift numbers
+        // Live Today's Sales Sync when Admin / Shop Manager views All Shops or another branch
+        useEffect(() => {
+            if (!active || (!isAllShopsMode && (!effectiveShopFilter || effectiveShopFilter === shopId))) {
+                setExtraTodaySales([]);
+                return;
+            }
+            const startOfDay = new Date();
+            startOfDay.setHours(0, 0, 0, 0);
+
+            const unsub = db.collection('sales')
+                .where('timestamp', '>=', startOfDay)
+                .onSnapshot(snap => {
+                    const list = [];
+                    snap.docs.forEach(d => {
+                        const data = d.data() || {};
+                        if (isAllShopsMode || String(data.shopId || '') === String(effectiveShopFilter)) {
+                            list.push({ id: d.id, ...data });
+                        }
+                    });
+                    setExtraTodaySales(list);
+                }, () => {});
+
+            return () => unsub();
+        }, [active, isAllShopsMode, effectiveShopFilter, shopId]);
+
+        // Index today's sales by shiftId (merged with local ledger & multi-shop feed) for accurate real-time Open Shift numbers
         const salesByShiftId = useMemo(() => {
             const mergedById = new Map();
+            const matchesShopFilter = (s) => isAllShopsMode || !effectiveShopFilter || String(s?.shopId || '') === String(effectiveShopFilter);
+            const mergeSale = (s) => {
+                if (!s?.id || !matchesShopFilter(s)) return;
+                const prev = mergedById.get(s.id) || {};
+                const combined = { ...prev, ...s };
+                if (prev.status === 'void' || s.status === 'void') combined.status = 'void';
+                mergedById.set(s.id, combined);
+            };
+
             if (window.SolarisLocalSalesStore) {
-                window.SolarisLocalSalesStore.getSales().forEach(s => {
-                    if (s?.id && (!shopId || s.shopId === shopId)) mergedById.set(s.id, s);
-                });
+                window.SolarisLocalSalesStore.getSales().forEach(mergeSale);
             }
-            (todaySales || []).forEach(s => {
-                if (s?.id && (!shopId || s.shopId === shopId)) {
-                    const prev = mergedById.get(s.id) || {};
-                    const combined = { ...prev, ...s };
-                    if (prev.status === 'void' || s.status === 'void') combined.status = 'void';
-                    mergedById.set(s.id, combined);
-                }
-            });
+            (todaySales || []).forEach(mergeSale);
+            (extraTodaySales || []).forEach(mergeSale);
 
             const grouped = new Map();
             mergedById.forEach(sale => {
@@ -7300,7 +7398,7 @@
                 grouped.get(sid).push(sale);
             });
             return grouped;
-        }, [todaySales, shopId]);
+        }, [todaySales, extraTodaySales, isAllShopsMode, effectiveShopFilter]);
 
         const enrichedShifts = useMemo(() => {
             const myUid = String(userProfile?.uid || '').trim();
@@ -7323,6 +7421,9 @@
                 .map(shift => {
                     const isClosed = shift.status === 'closed';
                     const isOwn = isShiftOwnedByUser(shift, userProfile);
+                    const shiftShopObj = shopById.get(shift.shopId) || activeFilterShopObj || baseShopObj;
+                    const shiftShopName = shiftShopObj?.name || shift.shopName || resolvedShopName;
+                    const shiftDefaultRate = Math.max(100, Number(shiftShopObj?.khqrConfig?.exchangeRate) || defaultExchangeRate);
                     const shiftSales = salesByShiftId.get(String(shift.id)) || [];
 
                     let gross = 0, discount = 0, net = 0, cost = 0;
@@ -7364,7 +7465,7 @@
                     const hasLiveRecords = (activeCount + voidCount) > 0;
                     const startFloat = Number(shift.startCash ?? shift.openingCash) || 0;
                     const closeFloat = isClosed ? (Number(shift.closeFloatingCash ?? startFloat) || 0) : null;
-                    const rate = Math.max(100, Number(shift.closeExchangeRate) || defaultExchangeRate);
+                    const rate = Math.max(100, Number(shift.closeExchangeRate) || shiftDefaultRate);
 
                     const rawCashSales = isClosed
                         ? (shift.totalCashSales !== undefined ? Number(shift.totalCashSales) || 0 : liveCashSales)
@@ -7421,6 +7522,8 @@
                     return {
                         raw: shift,
                         id: shift.id,
+                        shopId: shift.shopId || '',
+                        shopName: shiftShopName,
                         isClosed,
                         isOwn,
                         shiftName: shift.shiftName || 'AM',
@@ -7461,7 +7564,7 @@
                         closeNote: String(shift.closeNote || '').trim()
                     };
                 });
-        }, [shiftsList, userProfile, canViewAllCashiers, scopeFilter, statusFilter, salesByShiftId, defaultExchangeRate]);
+        }, [shiftsList, userProfile, canViewAllCashiers, scopeFilter, statusFilter, salesByShiftId, shopById, activeFilterShopObj, baseShopObj, resolvedShopName, defaultExchangeRate]);
 
         // Auto-expand the first shift when tab is active
         useEffect(() => {
@@ -7471,7 +7574,7 @@
             if (!active) {
                 setExpandedShiftId(null);
             }
-        }, [active, enrichedShifts.length]);
+        }, [active, enrichedShifts.length, expandedShiftId]);
 
         const summary = useMemo(() => {
             let openCount = 0, closedCount = 0, totalOpeningFloat = 0, totalNetSales = 0, totalExpected = 0, totalActualClosed = 0, totalVariance = 0;
@@ -7518,6 +7621,7 @@
                 if (!win) { window.print(); return; }
                 const fmt = (n) => `៛${khrFormatter.format(Math.round(Number(n) || 0))}`;
                 const fmtVar = (n) => `${n > 0 ? '+' : ''}${fmt(n)}`;
+                const slipShopName = s.shopName || resolvedShopName;
                 win.document.write(`<!DOCTYPE html><html><head><title>Shift Report - ${s.shiftName}</title><style>
                     @page { size: 80mm auto; margin: 4mm; }
                     body { font-family: 'Noto Sans Khmer', ui-monospace, SFMono-Regular, Menlo, monospace; color: #0f172a; margin: 0; padding: 8px; width: 72mm; font-size: 11px; }
@@ -7525,7 +7629,7 @@
                     .hr { border-top: 1px dashed #64748b; margin: 7px 0; }
                     .sec { font-weight: 700; text-transform: uppercase; font-size: 10px; margin: 6px 0 3px; }
                 </style></head><body>
-                    <div class="c b" style="font-size:14px;">${resolvedShopName}</div>
+                    <div class="c b" style="font-size:14px;">${slipShopName}</div>
                     <div class="c">TODAY SHIFT REPORT (${s.isClosed ? 'CLOSED' : 'OPEN'})</div>
                     <div class="hr"></div>
                     <div class="row"><span>Shift:</span><span class="b">${s.shiftName} Shift</span></div>
@@ -7573,7 +7677,7 @@
 
         return (
             <div className="space-y-4">
-                        {/* Top Filter & Scope Controls */}
+                        {/* Top Filter, Shop Selector & Scope Controls */}
                         <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-900/70 p-2.5 rounded-xl border border-slate-700/80">
                             <div className="flex items-center gap-1 bg-slate-950/70 p-1 rounded-xl border border-slate-700">
                                 {[
@@ -7596,7 +7700,43 @@
                                 ))}
                             </div>
 
-                            <div className="flex items-center gap-2">
+                            <div className="flex flex-wrap items-center gap-2">
+                                {/* Role-Based Shop Name Filter: Dropdown for Admin/Shop Manager, Locked Badge for Supervisor/Staff */}
+                                {canFreelySelectShop ? (
+                                    <div className="relative">
+                                        <i className="fas fa-store text-orange-400 text-[11px] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"></i>
+                                        <select
+                                            aria-label="Filter Shift Report by Shop Name"
+                                            value={effectiveShopFilter}
+                                            onChange={(e) => {
+                                                const nextVal = e.target.value;
+                                                setSelectedShopFilter(nextVal);
+                                                setExpandedShiftId(null);
+                                                if (nextVal === 'ALL' || (shopId && nextVal !== shopId)) {
+                                                    setScopeFilter('ALL');
+                                                }
+                                            }}
+                                            className="h-8 bg-slate-950/80 text-white font-bold pl-7 pr-7 rounded-xl border border-slate-700 hover:border-blue-500 focus:border-blue-500 outline-none text-[11px] cursor-pointer appearance-none max-w-[190px] truncate transition"
+                                            title="Select Shop Name to filter Shift Report"
+                                        >
+                                            <option value="ALL">All Shops ({selectableShops.length})</option>
+                                            {selectableShops.map(s => (
+                                                <option key={s.id} value={s.id}>{s.name}</option>
+                                            ))}
+                                        </select>
+                                        <i className="fas fa-chevron-down text-[9px] text-slate-400 absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none"></i>
+                                    </div>
+                                ) : (
+                                    <span
+                                        className="h-8 px-2.5 rounded-xl bg-slate-950/70 text-slate-200 border border-slate-700 text-[11px] font-bold inline-flex items-center gap-1.5 max-w-[190px] select-none"
+                                        title="Shop filter is locked to your assigned branch"
+                                    >
+                                        <i className="fas fa-store text-orange-400 text-[10px] shrink-0"></i>
+                                        <span className="truncate">{resolvedShopName}</span>
+                                        <i className="fas fa-lock text-slate-500 text-[9px] shrink-0"></i>
+                                    </span>
+                                )}
+
                                 {canViewAllCashiers ? (
                                     <div className="flex items-center gap-1 bg-slate-950/70 p-1 rounded-xl border border-slate-700">
                                         <button
@@ -7723,6 +7863,12 @@
                                                             }`}>
                                                                 {s.isClosed ? 'CLOSED SHIFT' : 'OPEN SHIFT'}
                                                             </span>
+                                                            {isAllShopsMode && (
+                                                                <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-orange-500/15 text-orange-300 border border-orange-500/35 inline-flex items-center gap-1">
+                                                                    <i className="fas fa-store text-[9px]"></i>
+                                                                    <span>{s.shopName}</span>
+                                                                </span>
+                                                            )}
                                                             <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
                                                                 isAM
                                                                     ? 'bg-amber-500/15 text-amber-300 border-amber-500/35'
@@ -7895,7 +8041,7 @@
 
                                                     {/* Action Bar: Print Slip, Save PNG, or Jump to Close Shift */}
                                                     <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
-                                                        {!s.isClosed && s.isOwn && typeof onSwitchToShiftTab === 'function' && (
+                                                        {!s.isClosed && s.isOwn && (!s.shopId || s.shopId === shopId) && typeof onSwitchToShiftTab === 'function' && (
                                                             <button
                                                                 type="button"
                                                                 onClick={onSwitchToShiftTab}
@@ -7908,7 +8054,7 @@
                                                         <button
                                                             type="button"
                                                             disabled={savingPngId === s.id}
-                                                            onClick={() => handleSaveShiftPng(s.id, `${s.shiftName}-${s.isClosed ? 'Closed' : 'Open'}`)}
+                                                            onClick={() => handleSaveShiftPng(s.id, `${isAllShopsMode ? `${String(s.shopName || 'Shop').replace(/[^a-zA-Z0-9]+/g, '-')}-` : ''}${s.shiftName}-${s.isClosed ? 'Closed' : 'Open'}`)}
                                                             className="px-3 py-1.5 rounded-xl bg-slate-700 hover:bg-slate-600 text-white font-bold text-xs flex items-center gap-1.5 transition"
                                                         >
                                                             {savingPngId === s.id ? <div className="loader w-3.5 h-3.5"></div> : <i className="fas fa-image"></i>}
@@ -7935,7 +8081,7 @@
     };
 
     // --- Shift Management & Cash Reconciliation Modal (Concurrent Multi-Cashier Shifts + Zero-Flash Mode Lock) ---
-    const ShiftManagementModal = ({ currentShift, otherOpenShifts = [], shopId, userProfile, onClose, deviceId, todaySales = [], onShiftStateChange, onPeerShiftClosed }) => {
+    const ShiftManagementModal = ({ currentShift, otherOpenShifts = [], shopId, onShopChange, userProfile, onClose, deviceId, todaySales = [], onShiftStateChange, onPeerShiftClosed }) => {
         const { shops, devices } = useData();
         const shopObj = useMemo(() => shops.find(s => s.id === shopId), [shops, shopId]);
         const shopName = shopObj?.name || 'Unknown Shop';
@@ -7943,10 +8089,16 @@
 
         const isOwnOpenShift = isShiftOwnedByUser(currentShift, userProfile);
         const canOverrideOtherShift = canForceCloseOtherShift(userProfile);
+        const canFreelySelectShop = canSelectShiftShop(userProfile);
+        const selectableShops = useMemo(
+            () => [...(shops || [])].sort((a, b) => String(a?.name || '').localeCompare(String(b?.name || ''))),
+            [shops]
+        );
 
         // Lock modal mode on mount so opening a shift NEVER flashes Close Shift for 1ms before unmount
         const [modalMode, setModalMode] = useState(() => (isOwnOpenShift ? 'close' : 'open'));
         const [activeSubTab, setActiveSubTab] = useState('shift'); // 'shift' | 'report'
+        const justOpenedRef = useRef(false);
         const [overrideTargetShift, setOverrideTargetShift] = useState(null);
         const isOverrideClose = Boolean(overrideTargetShift);
         const liveOverrideShift = useMemo(() => {
@@ -8201,6 +8353,10 @@
         };
 
         const handleOpenShift = async () => {
+            if (!shopId) {
+                setError("Please select a shop first.");
+                return;
+            }
             if (isShiftOwnedByUser(currentShift, userProfile)) {
                 setError("You already have an open shift in this shop.");
                 return;
@@ -8209,6 +8365,7 @@
                 setError("Please enter starting cash (enter 0 if empty).");
                 return;
             }
+            justOpenedRef.current = true;
             setLoading(true);
             setError('');
 
@@ -8530,35 +8687,101 @@
                     <ModalHeader title="Open My Shift" onClose={onClose} />
                     {renderSubTabs()}
                     <ModalBody>
-                        {error && (
-                            <div className="mb-4 p-3 bg-red-500/20 border border-red-500/50 rounded-xl flex items-center gap-2.5 text-red-200 text-xs">
-                                <i className="fas fa-exclamation-circle text-base shrink-0"></i>
-                                <span>{error}</span>
-                            </div>
-                        )}
                         <div className="space-y-4">
-                            <div className="px-3.5 py-2.5 rounded-xl bg-blue-500/10 border border-blue-500/30 flex items-center gap-2.5 text-xs text-blue-200">
-                                <i className="fas fa-user-check text-blue-400 text-sm shrink-0"></i>
+                            {error && (
+                                <div className="p-3 bg-rose-500/15 border border-rose-500/40 rounded-xl flex items-center gap-2.5 text-rose-200 text-xs animate-fade-in-up">
+                                    <i className="fas fa-exclamation-triangle text-rose-400 text-base shrink-0"></i>
+                                    <span className="font-medium">{error}</span>
+                                </div>
+                            )}
+
+                            <div className="bg-slate-900/70 p-3.5 rounded-xl border border-slate-700 space-y-3 text-xs">
                                 <div>
-                                    <div className="font-black text-blue-300 uppercase tracking-wider text-[10px]">
-                                        Your Login, Your Shift, Your Responsibility
+                                    <div className="flex items-center justify-between gap-2 mb-1.5">
+                                        <label
+                                            htmlFor="open-shift-shop-select"
+                                            className="text-[11px] font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1.5"
+                                        >
+                                            <i className="fas fa-store text-orange-400"></i>
+                                            <span>Shop Name</span>
+                                        </label>
+                                        {canFreelySelectShop ? (
+                                            <span className="px-1.5 py-0.5 rounded bg-blue-500/15 text-blue-300 border border-blue-500/30 text-[9px] font-black uppercase">
+                                                Selectable
+                                            </span>
+                                        ) : (
+                                            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-800 text-slate-400 border border-slate-700 text-[9px] font-black uppercase">
+                                                <i className="fas fa-lock text-[8px]"></i>
+                                                <span>Locked</span>
+                                            </span>
+                                        )}
                                     </div>
-                                    <div className="text-[11px] text-slate-300 mt-0.5">
-                                        Opening shift for <strong className="text-white">{userProfile?.name || 'Cashier'}</strong>. All sales and cash drops will be tracked independently under your session.
-                                    </div>
+                                    {canFreelySelectShop ? (
+                                        <div className="relative">
+                                            <select
+                                                id="open-shift-shop-select"
+                                                value={shopId || ''}
+                                                onChange={(e) => {
+                                                    setError('');
+                                                    if (typeof onShopChange === 'function') {
+                                                        onShopChange(e.target.value);
+                                                    }
+                                                }}
+                                                className="w-full bg-slate-800 text-white font-bold pl-3 pr-8 py-2.5 rounded-xl border border-slate-600 focus:border-blue-500 outline-none text-xs sm:text-sm cursor-pointer appearance-none transition"
+                                            >
+                                                {selectableShops.length === 0 ? (
+                                                    <option value="">No shops available</option>
+                                                ) : (
+                                                    selectableShops.map(s => (
+                                                        <option key={s.id} value={s.id}>{s.name}</option>
+                                                    ))
+                                                )}
+                                            </select>
+                                            <i className="fas fa-chevron-down text-[10px] text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none"></i>
+                                        </div>
+                                    ) : (
+                                        <div
+                                            className="w-full bg-slate-800/70 text-slate-200 font-bold px-3 py-2.5 rounded-xl border border-slate-700 flex items-center justify-between gap-2 select-none"
+                                            title="Shop assignment is locked for your role"
+                                        >
+                                            <span className="truncate">{shopName}</span>
+                                            <i className="fas fa-lock text-slate-500 text-xs shrink-0"></i>
+                                        </div>
+                                    )}
+                                </div>
+
+                                <div className="pt-2.5 border-t border-slate-800 flex items-center justify-between gap-2">
+                                    <span className="text-slate-400 flex items-center gap-1.5">
+                                        <i className="fas fa-desktop text-cyan-400"></i>
+                                        <span>Terminal</span>
+                                    </span>
+                                    <span className="text-white font-bold truncate">{currentDeviceName}</span>
                                 </div>
                             </div>
 
-                            <div className="bg-slate-900/70 p-3.5 rounded-xl border border-slate-700 grid grid-cols-2 gap-2 text-xs">
-                                <div>
-                                    <span className="text-slate-400 block">Shop Location</span>
-                                    <span className="text-white font-bold">{shopName}</span>
+                            {canFreelySelectShop && isOwnOpenShift && !justOpenedRef.current && (
+                                <div className="px-3.5 py-2.5 rounded-xl bg-emerald-500/15 border border-emerald-500/40 flex items-center justify-between gap-2 text-xs">
+                                    <div className="min-w-0">
+                                        <div className="font-black text-emerald-300 text-[11px]">
+                                            You already have an open {currentShift?.shiftName || 'AM'} Shift in {shopName}
+                                        </div>
+                                        <div className="text-[10px] text-slate-300 mt-0.5">
+                                            Pick another shop above to open a new shift, or close this shift.
+                                        </div>
+                                    </div>
+                                    <button
+                                        type="button"
+                                        onClick={() => {
+                                            lockedShiftRef.current = currentShift;
+                                            setError('');
+                                            setModalMode('close');
+                                        }}
+                                        className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-black text-[10px] shrink-0 transition"
+                                    >
+                                        Close Shift
+                                    </button>
                                 </div>
-                                <div>
-                                    <span className="text-slate-400 block">Terminal</span>
-                                    <span className="text-white font-bold">{currentDeviceName}</span>
-                                </div>
-                            </div>
+                            )}
 
                             <div>
                                 <label className="block text-xs font-bold uppercase tracking-wider text-slate-300 mb-1.5">Shift Session</label>
@@ -8654,7 +8877,7 @@
                         <button
                             type="button"
                             onClick={handleOpenShift}
-                            disabled={loading}
+                            disabled={loading || !shopId || isOwnOpenShift}
                             className="w-full sm:w-auto bg-emerald-600 hover:bg-emerald-500 text-white font-black py-2.5 px-6 rounded-xl flex items-center justify-center gap-2 shadow-lg shadow-emerald-900/30 transition text-sm disabled:opacity-50"
                         >
                             {loading ? <div className="loader w-4 h-4"></div> : <i className="fas fa-play"></i>}
@@ -12860,7 +13083,7 @@
         useEffect(() => () => cancelPendingRefocus(), [cancelPendingRefocus]);
 
         const availableShops = useMemo(() => {
-            if (userProfile?.role === 'Admin') return shops;
+            if (canSelectShiftShop(userProfile)) return shops;
             const assigned = userProfile?.assignedShops || [];
             return shops.filter(s => assigned.includes(s.id));
         }, [shops, userProfile]);
@@ -13812,6 +14035,7 @@
                         currentShift={activeShift}
                         otherOpenShifts={otherOpenShifts}
                         shopId={activeShop?.id || ''}
+                        onShopChange={setActiveShopId}
                         userProfile={userProfile}
                         deviceId={currentDeviceId}
                         todaySales={todaySales}
@@ -14290,29 +14514,6 @@
                                 </span>
                                 <button type="button" onClick={() => setScanFeedback(null)} className="text-slate-400 hover:text-white shrink-0">
                                     <i className="fas fa-times"></i>
-                                </button>
-                            </div>
-                        )}
-
-                        {!hasOwnOpenShift && (
-                            <div className="px-3 py-2 rounded-xl border border-amber-500/35 bg-amber-500/10 text-amber-200 text-xs flex items-center justify-between gap-2 shrink-0">
-                                <span className="truncate flex items-center gap-2 font-semibold">
-                                    <i className="fas fa-play-circle text-amber-400 shrink-0"></i>
-                                    <span className="truncate">
-                                        Open your own shift to start selling
-                                        {otherOpenShifts.length > 0 && (
-                                            <span className="text-sky-300 font-bold ml-1.5">
-                                                • {otherOpenShifts.length} peer cashier{otherOpenShifts.length > 1 ? 's' : ''} active
-                                            </span>
-                                        )}
-                                    </span>
-                                </span>
-                                <button
-                                    type="button"
-                                    onClick={() => setShowShiftModal(true)}
-                                    className="px-2.5 py-1 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-[11px] shrink-0 transition"
-                                >
-                                    Open My Shift
                                 </button>
                             </div>
                         )}
@@ -14891,16 +15092,18 @@
         }, []);
 
         const availableShops = useMemo(() => {
-            if (userProfile?.role === 'Admin') return shops;
+            if (canSelectShiftShop(userProfile)) return shops;
             const assigned = userProfile?.assignedShops || [];
             return shops.filter(s => assigned.includes(s.id));
         }, [shops, userProfile]);
 
         useEffect(() => {
             if (!activeShopId && availableShops.length > 0) {
-                setActiveShopId(availableShops[0].id);
+                const assigned = userProfile?.assignedShops || [];
+                const preferredShop = availableShops.find(s => assigned.includes(s.id)) || availableShops[0];
+                setActiveShopId(preferredShop.id);
             }
-        }, [activeShopId, availableShops]);
+        }, [activeShopId, availableShops, userProfile]);
 
         const activeShop = useMemo(
             () => availableShops.find(s => s.id === activeShopId) || availableShops[0] || null,
