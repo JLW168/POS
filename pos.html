@@ -1963,7 +1963,11 @@
             const viaMatch = cleanText.match(/\bvia\s+(.+?)\s+at\s+/i);
             const atMatch = cleanText.match(/\bat\s+(.+?)(?:\.\s*Trx|\s+Trx)/i);
             const trxId = trxMatch ? trxMatch[1].trim() : `APV-${apvMatch[1].trim()}`;
-            const paidAtStr = onMatch ? onMatch[1].trim() : new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+            const fallbackOnMatch = !onMatch ? cleanText.match(/\bon\s+(.+?)(?:\s+at\s+|\.\s*Trx|\s+Trx|$)/i) : null;
+            const paidAtStr = (onMatch || fallbackOnMatch)
+                ? (onMatch || fallbackOnMatch)[1].trim().replace(/[.,;]+$/, '')
+                : '';
+            const paidInfo = this.parseAbaPaidAtInfo(paidAtStr);
             const paymentChannel = viaMatch ? viaMatch[1].trim() : 'ABA PAY';
             const bankParenMatch = paymentChannel.match(/ABA\s*KHQR\s*\(\s*([^)]+)\s*\)/i);
             const isOutdoor = /ABA\s*KHQR/i.test(paymentChannel) || !!bankParenMatch;
@@ -1976,7 +1980,10 @@
                 payerName: payerMatch ? payerMatch[1].trim() : 'ABA Customer',
                 maskedAccount: payerMatch?.[2] ? `*${payerMatch[2].trim()}` : '*ABA',
                 paidAtStr,
-                paidTimestamp: this.parseAbaPaidAtToMs(paidAtStr),
+                paidTimestamp: paidInfo.timestampMs,
+                paidTimeRangeStart: paidInfo.rangeStartMs,
+                paidTimeRangeEnd: paidInfo.rangeEndMs,
+                paidTimeHasSeconds: paidInfo.hasSeconds,
                 paymentChannel,
                 paymentCategory: isOutdoor ? 'OUTDOOR_KHQR' : 'INDOOR_ABA',
                 sourceBank,
@@ -1987,59 +1994,176 @@
             };
         },
 
-        parseAbaPaidAtToMs(paidAtStr, fallbackMs = null) {
-            const baseFallback = Number(fallbackMs) > 0 ? Number(fallbackMs) : Date.now();
-            if (!paidAtStr || typeof paidAtStr !== 'string') return baseFallback;
-            const clean = paidAtStr.trim();
-            const refDate = new Date(baseFallback);
-            const currentYear = refDate.getFullYear();
+        // Normalize Unix seconds, Unix ms, Firestore Timestamps, Date objects, or ISO strings into epoch ms (returns 0 if invalid; NEVER Date.now())
+        normalizeEpochMs(rawVal) {
+            if (rawVal === null || rawVal === undefined || rawVal === '') return 0;
+            if (rawVal instanceof Date) {
+                const ms = rawVal.getTime();
+                return !isNaN(ms) && ms > 1000000000000 ? ms : 0;
+            }
+            if (typeof rawVal === 'object') {
+                if (typeof rawVal.toMillis === 'function') {
+                    const ms = Number(rawVal.toMillis());
+                    return !isNaN(ms) && ms > 1000000000000 ? ms : 0;
+                }
+                if (typeof rawVal.seconds === 'number') return rawVal.seconds > 1000000000 ? Math.round(rawVal.seconds * 1000) : 0;
+                if (typeof rawVal._seconds === 'number') return rawVal._seconds > 1000000000 ? Math.round(rawVal._seconds * 1000) : 0;
+                return 0;
+            }
+            if (typeof rawVal === 'number') {
+                if (!isFinite(rawVal) || rawVal <= 0) return 0;
+                if (rawVal >= 1000000000 && rawVal < 100000000000) return Math.round(rawVal * 1000);
+                if (rawVal >= 1000000000000 && rawVal < 100000000000000) return Math.round(rawVal);
+                return 0;
+            }
+            if (typeof rawVal === 'string') {
+                const trimmed = rawVal.trim();
+                if (!trimmed) return 0;
+                if (/^\d+(?:\.\d+)?$/.test(trimmed)) return this.normalizeEpochMs(Number(trimmed));
+                const parsed = Date.parse(trimmed);
+                return !isNaN(parsed) && parsed > 1000000000000 ? parsed : 0;
+            }
+            return 0;
+        },
 
-            const alignMinuteGranularity = (constructedDate, hasExplicitSeconds) => {
-                if (hasExplicitSeconds) return constructedDate.getTime();
-                const diffMs = baseFallback - constructedDate.getTime();
-                if (diffMs >= 0 && diffMs < 60000) return baseFallback;
-                return constructedDate.getTime() + 59000;
+        // Strict ABA PayWay bank timestamp parser (returns { parsed: false, timestampMs: 0, ... } on missing/unparseable dates; NEVER fabricates Date.now())
+        parseAbaPaidAtInfo(paidAtStr, referenceMs = null) {
+            const invalid = { parsed: false, timestampMs: 0, rangeStartMs: 0, rangeEndMs: 0, hasSeconds: false };
+            if (!paidAtStr || typeof paidAtStr !== 'string') return invalid;
+            const clean = paidAtStr
+                .replace(/\s+/g, ' ')
+                .replace(/\s+at\s+/i, ' ')
+                .trim()
+                .replace(/[.,;]+$/, '');
+            if (!clean) return invalid;
+
+            const normalizedRef = this.normalizeEpochMs(referenceMs);
+            const refMs = normalizedRef > 0 ? normalizedRef : this.getServerNowMs();
+            const refDate = new Date(refMs);
+            const currentYear = refDate.getFullYear();
+            const monthNames = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
+
+            const buildResult = (constructedDate, hasExplicitSeconds) => {
+                if (!constructedDate || isNaN(constructedDate.getTime())) return invalid;
+                const startMs = constructedDate.getTime();
+                if (hasExplicitSeconds) {
+                    return { parsed: true, timestampMs: startMs, rangeStartMs: startMs, rangeEndMs: startMs, hasSeconds: true };
+                }
+                const endMs = startMs + 59999;
+                const ts = (normalizedRef >= startMs && normalizedRef <= endMs) ? normalizedRef : endMs;
+                return { parsed: true, timestampMs: ts, rangeStartMs: startMs, rangeEndMs: endMs, hasSeconds: false };
             };
 
-            const monthDayTimeMatch = clean.match(/^([A-Za-z]{3,9})\s+(\d{1,2})(?:,\s*(\d{4}))?,?\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?$/i);
-            if (monthDayTimeMatch) {
-                const monthNames = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
-                const mIdx = monthNames.indexOf(monthDayTimeMatch[1].slice(0, 3).toLowerCase());
-                if (mIdx !== -1) {
-                    const day = parseInt(monthDayTimeMatch[2], 10);
-                    const year = monthDayTimeMatch[3] ? parseInt(monthDayTimeMatch[3], 10) : currentYear;
-                    let hours = parseInt(monthDayTimeMatch[4], 10);
-                    const mins = parseInt(monthDayTimeMatch[5], 10);
-                    const hasSecs = !!monthDayTimeMatch[6];
-                    const secs = hasSecs ? parseInt(monthDayTimeMatch[6], 10) : 0;
-                    const ampm = (monthDayTimeMatch[7] || '').toUpperCase();
+            const resolveHour = (rawHour, rawMin, rawSec, rawAmPm) => {
+                let hours = parseInt(rawHour, 10);
+                const mins = parseInt(rawMin, 10);
+                const hasSecs = rawSec !== undefined && rawSec !== null && rawSec !== '';
+                const secs = hasSecs ? parseInt(rawSec, 10) : 0;
+                const ampm = String(rawAmPm || '').toUpperCase();
+                if (isNaN(hours) || isNaN(mins) || isNaN(secs) || mins < 0 || mins > 59 || secs < 0 || secs > 59) return null;
+                if (ampm === 'AM' || ampm === 'PM') {
+                    if (hours < 1 || hours > 12) return null;
                     if (ampm === 'PM' && hours < 12) hours += 12;
                     if (ampm === 'AM' && hours === 12) hours = 0;
-                    const constructed = new Date(year, mIdx, day, hours, mins, secs, 0);
+                } else if (hours < 0 || hours > 23) {
+                    return null;
+                }
+                return { hours, mins, secs, hasSecs };
+            };
+
+            // 1. "Dec 01, 05:30 PM" or "Dec 01, 2026 05:30:15 PM"
+            const monthDayTimeMatch = clean.match(/^([A-Za-z]{3,9})\s+(\d{1,2})(?:[,\s]+(\d{4}))?,?\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?$/i);
+            if (monthDayTimeMatch) {
+                const mIdx = monthNames.indexOf(monthDayTimeMatch[1].slice(0, 3).toLowerCase());
+                const t = resolveHour(monthDayTimeMatch[4], monthDayTimeMatch[5], monthDayTimeMatch[6], monthDayTimeMatch[7]);
+                if (mIdx !== -1 && t) {
+                    const day = parseInt(monthDayTimeMatch[2], 10);
+                    const year = monthDayTimeMatch[3] ? parseInt(monthDayTimeMatch[3], 10) : currentYear;
+                    const constructed = new Date(year, mIdx, day, t.hours, t.mins, t.secs, 0);
                     if (!isNaN(constructed.getTime())) {
-                        if (!monthDayTimeMatch[3] && constructed.getTime() - baseFallback > 60 * 24 * 60 * 60 * 1000) {
-                            constructed.setFullYear(year - 1);
+                        if (!monthDayTimeMatch[3]) {
+                            if (constructed.getTime() - refMs > 60 * 24 * 60 * 60 * 1000) constructed.setFullYear(year - 1);
+                            else if (refMs - constructed.getTime() > 300 * 24 * 60 * 60 * 1000) constructed.setFullYear(year + 1);
                         }
-                        return alignMinuteGranularity(constructed, hasSecs);
+                        return buildResult(constructed, t.hasSecs);
                     }
                 }
             }
 
-            const timeOnlyMatch = clean.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?$/i);
-            if (timeOnlyMatch) {
-                let hours = parseInt(timeOnlyMatch[1], 10);
-                const mins = parseInt(timeOnlyMatch[2], 10);
-                const hasSecs = !!timeOnlyMatch[3];
-                const secs = hasSecs ? parseInt(timeOnlyMatch[3], 10) : 0;
-                const ampm = (timeOnlyMatch[4] || '').toUpperCase();
-                if (ampm === 'PM' && hours < 12) hours += 12;
-                if (ampm === 'AM' && hours === 12) hours = 0;
-                const constructed = new Date(refDate.getFullYear(), refDate.getMonth(), refDate.getDate(), hours, mins, secs, 0);
-                if (!isNaN(constructed.getTime())) return alignMinuteGranularity(constructed, hasSecs);
+            // 2. "01-Dec-2026 05:30 PM" or "01 Dec 2026, 17:30:00"
+            const dayMonthTimeMatch = clean.match(/^(\d{1,2})[\s\-\/]([A-Za-z]{3,9})(?:[\s\-\/,]+(\d{4}))?,?\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?$/i);
+            if (dayMonthTimeMatch) {
+                const mIdx = monthNames.indexOf(dayMonthTimeMatch[2].slice(0, 3).toLowerCase());
+                const t = resolveHour(dayMonthTimeMatch[4], dayMonthTimeMatch[5], dayMonthTimeMatch[6], dayMonthTimeMatch[7]);
+                if (mIdx !== -1 && t) {
+                    const day = parseInt(dayMonthTimeMatch[1], 10);
+                    const year = dayMonthTimeMatch[3] ? parseInt(dayMonthTimeMatch[3], 10) : currentYear;
+                    const constructed = new Date(year, mIdx, day, t.hours, t.mins, t.secs, 0);
+                    if (!isNaN(constructed.getTime())) {
+                        if (!dayMonthTimeMatch[3]) {
+                            if (constructed.getTime() - refMs > 60 * 24 * 60 * 60 * 1000) constructed.setFullYear(year - 1);
+                            else if (refMs - constructed.getTime() > 300 * 24 * 60 * 60 * 1000) constructed.setFullYear(year + 1);
+                        }
+                        return buildResult(constructed, t.hasSecs);
+                    }
+                }
             }
 
-            const nativeParsed = Date.parse(`${clean} ${currentYear}`);
-            return !isNaN(nativeParsed) ? nativeParsed : baseFallback;
+            // 3. "YYYY-MM-DD HH:MM[:SS] [AM|PM]" or ISO-like
+            const ymdTimeMatch = clean.match(/^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})[T\s,]+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?$/i);
+            if (ymdTimeMatch) {
+                const t = resolveHour(ymdTimeMatch[4], ymdTimeMatch[5], ymdTimeMatch[6], ymdTimeMatch[7]);
+                const year = parseInt(ymdTimeMatch[1], 10);
+                const month = parseInt(ymdTimeMatch[2], 10);
+                const day = parseInt(ymdTimeMatch[3], 10);
+                if (t && month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+                    return buildResult(new Date(year, month - 1, day, t.hours, t.mins, t.secs, 0), t.hasSecs);
+                }
+            }
+
+            // 4. "DD/MM/YYYY HH:MM[:SS] [AM|PM]" or "DD-MM-YY HH:MM"
+            const dmyTimeMatch = clean.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})[\s,]+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?$/i);
+            if (dmyTimeMatch) {
+                const t = resolveHour(dmyTimeMatch[4], dmyTimeMatch[5], dmyTimeMatch[6], dmyTimeMatch[7]);
+                let day = parseInt(dmyTimeMatch[1], 10);
+                let month = parseInt(dmyTimeMatch[2], 10);
+                let year = parseInt(dmyTimeMatch[3], 10);
+                if (year < 100) year += 2000;
+                if (day <= 12 && month > 12) { const tmp = day; day = month; month = tmp; }
+                if (t && month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+                    return buildResult(new Date(year, month - 1, day, t.hours, t.mins, t.secs, 0), t.hasSecs);
+                }
+            }
+
+            // 5. Time-only "05:30 PM" or "17:30:12" (anchored to reference day with midnight rollover guard)
+            const timeOnlyMatch = clean.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?$/i);
+            if (timeOnlyMatch) {
+                const t = resolveHour(timeOnlyMatch[1], timeOnlyMatch[2], timeOnlyMatch[3], timeOnlyMatch[4]);
+                if (t) {
+                    const constructed = new Date(refDate.getFullYear(), refDate.getMonth(), refDate.getDate(), t.hours, t.mins, t.secs, 0);
+                    if (constructed.getTime() - refMs > 6 * 60 * 60 * 1000) {
+                        constructed.setDate(constructed.getDate() - 1);
+                    }
+                    return buildResult(constructed, t.hasSecs);
+                }
+            }
+
+            // 6. Native Date.parse fallback (only when an explicit time component is present)
+            if (/\d{1,2}:\d{2}/.test(clean)) {
+                const hasYear = /\b20\d{2}\b/.test(clean);
+                const nativeParsed = Date.parse(hasYear ? clean : `${clean} ${currentYear}`);
+                if (!isNaN(nativeParsed) && nativeParsed > 1000000000000) {
+                    const hasExplicitSecs = /\d{1,2}:\d{2}:\d{2}/.test(clean);
+                    return buildResult(new Date(nativeParsed), hasExplicitSecs);
+                }
+            }
+
+            return invalid;
+        },
+
+        parseAbaPaidAtToMs(paidAtStr, fallbackMs = null) {
+            const info = this.parseAbaPaidAtInfo(paidAtStr, fallbackMs);
+            return info.parsed ? info.timestampMs : 0;
         },
 
         async getStaffPaywaySecrets(shopId, forceRefresh = false) {
@@ -2124,15 +2248,21 @@
                             if (!this.isChatIdAllowed(docChatId, cleanFilterId)) return;
                             if (d.claimedByOrderId) window.SolarisPayWayVerifier?.processedTrxIdsMemory?.add(trxId);
                             if (!includeClaimed && (d.claimedByOrderId || window.SolarisPayWayVerifier?.processedTrxIdsMemory?.has(trxId))) return;
-                            const recMs = Number(d.receivedAt?.toMillis ? d.receivedAt.toMillis() : d.receivedAt) || Date.now();
+                            const recMs = this.normalizeEpochMs(d.receivedAt);
+                            const paidAtStr = String(d.paidAtStr || '').trim();
+                            const paidInfo = this.parseAbaPaidAtInfo(paidAtStr, recMs || null);
+                            const paidTimestamp = this.normalizeEpochMs(d.paidTimestamp) || paidInfo.timestampMs;
                             const parsedAba = {
                                 isValid: true,
                                 currency: d.currency || 'KHR',
                                 amount,
                                 payerName: d.payerName || 'ABA Customer',
                                 maskedAccount: d.maskedAccount || '*ABA',
-                                paidAtStr: d.paidAtStr || '',
-                                paidTimestamp: Number(d.paidTimestamp) || this.parseAbaPaidAtToMs(d.paidAtStr, recMs),
+                                paidAtStr,
+                                paidTimestamp,
+                                paidTimeRangeStart: paidInfo.parsed ? paidInfo.rangeStartMs : paidTimestamp,
+                                paidTimeRangeEnd: paidInfo.parsed ? paidInfo.rangeEndMs : paidTimestamp,
+                                paidTimeHasSeconds: paidInfo.parsed ? paidInfo.hasSeconds : true,
                                 receivedAt: recMs,
                                 chatId: docChatId,
                                 paymentChannel: d.paymentChannel || 'ABA PAY',
@@ -2143,7 +2273,8 @@
                                 apv: String(d.apv || '').trim(),
                                 rawText: d.rawText || ''
                             };
-                            const entryObj = { updateId: trxId, messageId: trxId, chatId: docChatId || cleanFilterId, date: recMs, claimedByOrderId: d.claimedByOrderId || null, parsedAba, fromFirestore: true };
+                            const entryDateMs = recMs || paidTimestamp || 0;
+                            const entryObj = { updateId: trxId, messageId: trxId, chatId: docChatId || cleanFilterId, date: entryDateMs, claimedByOrderId: d.claimedByOrderId || null, parsedAba, fromFirestore: true };
                             mergedByTrxId.set(trxId, entryObj);
                             window.SolarisPayWayVerifier?.inMemoryAbaPayments?.set(trxId, entryObj);
                         });
@@ -2170,19 +2301,28 @@
             const resolvedChatId = String(chatId || parsed.chatId || '').trim();
             if (!this.isChatIdAllowed(resolvedChatId)) return;
             const trxId = String(parsed.trxId).trim();
-            const parsedPaidMs = Number(parsed.paidTimestamp) > 0
-                ? Number(parsed.paidTimestamp)
-                : (parsed.paidAtStr ? this.parseAbaPaidAtToMs(parsed.paidAtStr, Number(messageDateMs) || Date.now()) : 0);
-            const recMs = Number(messageDateMs) > 0 ? Number(messageDateMs) : (parsedPaidMs || Date.now());
+
+            // Keep server receivedAt and ABA printed paidTimestamp strictly separate (never fabricate Date.now())
+            const recMs = this.normalizeEpochMs(messageDateMs) || this.normalizeEpochMs(parsed.receivedAt);
+            const paidInfo = parsed.paidAtStr ? this.parseAbaPaidAtInfo(parsed.paidAtStr, recMs || null) : { parsed: false, timestampMs: 0, rangeStartMs: 0, rangeEndMs: 0, hasSeconds: false };
+            const parsedPaidMs = this.normalizeEpochMs(parsed.paidTimestamp) || paidInfo.timestampMs;
+            const paidRangeStart = this.normalizeEpochMs(parsed.paidTimeRangeStart) || (paidInfo.parsed ? paidInfo.rangeStartMs : parsedPaidMs);
+            const paidRangeEnd = this.normalizeEpochMs(parsed.paidTimeRangeEnd) || (paidInfo.parsed ? paidInfo.rangeEndMs : parsedPaidMs);
+            const paidHasSeconds = typeof parsed.paidTimeHasSeconds === 'boolean' ? parsed.paidTimeHasSeconds : (paidInfo.parsed ? paidInfo.hasSeconds : false);
+            const entryDateMs = recMs || parsedPaidMs || 0;
 
             if (window.SolarisPayWayVerifier.inMemoryAbaPayments.has(trxId)) {
                 const ex = window.SolarisPayWayVerifier.inMemoryAbaPayments.get(trxId);
                 if (ex) {
                     const nextClaimed = ex.claimedByOrderId || parsed.claimedByOrderId || null;
+                    const existingRecMs = this.normalizeEpochMs(ex.parsedAba?.receivedAt);
+                    const existingPaidMs = this.normalizeEpochMs(ex.parsedAba?.paidTimestamp);
+                    const mergedRecMs = existingRecMs || recMs;
+                    const mergedPaidMs = existingPaidMs || parsedPaidMs;
                     const updated = {
                         ...ex,
                         chatId: ex.chatId || resolvedChatId,
-                        date: Number(ex.date) > 0 ? Number(ex.date) : recMs,
+                        date: this.normalizeEpochMs(ex.date) || entryDateMs,
                         claimedByOrderId: nextClaimed,
                         claimedByInvoiceNo: ex.claimedByInvoiceNo || parsed.claimedByInvoiceNo || null,
                         parsedAba: {
@@ -2191,8 +2331,11 @@
                             chatId: ex.parsedAba?.chatId || resolvedChatId,
                             merchantName: ex.parsedAba?.merchantName || parsed.merchantName || '',
                             paidAtStr: ex.parsedAba?.paidAtStr || parsed.paidAtStr || '',
-                            paidTimestamp: Number(ex.parsedAba?.paidTimestamp) || parsedPaidMs || recMs,
-                            receivedAt: Number(ex.parsedAba?.receivedAt) || recMs
+                            paidTimestamp: mergedPaidMs,
+                            paidTimeRangeStart: this.normalizeEpochMs(ex.parsedAba?.paidTimeRangeStart) || paidRangeStart,
+                            paidTimeRangeEnd: this.normalizeEpochMs(ex.parsedAba?.paidTimeRangeEnd) || paidRangeEnd,
+                            paidTimeHasSeconds: typeof ex.parsedAba?.paidTimeHasSeconds === 'boolean' ? ex.parsedAba.paidTimeHasSeconds : paidHasSeconds,
+                            receivedAt: mergedRecMs
                         }
                     };
                     window.SolarisPayWayVerifier.inMemoryAbaPayments.set(trxId, updated);
@@ -2205,14 +2348,17 @@
                 return;
             }
             const entry = {
-                updateId: trxId, messageId: trxId, chatId: resolvedChatId, chatTitle: sourceLabel, date: recMs,
+                updateId: trxId, messageId: trxId, chatId: resolvedChatId, chatTitle: sourceLabel, date: entryDateMs,
                 claimedByOrderId: parsed.claimedByOrderId || null,
                 claimedByInvoiceNo: parsed.claimedByInvoiceNo || null,
                 parsedAba: {
                     ...parsed,
                     chatId: resolvedChatId,
                     receivedAt: recMs,
-                    paidTimestamp: parsedPaidMs || recMs
+                    paidTimestamp: parsedPaidMs,
+                    paidTimeRangeStart: paidRangeStart,
+                    paidTimeRangeEnd: paidRangeEnd,
+                    paidTimeHasSeconds: paidHasSeconds
                 }
             };
             window.SolarisPayWayVerifier.inMemoryAbaPayments.set(trxId, entry);
@@ -2287,13 +2433,15 @@
         normalizeRenderItem(rawItem) {
             if (!rawItem) return null;
             const c = rawItem.parsedAba || rawItem.payment || rawItem.data || rawItem;
+            const khqr = window.SolarisKHQREngine;
             let parsed = null;
             if (c?.trxId && c?.amount) {
-                const rawRec = Number(rawItem.receivedAt || rawItem.date || c.receivedAt || 0);
+                const rawRec = khqr.normalizeEpochMs(rawItem.receivedAt)
+                    || khqr.normalizeEpochMs(rawItem.date)
+                    || khqr.normalizeEpochMs(c.receivedAt);
                 const paidAtStr = String(c.paidAtStr || '').trim();
-                const parsedPaidMs = Number(c.paidTimestamp) > 0
-                    ? Number(c.paidTimestamp)
-                    : (paidAtStr ? window.SolarisKHQREngine.parseAbaPaidAtToMs(paidAtStr, rawRec || Date.now()) : rawRec);
+                const paidInfo = paidAtStr ? khqr.parseAbaPaidAtInfo(paidAtStr, rawRec || null) : { parsed: false, timestampMs: 0, rangeStartMs: 0, rangeEndMs: 0, hasSeconds: false };
+                const parsedPaidMs = khqr.normalizeEpochMs(c.paidTimestamp) || paidInfo.timestampMs;
                 const paymentChannel = c.paymentChannel || 'ABA PAY';
                 const isOutdoor = /ABA\s*KHQR/i.test(paymentChannel);
                 parsed = {
@@ -2303,8 +2451,11 @@
                     payerName: c.payerName || 'ABA Customer',
                     maskedAccount: c.maskedAccount || '*ABA',
                     paidAtStr,
-                    paidTimestamp: parsedPaidMs || rawRec || 0,
-                    receivedAt: rawRec || parsedPaidMs || 0,
+                    paidTimestamp: parsedPaidMs,
+                    paidTimeRangeStart: paidInfo.parsed ? paidInfo.rangeStartMs : parsedPaidMs,
+                    paidTimeRangeEnd: paidInfo.parsed ? paidInfo.rangeEndMs : parsedPaidMs,
+                    paidTimeHasSeconds: paidInfo.parsed ? paidInfo.hasSeconds : false,
+                    receivedAt: rawRec,
                     paymentChannel,
                     paymentCategory: c.paymentCategory || (isOutdoor ? 'OUTDOOR_KHQR' : 'INDOOR_ABA'),
                     sourceBank: c.sourceBank || 'ABA Bank',
@@ -2317,14 +2468,22 @@
                     claimedByInvoiceNo: rawItem.claimedByInvoiceNo || c.claimedByInvoiceNo || null
                 };
             } else if (typeof rawItem === 'string' || rawItem.rawText || rawItem.text) {
-                const rawRec = Number(rawItem.receivedAt || rawItem.date || 0);
-                parsed = window.SolarisKHQREngine.parseABAPayWayMessage(typeof rawItem === 'string' ? rawItem : (rawItem.rawText || rawItem.text));
+                const rawRec = typeof rawItem === 'object'
+                    ? (khqr.normalizeEpochMs(rawItem.receivedAt) || khqr.normalizeEpochMs(rawItem.date))
+                    : 0;
+                parsed = khqr.parseABAPayWayMessage(typeof rawItem === 'string' ? rawItem : (rawItem.rawText || rawItem.text));
                 if (parsed?.isValid) {
-                    parsed.chatId = String(rawItem.chatId || parsed.chatId || '').trim();
-                    if (rawRec > 0) parsed.receivedAt = rawRec;
-                    if (parsed.paidAtStr) parsed.paidTimestamp = window.SolarisKHQREngine.parseAbaPaidAtToMs(parsed.paidAtStr, rawRec || Date.now());
-                    parsed.claimedByOrderId = rawItem.claimedByOrderId || null;
-                    parsed.claimedByInvoiceNo = rawItem.claimedByInvoiceNo || null;
+                    parsed.chatId = String((typeof rawItem === 'object' ? rawItem.chatId : '') || parsed.chatId || '').trim();
+                    parsed.receivedAt = rawRec;
+                    if (parsed.paidAtStr) {
+                        const paidInfo = khqr.parseAbaPaidAtInfo(parsed.paidAtStr, rawRec || null);
+                        parsed.paidTimestamp = paidInfo.timestampMs;
+                        parsed.paidTimeRangeStart = paidInfo.rangeStartMs;
+                        parsed.paidTimeRangeEnd = paidInfo.rangeEndMs;
+                        parsed.paidTimeHasSeconds = paidInfo.hasSeconds;
+                    }
+                    parsed.claimedByOrderId = (typeof rawItem === 'object' ? rawItem.claimedByOrderId : null) || null;
+                    parsed.claimedByInvoiceNo = (typeof rawItem === 'object' ? rawItem.claimedByInvoiceNo : null) || null;
                 }
             }
             return parsed?.isValid && parsed?.trxId ? parsed : null;
@@ -2333,10 +2492,12 @@
         ingestRenderPayload(rawItem, sourceTag = 'Render Live SSE') {
             const parsed = this.normalizeRenderItem(rawItem);
             if (parsed?.isValid && parsed?.trxId) {
-                const cid = String(rawItem.chatId || parsed.chatId || '').trim();
+                const cid = String((typeof rawItem === 'object' && rawItem ? rawItem.chatId : '') || parsed.chatId || '').trim();
                 if (!window.SolarisKHQREngine.isChatIdAllowed(cid)) return false;
-                const dateMs = Number(rawItem.receivedAt || rawItem.date || parsed.receivedAt || parsed.paidTimestamp) || Date.now();
-                window.SolarisKHQREngine.broadcastDetectedAbaPayment(parsed, cid, sourceTag, dateMs);
+                const recMs = window.SolarisKHQREngine.normalizeEpochMs(
+                    (typeof rawItem === 'object' && rawItem) ? (rawItem.receivedAt ?? rawItem.date ?? parsed.receivedAt) : parsed.receivedAt
+                );
+                window.SolarisKHQREngine.broadcastDetectedAbaPayment(parsed, cid, sourceTag, recMs);
                 return true;
             }
             return false;
@@ -2701,37 +2862,104 @@
 
         doesMessageMatchOrder(parsedAba, order, shop) {
             if (!parsedAba || !parsedAba.isValid || !order) return false;
+            if (parsedAba.claimedByOrderId) return false;
             if (order.paymentStatus === 'Paid' || order.status === 'Cancelled') return false;
 
             const isKhqrOrder = order.paymentMethod === 'KHQR (ABA)' || order.paymentMethod === 'KHQR' || order.khqrExpectedKhr > 0;
             if (!isKhqrOrder) return false;
 
+            const khqrEngine = window.SolarisKHQREngine;
+            const trxId = String(parsedAba.trxId || '').trim();
+            if (trxId && order.excludedTrxIds) {
+                if (order.excludedTrxIds instanceof Set && order.excludedTrxIds.has(trxId)) return false;
+                if (Array.isArray(order.excludedTrxIds) && order.excludedTrxIds.includes(trxId)) return false;
+            }
+
+            // 1. Shop Telegram PayWay Chat ID Isolation
             const rawShopChatIds = String(shop?.khqrConfig?.paywayChatId || '').trim();
             const shopChatIdList = rawShopChatIds
-                ? rawShopChatIds.split(/[\s,|;]+/).map(id => window.SolarisKHQREngine.normalizeChatId(id)).filter(Boolean)
+                ? rawShopChatIds.split(/[\s,|;]+/).map(id => khqrEngine.normalizeChatId(id)).filter(Boolean)
                 : [];
-            const msgChatId = window.SolarisKHQREngine.normalizeChatId(parsedAba.chatId || '');
+            const msgChatId = khqrEngine.normalizeChatId(parsedAba.chatId || '');
             const hasChatIdMatch = shopChatIdList.length > 0 && msgChatId && shopChatIdList.includes(msgChatId);
             if (shopChatIdList.length > 0 && msgChatId && !hasChatIdMatch) {
                 if (/^\d+$/.test(msgChatId)) return false;
             }
 
+            // 2. Strict Fail-Closed Verification Timer Interval Gate
             if (!order.bypassRecencyGate) {
-                const now = Date.now();
-                const maxRecencyMinutes = Math.max(1, Number(shop?.khqrConfig?.autoVerifyWindowMinutes) || 5);
-                const maxAgeMs = maxRecencyMinutes * 60 * 1000;
-                const rawReceivedAt = Number(parsedAba.receivedAt?.toMillis ? parsedAba.receivedAt.toMillis() : parsedAba.receivedAt) || 0;
-                const parsedPaidAt = Number(parsedAba.paidTimestamp) || window.SolarisKHQREngine.parseAbaPaidAtToMs(parsedAba.paidAtStr, rawReceivedAt || now);
-                const effectivePaymentMs = rawReceivedAt > 0 ? rawReceivedAt : parsedPaidAt;
+                const clockOffsetMs = Number(khqrEngine?._serverClockOffsetMs) || 0;
+                const serverNowMs = Date.now() + clockOffsetMs;
 
-                if (effectivePaymentMs > 0 && (now - effectivePaymentMs) > maxAgeMs) return false;
+                const rawInitiatedAt = khqrEngine.normalizeEpochMs(order.khqrInitiatedAt)
+                    || khqrEngine.normalizeEpochMs(order.createdAt);
+                // Fail-closed: cannot verify timer validity without a valid bill QR start timestamp
+                if (rawInitiatedAt <= 0) return false;
 
-                // Allow device-vs-server clock skew and pre-checkout scans within the configured recency window
-                const qrInitiatedAt = Number(order.khqrInitiatedAt || order.createdAt || 0);
-                const preInitToleranceMs = Math.max(180000, maxAgeMs);
-                if (qrInitiatedAt > 0 && effectivePaymentMs > 0 && effectivePaymentMs < (qrInitiatedAt - preInitToleranceMs)) return false;
+                const configuredWindowMin = Math.max(
+                    1,
+                    Number(shop?.khqrConfig?.autoVerifyWindowMinutes)
+                        || Number(shop?.khqrConfig?.qrValidMinutes)
+                        || 2
+                );
+                const maxWindowMs = configuredWindowMin * 60 * 1000;
+                const rawExplicitExpiresAt = khqrEngine.normalizeEpochMs(order.khqrExpiresAt);
+                const rawExpiresAt = rawExplicitExpiresAt > rawInitiatedAt
+                    ? rawExplicitExpiresAt
+                    : (rawInitiatedAt + maxWindowMs);
+
+                // Align bill timer bounds to server/real clock frame so POS device clock drift cannot break valid checks
+                const alignShiftMs = order.timerClock === 'server' ? 0 : clockOffsetMs;
+                const windowStartMs = rawInitiatedAt + alignShiftMs;
+                const windowEndMs = rawExpiresAt + alignShiftMs;
+
+                // Hard stop: never auto-verify after the bill's QR verification timer has expired
+                if (serverNowMs > windowEndMs) return false;
+
+                // Extract both independent timestamps: Server receivedAt AND ABA bank-printed paidAtStr
+                const receivedAtMs = khqrEngine.normalizeEpochMs(parsedAba.receivedAt);
+                const paidAtStr = String(parsedAba.paidAtStr || '').trim();
+                const reparsedPaidInfo = paidAtStr
+                    ? khqrEngine.parseAbaPaidAtInfo(paidAtStr, receivedAtMs || serverNowMs)
+                    : { parsed: false, timestampMs: 0, rangeStartMs: 0, rangeEndMs: 0, hasSeconds: false };
+
+                const preParsedTs = khqrEngine.normalizeEpochMs(parsedAba.paidTimestamp);
+                const paidRangeStartMs = reparsedPaidInfo.parsed
+                    ? reparsedPaidInfo.rangeStartMs
+                    : (khqrEngine.normalizeEpochMs(parsedAba.paidTimeRangeStart) || preParsedTs);
+                const paidRangeEndMs = reparsedPaidInfo.parsed
+                    ? reparsedPaidInfo.rangeEndMs
+                    : (khqrEngine.normalizeEpochMs(parsedAba.paidTimeRangeEnd) || preParsedTs);
+                const hasBankPaidTime = paidRangeStartMs > 0 && paidRangeEndMs >= paidRangeStartMs;
+
+                // Fail-closed: reject if timestamps are missing OR if a bank date string exists but failed to parse
+                if (receivedAtMs <= 0 && !hasBankPaidTime) return false;
+                if (paidAtStr && !hasBankPaidTime) return false;
+
+                // Tight skew tolerances (replaces previous multi-minute pre-init window)
+                const PRE_INIT_SKEW_MS = 10000;        // 10s tolerance for server delivery clock skew before QR start
+                const POST_EXPIRY_SLACK_MS = 10000;    // 10s delivery slack at upper edge of active window
+                const BANK_TIME_SKEW_MS = 15000;       // 15s tolerance between ABA bank clock and server clock
+                const maxEffectiveAgeMs = Math.max(maxWindowMs, windowEndMs - windowStartMs) + BANK_TIME_SKEW_MS;
+
+                // Check A: ABA Bank-Printed Payment Time must overlap [windowStartMs - 15s, windowEndMs + 15s]
+                // Blocks hours-old transactions even if Render cold-starts and delivers them with a fresh receivedAt
+                if (hasBankPaidTime) {
+                    if (paidRangeEndMs < (windowStartMs - BANK_TIME_SKEW_MS)) return false;
+                    if (paidRangeStartMs > (windowEndMs + BANK_TIME_SKEW_MS)) return false;
+                    if ((serverNowMs - paidRangeEndMs) > maxEffectiveAgeMs) return false;
+                }
+
+                // Check B: Server/Telegram receivedAt must also fall within [windowStartMs - 10s, windowEndMs + 10s]
+                // Blocks prior-bill payments made earlier in the same minute before this bill's QR timer started
+                if (receivedAtMs > 0) {
+                    if (receivedAtMs < (windowStartMs - PRE_INIT_SKEW_MS)) return false;
+                    if (receivedAtMs > (windowEndMs + POST_EXPIRY_SLACK_MS)) return false;
+                    if ((serverNowMs - receivedAtMs) > maxEffectiveAgeMs) return false;
+                }
             }
 
+            // 3. Optional Manual APV / Trx Reference Match
             if (order.khqrCustomerRef && String(order.khqrCustomerRef).trim().length >= 3) {
                 const refClean = String(order.khqrCustomerRef).trim().toUpperCase();
                 const apvMatch = String(parsedAba.apv || '').toUpperCase().includes(refClean);
@@ -2739,7 +2967,7 @@
                 if (!apvMatch && !trxMatch) return false;
             }
 
-            // Only enforce merchant display-name matching when the shop does not have a dedicated PayWay Chat ID match
+            // 4. Merchant Display-Name Fallback (when shop has no dedicated PayWay Chat ID match)
             if (!hasChatIdMatch) {
                 const configuredMerchant = String(shop?.khqrConfig?.accountName || '').trim();
                 const incomingMerchant = String(parsedAba.merchantName || '').trim();
@@ -2751,6 +2979,7 @@
                 }
             }
 
+            // 5. Exact Amount Verification (KHR or USD)
             const expectedKhr = Math.round(Number(order.khqrExpectedKhr || order.totalAmount || 0));
             const rate = Math.max(100, Number(order.exchangeRate || shop?.khqrConfig?.exchangeRate) || 4000);
             const expectedUsd = Number(order.khqrExpectedUsd || (expectedKhr / rate));
@@ -9171,10 +9400,9 @@
             const fallbackPrefix = String(shop?.name || 'POS').replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(-3).padStart(3, 'X');
             return `${fallbackPrefix}-000000001`;
         });
-        const [khqrInitiatedAt, setKhqrInitiatedAt] = useState(() => Date.now());
-        const validDurationSec = Math.max(60, (Number(shop?.khqrConfig?.qrValidMinutes) || 2) * 60);
-        const [khqrExpiresAt, setKhqrExpiresAt] = useState(() => Date.now() + validDurationSec * 1000);
-        const [remainingValidSec, setRemainingValidSec] = useState(validDurationSec);
+        const [khqrWindow, setKhqrWindow] = useState(() => ({ sessionKey: '', initiatedAt: 0, expiresAt: 0 }));
+        const [remainingValidSec, setRemainingValidSec] = useState(() => Math.max(60, (Number(shop?.khqrConfig?.qrValidMinutes) || 2) * 60));
+        const preExistingTrxIdsRef = useRef(new Set());
 
         useEffect(() => {
             let active = true;
@@ -9216,6 +9444,7 @@
 
         const cfg = freshKhqrConfig || shop?.khqrConfig || {};
         const effectiveShop = useMemo(() => ({ ...(shop || {}), khqrConfig: cfg }), [shop, cfg]);
+        const validDurationSec = Math.max(60, (Number(cfg?.qrValidMinutes) || 2) * 60);
 
         // Evaluate Customer Points & Expiration Status against Branch Rule
         const loyaltyStatus = useMemo(() => evaluateCustomerLoyaltyStatus(customer, loyaltyRule), [customer, loyaltyRule]);
@@ -9461,6 +9690,26 @@
         const khqrDueKhr = isSplitMethod ? splitKhqrAmount : netTotal;
         const canPay = !isBelowVoidCredit && (method === 'KHQR' ? true : (isSplitMethod ? isSplitReady : totalTendered >= netTotal));
 
+        // Atomic KHQR verification timer session (prevents stale Cash-mode timestamps & auto-stops at 0:00)
+        const activeKhqrSessionKey = isKhqrLiveActive
+            ? `${method}_${Math.round(Number(khqrDueKhr) || 0)}`
+            : '';
+        const isKhqrTimerReady = Boolean(
+            isKhqrLiveActive &&
+            activeKhqrSessionKey &&
+            khqrWindow.sessionKey === activeKhqrSessionKey &&
+            khqrWindow.initiatedAt > 0 &&
+            khqrWindow.expiresAt > khqrWindow.initiatedAt
+        );
+        const khqrInitiatedAt = isKhqrTimerReady ? khqrWindow.initiatedAt : 0;
+        const khqrExpiresAt = isKhqrTimerReady ? khqrWindow.expiresAt : 0;
+        const isKhqrTimerExpired = Boolean(isKhqrTimerReady && remainingValidSec <= 0);
+        const khqrWindowIntervalLabel = useMemo(() => {
+            if (!isKhqrTimerReady || !khqrInitiatedAt || !khqrExpiresAt) return '';
+            const fmt = (ms) => new Date(ms).toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+            return `${fmt(khqrInitiatedAt)} → ${fmt(khqrExpiresAt)}`;
+        }, [isKhqrTimerReady, khqrInitiatedAt, khqrExpiresAt]);
+
         const isBranchKhqrEnabled = !!(cfg?.enabled || cfg?.baseEmvPayload || cfg?.staticQrImage);
         const isPaywayAutoVerifyEnabled = cfg?.paywayVerifyEnabled !== false;
         const usdEquivalent = (khqrDueKhr / validRate).toFixed(2);
@@ -9572,29 +9821,68 @@
             } catch (e) {}
         };
 
-        useEffect(() => {
-            if (!isKhqrLiveActive) {
-                setShowEnlargedQrModal(false);
-                return;
+        // Atomically start a fresh KHQR verification window & snapshot all pre-existing trxIds in memory
+        const startFreshKhqrTimerWindow = useCallback((sessionKey, durationSecOverride = null) => {
+            const nowServerMs = window.SolarisKHQREngine?.getServerNowMs?.() || Date.now();
+            const durSec = Math.max(60, Number(durationSecOverride) || validDurationSec);
+            const nextExpiresAt = nowServerMs + durSec * 1000;
+
+            const existingIds = new Set();
+            if (window.SolarisPayWayVerifier?.inMemoryAbaPayments) {
+                window.SolarisPayWayVerifier.inMemoryAbaPayments.forEach((entry, key) => {
+                    const tid = String(entry?.parsedAba?.trxId || key || '').trim();
+                    if (tid) existingIds.add(tid);
+                });
             }
-            // Auto-refresh Tag 99 creation & expiry timestamps whenever entering KHQR / Split mode
-            const nowMs = Date.now();
-            setKhqrInitiatedAt(nowMs);
-            setKhqrExpiresAt(nowMs + Math.max(60000, validDurationSec * 1000));
-        }, [isKhqrLiveActive, validDurationSec]);
+            preExistingTrxIdsRef.current = existingIds;
+            setCollisionCandidateAba(null);
+
+            setKhqrWindow({
+                sessionKey: sessionKey || '',
+                initiatedAt: nowServerMs,
+                expiresAt: nextExpiresAt
+            });
+            setRemainingValidSec(durSec);
+        }, [validDurationSec]);
 
         useEffect(() => {
-            if (!isKhqrLiveActive) return;
-            const tick = () => setRemainingValidSec(Math.max(0, Math.ceil((khqrExpiresAt - Date.now()) / 1000)));
+            if (!isKhqrLiveActive || !activeKhqrSessionKey) {
+                setShowEnlargedQrModal(false);
+                preExistingTrxIdsRef.current = new Set();
+                setKhqrWindow(prev => (prev.sessionKey ? { sessionKey: '', initiatedAt: 0, expiresAt: 0 } : prev));
+                return;
+            }
+            // Start a fresh server-synced timer window whenever entering KHQR/Split or changing the KHQR amount
+            if (khqrWindow.sessionKey !== activeKhqrSessionKey) {
+                startFreshKhqrTimerWindow(activeKhqrSessionKey, validDurationSec);
+            }
+        }, [isKhqrLiveActive, activeKhqrSessionKey, khqrWindow.sessionKey, validDurationSec, startFreshKhqrTimerWindow]);
+
+        useEffect(() => {
+            if (!isKhqrTimerReady || !khqrExpiresAt) return;
+            const tick = () => {
+                const nowServerMs = window.SolarisKHQREngine?.getServerNowMs?.() || Date.now();
+                setRemainingValidSec(Math.max(0, Math.ceil((khqrExpiresAt - nowServerMs) / 1000)));
+            };
             tick();
             const timer = setInterval(tick, 1000);
             return () => clearInterval(timer);
-        }, [isKhqrLiveActive, khqrExpiresAt]);
+        }, [isKhqrTimerReady, khqrExpiresAt]);
 
         const handleExtendValidTimer = () => {
-            const nowMs = Date.now();
-            setKhqrInitiatedAt(nowMs);
-            setKhqrExpiresAt(nowMs + 120000);
+            if (!activeKhqrSessionKey) return;
+            // If timer already expired, start a brand-new window & re-snapshot pre-existing trxIds;
+            // if still active, extend expiry by 2 minutes while keeping initiatedAt intact for in-flight scans
+            if (isKhqrTimerExpired || !isKhqrTimerReady) {
+                startFreshKhqrTimerWindow(activeKhqrSessionKey, validDurationSec);
+                return;
+            }
+            const nowServerMs = window.SolarisKHQREngine?.getServerNowMs?.() || Date.now();
+            const nextExpiresAt = nowServerMs + 120000;
+            setKhqrWindow(prev => ({
+                ...prev,
+                expiresAt: nextExpiresAt
+            }));
             setRemainingValidSec(120);
         };
 
@@ -9627,17 +9915,22 @@
             }
 
             if (isKhqrLiveActive) {
-                window.SolarisPayWayVerifier.registerKhqrIntent(billRef, {
-                    shopId: effectiveShop?.id || '',
-                    cashierId: userProfile.uid,
-                    shiftId: activeShift.id,
-                    tempInvoiceNo: billRef,
-                    expectedKhr: Number(khqrDueKhr || 0),
-                    expectedUsd: Number(usdEquivalent),
-                    preferredCurrency: khqrCurrency,
-                    initiatedAt: khqrInitiatedAt,
-                    expiresAt: khqrExpiresAt
-                });
+                if (!isKhqrTimerReady) return;
+                if (!isKhqrTimerExpired) {
+                    window.SolarisPayWayVerifier.registerKhqrIntent(billRef, {
+                        shopId: effectiveShop?.id || '',
+                        cashierId: userProfile.uid,
+                        shiftId: activeShift.id,
+                        tempInvoiceNo: billRef,
+                        expectedKhr: Number(khqrDueKhr || 0),
+                        expectedUsd: Number(usdEquivalent),
+                        preferredCurrency: khqrCurrency,
+                        initiatedAt: khqrInitiatedAt,
+                        expiresAt: khqrExpiresAt
+                    });
+                } else {
+                    window.SolarisPayWayVerifier.unregisterKhqrIntent(billRef);
+                }
 
                 window.SolarisPayWayVerifier.broadcastCustomerDisplaySession(effectiveShop.id, {
                     status: 'ACTIVE',
@@ -9706,7 +9999,7 @@
             return () => window.SolarisPayWayVerifier.unregisterKhqrIntent(billRef);
         }, [
             hasOwnOpenShift, activeShift?.id, userProfile?.uid,
-            method, isKhqrLiveActive, isSplitMethod, splitCashAmount, khqrDueKhr, billRef, effectiveShop?.id, effectiveShop?.brandingName, effectiveShop?.name,
+            method, isKhqrLiveActive, isKhqrTimerReady, isKhqrTimerExpired, isSplitMethod, splitCashAmount, khqrDueKhr, billRef, effectiveShop?.id, effectiveShop?.brandingName, effectiveShop?.name,
             cart, total, effectiveGrossTotal, totalDiscount, parsedManualDiscountPct, parsedRedemption,
             voidCreditApplied, linkedVoidCredit?.receiptNo,
             effectivePointsUsed, claimFreeProduct, resolvedRewardSelection, customer?.name, availablePoints,
@@ -9717,9 +10010,12 @@
         const checkCandidateAbaMatch = (parsedAba) => {
             if (!isShiftOwnedByUser(activeShift, userProfile)) return false;
             if (!parsedAba || !parsedAba.isValid || !parsedAba.trxId || !window.SolarisPayWayVerifier) return false;
-            if (!isKhqrLiveActive) return false;
+            if (!isKhqrLiveActive || !isKhqrTimerReady || isKhqrTimerExpired) return false;
+            const nowServerMs = window.SolarisKHQREngine?.getServerNowMs?.() || Date.now();
+            if (khqrExpiresAt <= 0 || nowServerMs > khqrExpiresAt) return false;
             const trxId = String(parsedAba.trxId).trim();
             if (window.SolarisPayWayVerifier.processedTrxIdsMemory.has(trxId)) return false;
+            if (preExistingTrxIdsRef.current?.has(trxId)) return false;
 
             const mockOrder = {
                 id: billRef,
@@ -9733,7 +10029,9 @@
                 exchangeRate: validRate,
                 khqrCustomerRef: apvRefInput.trim(),
                 khqrInitiatedAt: khqrInitiatedAt,
-                khqrExpiresAt: khqrExpiresAt
+                khqrExpiresAt: khqrExpiresAt,
+                timerClock: 'server',
+                excludedTrxIds: preExistingTrxIdsRef.current
             };
             return window.SolarisPayWayVerifier.doesMessageMatchOrder(parsedAba, mockOrder, effectiveShop);
         };
@@ -9778,6 +10076,7 @@
             if (effectiveShop?.id && hasOwnOpenShift) {
                 window.SolarisPayWayVerifier.broadcastCustomerDisplaySession(effectiveShop.id, {
                     status: 'PAID',
+                    sessionId: `${billRef}_${khqrInitiatedAt}`,
                     cashierId: userProfile.uid,
                     shiftId: activeShift.id,
                     invoiceNo: billRef,
@@ -9793,7 +10092,7 @@
                     apv: String(parsedAba.apv || 'VERIFIED'),
                     trxId: String(parsedAba.trxId || ''),
                     verifiedAbaPayload: parsedAba,
-                    paidAt: Date.now()
+                    paidAt: window.SolarisKHQREngine?.getServerNowMs?.() || Date.now()
                 });
             }
 
@@ -9828,6 +10127,12 @@
         const checkLivePaymentNow = async (includeClipboard = false) => {
             if (!isShiftOwnedByUser(activeShift, userProfile)) return;
             if (!isKhqrLiveActive || hasAutoConfirmedRef.current || isProcessing || !isMountedRef.current) return;
+            if (!isKhqrTimerReady || isKhqrTimerExpired) {
+                if (includeClipboard) {
+                    triggerToast('KHQR verification timer expired. Tap +2m to restart a fresh timer window.');
+                }
+                return;
+            }
             if (isPollingInFlightRef.current && !includeClipboard) return;
             isPollingInFlightRef.current = true;
             if (includeClipboard) setIsCheckingLiveAba(true);
@@ -9885,7 +10190,8 @@
                         ? targetChatId.split(',').map(s => s.trim().replace(/^-100/, '').replace(/^-/, '')).filter(Boolean)
                         : [];
                     const maxAgeMs = Math.max(1, Number(cfg?.autoVerifyWindowMinutes) || 5) * 60 * 1000;
-                    const now = Date.now();
+                    const khqrEng = window.SolarisKHQREngine;
+                    const nowServer = khqrEng?.getServerNowMs?.() || Date.now();
 
                     const recentUnclaimedAfterQr = (updatesRes.allAbaMessages || candidates)
                         .filter(m => {
@@ -9900,8 +10206,13 @@
                                     if (!cfgMerch || !msgMerch || (!msgMerch.includes(cfgMerch) && !cfgMerch.includes(msgMerch))) return false;
                                 }
                             }
-                            const msgMs = Number(m.date || m.parsedAba.receivedAt || m.parsedAba.paidTimestamp || 0);
-                            return (now - msgMs) <= maxAgeMs;
+                            // Filter out hours-old payments using both bank paidTimestamp and server receivedAt
+                            const recMs = khqrEng?.normalizeEpochMs?.(m.parsedAba.receivedAt || m.date) || 0;
+                            const paidEndMs = khqrEng?.normalizeEpochMs?.(m.parsedAba.paidTimeRangeEnd || m.parsedAba.paidTimestamp) || 0;
+                            if (recMs <= 0 && paidEndMs <= 0) return false;
+                            if (paidEndMs > 0 && (nowServer - paidEndMs) > maxAgeMs) return false;
+                            if (recMs > 0 && (nowServer - recMs) > maxAgeMs) return false;
+                            return true;
                         })
                         .slice(0, 5);
                     setUnmatchedLiveAbaList(recentUnclaimedAfterQr);
@@ -9923,7 +10234,10 @@
                 }
 
                 if (includeClipboard) {
-                    triggerToast(`No matching payment (${Number(khqrDueKhr || 0).toLocaleString()} ៛) after ${new Date(khqrInitiatedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })} yet.`);
+                    const startLabel = khqrInitiatedAt > 0
+                        ? new Date(khqrInitiatedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+                        : 'now';
+                    triggerToast(`No matching payment (${Number(khqrDueKhr || 0).toLocaleString()} ៛) inside active window since ${startLabel}.`);
                 }
             } catch (err) {
                 console.warn("Live ABA check warning:", err);
@@ -9940,7 +10254,7 @@
         handleMatchRef.current = handleAutoVerifiedMatch;
         checkLiveNowRef.current = checkLivePaymentNow;
         useEffect(() => {
-            if (!hasOwnOpenShift || !isKhqrLiveActive || !isPaywayAutoVerifyEnabled || hasAutoConfirmedRef.current || !window.SolarisPayWayVerifier) return;
+            if (!hasOwnOpenShift || !isKhqrTimerReady || isKhqrTimerExpired || !isPaywayAutoVerifyEnabled || hasAutoConfirmedRef.current || !window.SolarisPayWayVerifier) return;
             const entries = Array.from(window.SolarisPayWayVerifier.inMemoryAbaPayments.values())
                 .filter(e => !e.claimedByOrderId && e.parsedAba?.isValid)
                 .sort((a, b) => (Number(b.date) || 0) - (Number(a.date) || 0));
@@ -9950,11 +10264,10 @@
                     return;
                 }
             }
-        }, [hasOwnOpenShift, isKhqrLiveActive, isPaywayAutoVerifyEnabled, khqrDueKhr, khqrCurrency, apvRefInput]);
+        }, [hasOwnOpenShift, isKhqrTimerReady, isKhqrTimerExpired, isPaywayAutoVerifyEnabled, khqrInitiatedAt, khqrExpiresAt, khqrDueKhr, khqrCurrency, apvRefInput]);
 
         useEffect(() => {
-            if (!hasOwnOpenShift || !isKhqrLiveActive || !isPaywayAutoVerifyEnabled || !window.SolarisPayWayVerifier) return;
-            const targetChatId = (cfg?.paywayChatId || '').trim();
+            if (!hasOwnOpenShift || !isKhqrTimerReady || isKhqrTimerExpired || !isPaywayAutoVerifyEnabled || !window.SolarisPayWayVerifier) return;
             checkLiveNowRef.current(false);
 
             const pollInterval = setInterval(() => {
@@ -9986,10 +10299,10 @@
                 clearInterval(pollInterval);
                 unsubShared();
             };
-        }, [hasOwnOpenShift, isKhqrLiveActive, isPaywayAutoVerifyEnabled, effectiveShop?.id, cfg?.paywayChatId]);
+        }, [hasOwnOpenShift, isKhqrTimerReady, isKhqrTimerExpired, isPaywayAutoVerifyEnabled, effectiveShop?.id, cfg?.paywayChatId]);
 
         useEffect(() => {
-            if (!hasOwnOpenShift || !isKhqrLiveActive || !effectiveShop?.id || !activeShift?.id || !userProfile?.uid) return;
+            if (!hasOwnOpenShift || !isKhqrTimerReady || isKhqrTimerExpired || !effectiveShop?.id || !activeShift?.id || !userProfile?.uid) return;
             const unsubDisplay = db.collection('system_settings').doc(`khqr_display_${effectiveShop.id}`).onSnapshot((snap) => {
                 if (!snap.exists || hasAutoConfirmedRef.current) return;
                 if (!isShiftOwnedByUser(activeShift, userProfile)) return;
@@ -10002,81 +10315,98 @@
                     String(d.shiftId || '') === String(activeShift.id) &&
                     d.verifiedAbaPayload
                 ) {
-                    handleMatchRef.current(d.verifiedAbaPayload, true);
+                    const echoPaidAt = window.SolarisKHQREngine?.normalizeEpochMs?.(d.paidAt) || 0;
+                    const expectedSessionId = `${billRef}_${khqrInitiatedAt}`;
+                    const isCurrentSession = !d.sessionId || d.sessionId === expectedSessionId;
+                    const isWithinTimerWindow = echoPaidAt >= (khqrInitiatedAt - 15000) && echoPaidAt <= (khqrExpiresAt + 15000);
+                    if (isCurrentSession && isWithinTimerWindow && checkMatchRef.current(d.verifiedAbaPayload)) {
+                        handleMatchRef.current(d.verifiedAbaPayload, true);
+                    }
                 }
             }, () => {});
             return () => unsubDisplay();
-        }, [hasOwnOpenShift, isKhqrLiveActive, effectiveShop?.id, activeShift?.id, activeShift?.status, activeShift?.cashierId, userProfile?.uid, billRef]);
+        }, [hasOwnOpenShift, isKhqrTimerReady, isKhqrTimerExpired, khqrInitiatedAt, khqrExpiresAt, effectiveShop?.id, activeShift?.id, activeShift?.status, activeShift?.cashierId, userProfile?.uid, billRef]);
 
-        const smartChange = useMemo(() => {
-            if (change <= 0) {
-                return { usdBills: 0, khrRemainder: 0, roundedKhrRemainder: 0, usdNotesHint: [], khrNotesHint: [] };
+        const handleRedeemChange = (rawVal) => {
+            const digits = String(rawVal ?? '').replace(/[^0-9]/g, '');
+            if (!digits) {
+                setRedeemPoints('');
+                return;
             }
-            const usdBills = Math.floor(change / validRate);
-            const khrRemainder = Math.round(change - (usdBills * validRate));
-            const roundedKhrRemainder = Math.round(khrRemainder / 100) * 100;
-
-            const usdNotesHint = [];
-            let remUsd = usdBills;
-            [50, 20, 10, 5, 1].forEach(denom => {
-                if (remUsd >= denom) {
-                    const count = Math.floor(remUsd / denom);
-                    usdNotesHint.push(`${count}×$${denom}`);
-                    remUsd %= denom;
-                }
-            });
-
-            const khrNotesHint = [];
-            let remKhr = changeMode === 'dual' ? roundedKhrRemainder : (Math.round(change / 100) * 100);
-            [50000, 20000, 10000, 5000, 2000, 1000, 500, 100].forEach(denom => {
-                if (remKhr >= denom) {
-                    const count = Math.floor(remKhr / denom);
-                    khrNotesHint.push(`${count}×៛${denom >= 1000 ? (denom / 1000) + 'k' : denom}`);
-                    remKhr %= denom;
-                }
-            });
-
-            return { usdBills, khrRemainder, roundedKhrRemainder, usdNotesHint, khrNotesHint };
-        }, [change, validRate, changeMode]);
-
-        const handleRedeemChange = (val) => {
-            if (val === '') { setRedeemPoints(''); return; }
-            const num = Math.max(0, Math.min(maxRedeemable, parseInt(val) || 0));
-            setRedeemPoints(num.toString());
+            const parsed = Math.min(maxRedeemable, Math.max(0, parseInt(digits, 10) || 0));
+            setRedeemPoints(String(parsed));
         };
 
-        const handleDiscountChange = (val, typeOverride = manualDiscountType) => {
-            const cleanVal = String(val ?? '').replace(/,/g, '');
-            if (cleanVal === '') { setManualDiscount(''); return; }
-            if (typeOverride === 'amt') {
-                const amt = Math.max(0, Math.min(total, Math.round(parseFloat(cleanVal) || 0)));
-                setManualDiscount(String(amt));
-                const newMaxRedeem = Math.max(0, Math.min(availablePoints, total - amt));
-                if ((parseInt(redeemPoints) || 0) > newMaxRedeem) {
-                    setRedeemPoints(newMaxRedeem > 0 ? newMaxRedeem.toString() : '');
-                }
+        const handleDiscountChange = (rawVal) => {
+            if (requiredDiscountPin && !isDiscountUnlocked) return;
+            const cleaned = String(rawVal ?? '').replace(/,/g, '').replace(/[^0-9.]/g, '');
+            if (cleaned === '') {
+                setManualDiscount('');
+                return;
+            }
+            const parsed = parseFloat(cleaned);
+            if (isNaN(parsed)) {
+                setManualDiscount('');
+                return;
+            }
+            if (manualDiscountType === 'pct') {
+                setManualDiscount(parsed > 100 ? '100' : cleaned);
             } else {
-                const pct = Math.max(0, Math.min(100, parseFloat(cleanVal) || 0));
-                setManualDiscount(String(pct));
-                const discountKhr = Math.min(total, Math.round(total * (pct / 100)));
-                const newMaxRedeem = Math.max(0, Math.min(availablePoints, total - discountKhr));
-                if ((parseInt(redeemPoints) || 0) > newMaxRedeem) {
-                    setRedeemPoints(newMaxRedeem > 0 ? newMaxRedeem.toString() : '');
-                }
+                setManualDiscount(String(Math.min(total, Math.max(0, Math.round(parsed)))));
             }
         };
 
         const handleDiscountTypeChange = (nextType) => {
+            if (requiredDiscountPin && !isDiscountUnlocked) return;
             if (nextType === manualDiscountType) return;
+            if (parsedManualDiscount > 0 && total > 0) {
+                if (nextType === 'pct') {
+                    const pct = Math.min(100, Number(((parsedManualDiscount / total) * 100).toFixed(2)));
+                    setManualDiscount(String(pct));
+                } else {
+                    setManualDiscount(String(parsedManualDiscount));
+                }
+            } else {
+                setManualDiscount('');
+            }
             setManualDiscountType(nextType);
-            setManualDiscount('');
         };
 
+        const smartChange = useMemo(() => {
+            const roundedTotalKhr = Math.max(0, Math.round(change / 100) * 100);
+            const usdBills = validRate > 0 ? Math.floor(roundedTotalKhr / validRate) : 0;
+            const rawRemainder = Math.max(0, roundedTotalKhr - (usdBills * validRate));
+            const roundedKhrRemainder = Math.round(rawRemainder / 100) * 100;
+
+            const breakNotes = (amount, denoms, fmt) => {
+                const hints = [];
+                let rem = amount;
+                for (let i = 0; i < denoms.length; i++) {
+                    const d = denoms[i];
+                    if (rem >= d) {
+                        const cnt = Math.floor(rem / d);
+                        rem -= cnt * d;
+                        hints.push(`${cnt}×${fmt(d)}`);
+                    }
+                }
+                return hints;
+            };
+
+            const usdNotesHint = breakNotes(usdBills, [100, 50, 20, 10, 5, 2, 1], d => `$${d}`);
+            const khrBase = changeMode === 'dual' ? roundedKhrRemainder : roundedTotalKhr;
+            const khrNotesHint = breakNotes(khrBase, [100000, 50000, 20000, 10000, 5000, 2000, 1000, 500, 100], d => `៛${khrFormatter.format(d)}`);
+
+            return { usdBills, roundedKhrRemainder, usdNotesHint, khrNotesHint };
+        }, [change, validRate, changeMode]);
+
         return (
-            <div className="fixed inset-0 z-50 flex items-center justify-center p-2.5 sm:p-4 bg-black bg-opacity-75 backdrop-blur-sm">
-                <div className="bg-slate-800 rounded-2xl shadow-2xl w-full max-w-3xl lg:max-w-4xl mx-auto border border-slate-700 flex flex-col max-h-[94dvh] animate-fade-in-up relative overflow-hidden transition-all duration-200">
+            <div
+                onClick={e => { if (e.target === e.currentTarget && !isProcessing && onCancel) onCancel(); }}
+                className="fixed inset-0 bg-slate-950/80 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4 z-[220]"
+            >
+                <div className="bg-slate-800 rounded-t-2xl sm:rounded-2xl shadow-2xl w-full max-w-4xl border border-slate-700 overflow-hidden flex flex-col max-h-[94dvh] relative animate-fade-in-up">
                     {localToast && (
-                        <div className="fixed top-6 left-1/2 -translate-x-1/2 bg-slate-900 text-white px-5 py-2.5 rounded-full shadow-2xl z-[150] text-xs font-bold flex items-center gap-2 border border-emerald-400/40 animate-fade-in-up">
+                        <div className="absolute top-3 left-1/2 -translate-x-1/2 z-50 bg-slate-900/95 border border-emerald-500/40 text-slate-100 px-3.5 py-2 rounded-xl shadow-2xl text-xs font-bold flex items-center gap-2 max-w-[92%] animate-fade-in-up">
                             <i className="fa-solid fa-circle-check text-emerald-400"></i>
                             <span>{localToast}</span>
                         </div>
@@ -10582,21 +10912,65 @@
                                 <div className="bg-slate-950/70 border border-slate-700/80 rounded-xl p-3 space-y-2.5">
                                     <div className="flex items-center justify-between gap-2">
                                         <div className="flex items-center gap-2 min-w-0">
-                                            <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${verifiedAbaPayload ? 'bg-emerald-400' : isPaywayAutoVerifyEnabled ? 'bg-emerald-400 animate-ping' : 'bg-slate-500'}`}></span>
-                                            <span className="text-xs font-bold text-slate-200 truncate">
-                                                {verifiedAbaPayload ? `Verified! APV: ${verifiedAbaPayload.apv}` : isPaywayAutoVerifyEnabled ? 'Listening for ABA PayWay...' : 'Manual KHQR Verification'}
+                                            <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                                                verifiedAbaPayload
+                                                    ? 'bg-emerald-400'
+                                                    : isKhqrTimerExpired
+                                                        ? 'bg-rose-500'
+                                                        : isPaywayAutoVerifyEnabled
+                                                            ? 'bg-emerald-400 animate-ping'
+                                                            : 'bg-slate-500'
+                                            }`}></span>
+                                            <span className={`text-xs font-bold truncate ${isKhqrTimerExpired && !verifiedAbaPayload ? 'text-rose-300' : 'text-slate-200'}`}>
+                                                {verifiedAbaPayload
+                                                    ? `Verified! APV: ${verifiedAbaPayload.apv}`
+                                                    : isKhqrTimerExpired
+                                                        ? 'Timer Expired — Auto-Verify Paused'
+                                                        : isPaywayAutoVerifyEnabled
+                                                            ? 'Listening for ABA PayWay...'
+                                                            : 'Manual KHQR Verification'}
                                             </span>
                                         </div>
-                                        <button
-                                            type="button"
-                                            disabled={isCheckingLiveAba}
-                                            onClick={() => checkLivePaymentNow(true)}
-                                            className="px-2.5 py-1.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600 text-emerald-300 hover:text-white border border-emerald-500/40 text-[11px] font-black transition flex items-center gap-1.5 shrink-0"
-                                        >
-                                            <i className={`fas ${isCheckingLiveAba ? 'fa-spinner fa-spin' : 'fa-sync-alt'}`}></i>
-                                            <span>{isCheckingLiveAba ? 'Checking...' : 'Check Now'}</span>
-                                        </button>
+                                        {isKhqrTimerExpired && !verifiedAbaPayload ? (
+                                            <button
+                                                type="button"
+                                                onClick={handleExtendValidTimer}
+                                                className="px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-black transition flex items-center gap-1.5 shrink-0 shadow"
+                                                title="Start a fresh KHQR verification timer window"
+                                            >
+                                                <i className="fas fa-redo"></i>
+                                                <span>Restart Timer</span>
+                                            </button>
+                                        ) : (
+                                            <button
+                                                type="button"
+                                                disabled={isCheckingLiveAba}
+                                                onClick={() => checkLivePaymentNow(true)}
+                                                className="px-2.5 py-1.5 rounded-lg bg-emerald-600/20 hover:bg-emerald-600 text-emerald-300 hover:text-white border border-emerald-500/40 text-[11px] font-black transition flex items-center gap-1.5 shrink-0"
+                                            >
+                                                <i className={`fas ${isCheckingLiveAba ? 'fa-spinner fa-spin' : 'fa-sync-alt'}`}></i>
+                                                <span>{isCheckingLiveAba ? 'Checking...' : 'Check Now'}</span>
+                                            </button>
+                                        )}
                                     </div>
+
+                                    {khqrWindowIntervalLabel && (
+                                        <div className={`flex items-center justify-between gap-2 text-[10px] font-mono px-2.5 py-1.5 rounded-lg border ${
+                                            isKhqrTimerExpired
+                                                ? 'bg-rose-950/40 border-rose-500/40 text-rose-300'
+                                                : 'bg-emerald-950/25 border-emerald-500/30 text-emerald-300'
+                                        }`}>
+                                            <span className="truncate">
+                                                <i className={`fas ${isKhqrTimerExpired ? 'fa-hourglass-end text-rose-400' : 'fa-clock text-emerald-400'} mr-1.5`}></i>
+                                                {isKhqrTimerExpired ? 'Expired Window:' : 'Valid Window:'} <strong>{khqrWindowIntervalLabel}</strong>
+                                            </span>
+                                            <span className="font-black shrink-0">
+                                                {isKhqrTimerExpired
+                                                    ? '0:00'
+                                                    : `${Math.floor(remainingValidSec / 60)}:${String(remainingValidSec % 60).padStart(2, '0')}`}
+                                            </span>
+                                        </div>
+                                    )}
 
                                     {isPaywayAutoVerifyEnabled && (
                                         <div className="flex items-center justify-between text-[10px] font-mono text-slate-400 bg-slate-900 px-2.5 py-1.5 rounded-lg border border-slate-800">
@@ -10819,21 +11193,29 @@
                                             </button>
                                         )}
                                         <span className={`px-2 py-1 rounded-md text-[10px] font-mono font-bold border ${
-                                            remainingValidSec <= 20
-                                                ? 'bg-rose-500/20 text-rose-300 border-rose-500/40 animate-pulse'
-                                                : 'bg-slate-800 text-emerald-300 border-slate-700'
+                                            isKhqrTimerExpired
+                                                ? 'bg-rose-600/25 text-rose-300 border-rose-500/50'
+                                                : remainingValidSec <= 20
+                                                    ? 'bg-rose-500/20 text-rose-300 border-rose-500/40 animate-pulse'
+                                                    : 'bg-slate-800 text-emerald-300 border-slate-700'
                                         }`}>
-                                            <i className="fas fa-clock mr-1"></i>
-                                            {Math.floor(remainingValidSec / 60)}:{String(remainingValidSec % 60).padStart(2, '0')}
+                                            <i className={`fas ${isKhqrTimerExpired ? 'fa-hourglass-end' : 'fa-clock'} mr-1`}></i>
+                                            {isKhqrTimerExpired
+                                                ? 'Expired'
+                                                : `${Math.floor(remainingValidSec / 60)}:${String(remainingValidSec % 60).padStart(2, '0')}`}
                                         </span>
-                                        {remainingValidSec <= 45 && (
+                                        {(isKhqrTimerExpired || remainingValidSec <= 45) && (
                                             <button
                                                 type="button"
                                                 onClick={handleExtendValidTimer}
-                                                className="px-2 py-1 rounded-md bg-blue-600 hover:bg-blue-500 text-white text-[10px] font-bold transition"
-                                                title="Extend QR valid timer by 2 minutes"
+                                                className={`px-2 py-1 rounded-md text-white text-[10px] font-bold transition ${
+                                                    isKhqrTimerExpired
+                                                        ? 'bg-rose-600 hover:bg-rose-500'
+                                                        : 'bg-blue-600 hover:bg-blue-500'
+                                                }`}
+                                                title={isKhqrTimerExpired ? 'Restart a fresh KHQR verification timer window' : 'Extend QR valid timer by 2 minutes'}
                                             >
-                                                +2m
+                                                {isKhqrTimerExpired ? 'Restart' : '+2m'}
                                             </button>
                                         )}
                                     </div>
@@ -11068,13 +11450,13 @@
                                                     <img
                                                         src={enlargedQrImageDataUrl}
                                                         alt="Enlarged Bakong KHQR"
-                                                        className="w-[340px] h-[340px] max-w-[78vw] max-h-[78vw] object-contain block"
+                                                        className="w-[280px] h-[280px] sm:w-[340px] sm:h-[340px] object-contain block"
                                                     />
                                                     {showBakongIcon && (
                                                         <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
                                                             <div className="w-[52px] h-[52px] rounded-full bg-white p-[3.5px] shadow-md flex items-center justify-center">
                                                                 <div className="w-full h-full rounded-full bg-[#DC1F26] flex items-center justify-center">
-                                                                    <svg viewBox="0 0 40 40" className="w-[35px] h-[35px]" fill="none" xmlns="http://www.w3.org/2000/svg">
+                                                                    <svg viewBox="0 0 40 40" className="w-[34px] h-[34px]" fill="none" xmlns="http://www.w3.org/2000/svg">
                                                                         <rect x="10.5" y="10.5" width="19" height="19" rx="1.6" stroke="#FFFFFF" strokeWidth="2.1" />
                                                                         <rect x="10.5" y="10.5" width="19" height="19" rx="1.6" stroke="#FFFFFF" strokeWidth="2.1" transform="rotate(45 20 20)" />
                                                                         <circle cx="20" cy="20" r="7.4" fill="#DC1F26" />
@@ -11088,14 +11470,34 @@
                                                 </div>
                                             </div>
 
-                                            <div className="w-full flex items-center justify-between text-[11px] text-slate-500 px-1">
-                                                <span className="flex items-center gap-1.5 font-semibold text-emerald-700">
-                                                    <span className="w-2 h-2 rounded-full bg-emerald-500 animate-ping"></span>
-                                                    Auto-verifying payment...
-                                                </span>
-                                                <span className="font-mono font-bold text-slate-700">
-                                                    {Math.floor(remainingValidSec / 60)}:{String(remainingValidSec % 60).padStart(2, '0')}
-                                                </span>
+                                            <div className="w-full flex items-center justify-between gap-2 text-[11px] text-slate-500 px-1">
+                                                {isKhqrTimerExpired ? (
+                                                    <>
+                                                        <span className="flex items-center gap-1.5 font-bold text-rose-600">
+                                                            <i className="fas fa-hourglass-end"></i>
+                                                            Timer Expired — Paused
+                                                        </span>
+                                                        <button
+                                                            type="button"
+                                                            onClick={handleExtendValidTimer}
+                                                            className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-black text-[10px] transition"
+                                                        >
+                                                            <i className="fas fa-redo mr-1"></i>Restart Timer
+                                                        </button>
+                                                    </>
+                                                ) : (
+                                                    <>
+                                                        <span className="flex items-center gap-1.5 font-semibold text-emerald-700 truncate">
+                                                            <span className="w-2 h-2 rounded-full bg-emerald-500 animate-ping shrink-0"></span>
+                                                            <span className="truncate">
+                                                                {khqrWindowIntervalLabel ? `Valid: ${khqrWindowIntervalLabel}` : 'Auto-verifying payment...'}
+                                                            </span>
+                                                        </span>
+                                                        <span className="font-mono font-bold text-slate-700 shrink-0">
+                                                            {Math.floor(remainingValidSec / 60)}:{String(remainingValidSec % 60).padStart(2, '0')}
+                                                        </span>
+                                                    </>
+                                                )}
                                             </div>
 
                                             <button
@@ -11129,21 +11531,65 @@
                                 <div className="w-full max-w-[310px] bg-slate-900/80 border border-slate-700 rounded-xl p-2.5 space-y-2">
                                     <div className="flex items-center justify-between gap-2">
                                         <div className="flex items-center gap-2 min-w-0">
-                                            <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${verifiedAbaPayload ? 'bg-emerald-400' : isPaywayAutoVerifyEnabled ? 'bg-emerald-400 animate-ping' : 'bg-slate-500'}`}></span>
-                                            <span className="text-[11px] font-bold text-slate-300 truncate">
-                                                {verifiedAbaPayload ? `Verified! APV: ${verifiedAbaPayload.apv}` : isPaywayAutoVerifyEnabled ? 'Listening for ABA PayWay...' : 'Manual KHQR Verification'}
+                                            <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                                                verifiedAbaPayload
+                                                    ? 'bg-emerald-400'
+                                                    : isKhqrTimerExpired
+                                                        ? 'bg-rose-500'
+                                                        : isPaywayAutoVerifyEnabled
+                                                            ? 'bg-emerald-400 animate-ping'
+                                                            : 'bg-slate-500'
+                                            }`}></span>
+                                            <span className={`text-[11px] font-bold truncate ${isKhqrTimerExpired && !verifiedAbaPayload ? 'text-rose-300' : 'text-slate-300'}`}>
+                                                {verifiedAbaPayload
+                                                    ? `Verified! APV: ${verifiedAbaPayload.apv}`
+                                                    : isKhqrTimerExpired
+                                                        ? 'Timer Expired — Paused'
+                                                        : isPaywayAutoVerifyEnabled
+                                                            ? 'Listening for ABA PayWay...'
+                                                            : 'Manual KHQR Verification'}
                                             </span>
                                         </div>
-                                        <button
-                                            type="button"
-                                            disabled={isCheckingLiveAba}
-                                            onClick={() => checkLivePaymentNow(true)}
-                                            className="px-2.5 py-1 rounded-lg bg-emerald-600/20 hover:bg-emerald-600 text-emerald-300 hover:text-white border border-emerald-500/40 text-[10px] font-black transition flex items-center gap-1 shrink-0"
-                                        >
-                                            <i className={`fas ${isCheckingLiveAba ? 'fa-spinner fa-spin' : 'fa-sync-alt'}`}></i>
-                                            <span>{isCheckingLiveAba ? 'Checking...' : 'Check Now'}</span>
-                                        </button>
+                                        {isKhqrTimerExpired && !verifiedAbaPayload ? (
+                                            <button
+                                                type="button"
+                                                onClick={handleExtendValidTimer}
+                                                className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-[10px] font-black transition flex items-center gap-1 shrink-0"
+                                                title="Start a fresh KHQR verification timer window"
+                                            >
+                                                <i className="fas fa-redo"></i>
+                                                <span>Restart Timer</span>
+                                            </button>
+                                        ) : (
+                                            <button
+                                                type="button"
+                                                disabled={isCheckingLiveAba}
+                                                onClick={() => checkLivePaymentNow(true)}
+                                                className="px-2.5 py-1 rounded-lg bg-emerald-600/20 hover:bg-emerald-600 text-emerald-300 hover:text-white border border-emerald-500/40 text-[10px] font-black transition flex items-center gap-1 shrink-0"
+                                            >
+                                                <i className={`fas ${isCheckingLiveAba ? 'fa-spinner fa-spin' : 'fa-sync-alt'}`}></i>
+                                                <span>{isCheckingLiveAba ? 'Checking...' : 'Check Now'}</span>
+                                            </button>
+                                        )}
                                     </div>
+
+                                    {khqrWindowIntervalLabel && (
+                                        <div className={`flex items-center justify-between gap-2 text-[9.5px] font-mono px-2 py-1 rounded border ${
+                                            isKhqrTimerExpired
+                                                ? 'bg-rose-950/40 border-rose-500/40 text-rose-300'
+                                                : 'bg-emerald-950/25 border-emerald-500/30 text-emerald-300'
+                                        }`}>
+                                            <span className="truncate">
+                                                <i className={`fas ${isKhqrTimerExpired ? 'fa-hourglass-end text-rose-400' : 'fa-clock text-emerald-400'} mr-1`}></i>
+                                                {isKhqrTimerExpired ? 'Expired:' : 'Valid:'} <strong>{khqrWindowIntervalLabel}</strong>
+                                            </span>
+                                            <span className="font-black shrink-0">
+                                                {isKhqrTimerExpired
+                                                    ? '0:00'
+                                                    : `${Math.floor(remainingValidSec / 60)}:${String(remainingValidSec % 60).padStart(2, '0')}`}
+                                            </span>
+                                        </div>
+                                    )}
 
                                     {isPaywayAutoVerifyEnabled && (
                                         <div className="flex items-center justify-between text-[9.5px] font-mono text-slate-400 bg-slate-950/70 px-2 py-1 rounded border border-slate-800">
