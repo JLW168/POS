@@ -1393,9 +1393,32 @@
 
     window.safeSignOut = async () => {
         try {
+            // Only reset Customer Display to IDLE if the signing-out user owned the active session
+            const bridge = window.SolarisRenderBridge;
+            if (
+                bridge?.isShiftAuthorized &&
+                bridge.authorizedMeta?.shopId &&
+                bridge.authorizedMeta?.cashierId &&
+                bridge.authorizedMeta?.shiftId
+            ) {
+                window.SolarisPayWayVerifier?.broadcastCustomerDisplaySession?.(bridge.authorizedMeta.shopId, {
+                    status: 'IDLE',
+                    cashierId: bridge.authorizedMeta.cashierId,
+                    shiftId: bridge.authorizedMeta.shiftId
+                });
+            }
+
             localStorage.removeItem('solaris_pos_standalone_profile_v1');
-            window.SolarisPayWayVerifier?.stopSharedListeners();
-            window.SolarisRenderBridge?.disconnect?.();
+            // Clear cached active shift entries on sign-out to prevent cross-account shift leakage
+            for (let i = localStorage.length - 1; i >= 0; i--) {
+                const key = localStorage.key(i);
+                if (key && key.startsWith('solaris_active_shift_')) {
+                    localStorage.removeItem(key);
+                }
+            }
+            window.SolarisVoiceAnnouncer?.stop?.();
+            window.SolarisPayWayVerifier?.stopSharedListeners?.();
+            window.SolarisRenderBridge?.setShiftAuthorization?.(false);
             window.SolarisSmartProductEngine?.stop?.();
             await auth.signOut();
         } catch (e) {}
@@ -1593,6 +1616,22 @@
     const canAccessDailySalesSummary = (userProfile) =>
         DAILY_SALES_SUMMARY_ALLOWED_ROLES.includes(String(userProfile?.role || '').trim());
 
+    // Shift Ownership & Manager/Admin Override Helpers ("Your login session, your shift, your responsibility")
+    const SHIFT_OVERRIDE_ALLOWED_ROLES = ['Admin', 'Shop Manager'];
+    const canForceCloseOtherShift = (userProfile) =>
+        SHIFT_OVERRIDE_ALLOWED_ROLES.includes(String(userProfile?.role || '').trim());
+    const isShiftOwnedByUser = (shift, userProfile) =>
+        Boolean(
+            shift &&
+            shift.status === 'open' &&
+            userProfile?.uid &&
+            String(shift.cashierId || '') === String(userProfile.uid)
+        );
+    const getUserScopedShiftCacheKey = (shopId, uid) =>
+        (shopId && uid ? `solaris_active_shift_${shopId}_${uid}` : '');
+
+    // ========================================================================
+    // 2. SOLARIS KHQR, ABA PAYWAY & INVOICE ENGINES
     // ========================================================================
     window.SolarisKHQREngine = {
         _qrCache: new Map(),
@@ -1600,8 +1639,29 @@
         _allowedChatIdsSet: new Set(),
         _bypassDbByShopIdMap: new Map(),
         _bypassDbByChatIdMap: new Map(),
+        _lastRenderPollMs: 0,
+        _lastFirestoreFetchMs: 0,
+        _serverClockOffsetMs: 0,
 
-        normalizeChatId(rawId) { return String(rawId || '').trim().replace(/^-100/, '').replace(/^-/, '').trim(); },
+        syncServerClock(serverMs) {
+            const parsed = Number(serverMs);
+            if (!isNaN(parsed) && parsed > 1700000000000) {
+                const offset = parsed - Date.now();
+                // Apply smooth server-time offset to eliminate POS device clock drift on Bakong/ACLEDA Tag 99
+                if (Math.abs(offset) < 24 * 60 * 60 * 1000) {
+                    this._serverClockOffsetMs = offset;
+                }
+            }
+        },
+
+        getServerNowMs() {
+            return Date.now() + (this._serverClockOffsetMs || 0);
+        },
+
+        normalizeChatId(chatId) {
+            if (chatId === null || chatId === undefined) return '';
+            return String(chatId).trim().replace(/^-100/, '').replace(/^-/, '').trim();
+        },
 
         syncAllowedShops(shopsList = []) {
             const nextSet = new Set();
@@ -1621,7 +1681,20 @@
             this._allowedChatIdsSet = nextSet;
             this._bypassDbByShopIdMap = nextShopBypass;
             this._bypassDbByChatIdMap = nextChatBypass;
+            if (nextSet.size > 0 && window.SolarisRenderBridge?.isShiftAuthorized) {
+                window.SolarisRenderBridge.pollRecentFromRender(false).catch(() => {});
+            }
             return nextSet;
+        },
+
+        allowChatId(chatIdStr, bypassDb = true) {
+            if (!chatIdStr) return;
+            String(chatIdStr).split(/[\s,|;]+/).map(id => this.normalizeChatId(id)).filter(Boolean).forEach(id => {
+                this._allowedChatIdsSet.add(id);
+                if (!this._bypassDbByChatIdMap.has(id)) {
+                    this._bypassDbByChatIdMap.set(id, bypassDb);
+                }
+            });
         },
 
         shouldBypassFirebaseDb(shopId = '', chatId = '') {
@@ -1693,15 +1766,23 @@
             const amtStr = isUsd ? (rawNum > 0 ? rawNum.toFixed(2) : '') : (Math.round(rawNum) > 0 ? String(Math.round(rawNum)) : '');
             const hasAmt = rawNum > 0 && amtStr.length > 0;
             const cleanInv = String(invoiceNo || '').replace(/[^a-zA-Z0-9\-_]/g, '').slice(0, 25);
-            const nowMs = customTs?.createdAtMs > 0 ? Math.floor(Number(customTs.createdAtMs)) : Date.now();
-            const expMs = customTs?.expiresAtMs > nowMs ? Math.floor(Number(customTs.expiresAtMs)) : (nowMs + Math.max(2, Number(expMins) || 15) * 60000);
+            const serverNow = this.getServerNowMs();
+            const minInterbankMs = Math.max(15, Number(expMins) || 15) * 60000;
+            // Backdate Tag 99 creation time by 15s so minor clock jitter never triggers future-timestamp rejection on ACLEDA/Bakong
+            const rawCreatedMs = customTs?.createdAtMs > 0 ? Math.floor(Number(customTs.createdAtMs)) : serverNow;
+            const nowMs = Math.min(rawCreatedMs, serverNow) - 15000;
+            const minExpMs = serverNow + minInterbankMs;
+            const expMs = Math.max(
+                minExpMs,
+                customTs?.expiresAtMs > nowMs ? Math.floor(Number(customTs.expiresAtMs)) : minExpMs
+            );
             const tag99 = this.formatTLV('00', String(nowMs)) + this.formatTLV('01', String(expMs));
 
             const filtered = parsed.filter(t => t.tag !== '63' && t.tag !== '99');
             const out = [];
             let has01 = false, has53 = false, has54 = false, has62 = false;
             filtered.forEach(item => {
-                if (item.tag === '01') { has01 = true; out.push({ tag: '01', value: hasAmt ? '12' : item.value }); }
+                if (item.tag === '01') { has01 = true; out.push({ tag: '01', value: hasAmt ? '12' : '11' }); }
                 else if (item.tag === '53') { has53 = true; out.push({ tag: '53', value: curCode }); }
                 else if (item.tag === '54') { has54 = true; if (hasAmt) out.push({ tag: '54', value: amtStr }); }
                 else if (item.tag === '62') {
@@ -1884,6 +1965,7 @@
         async fetchRecentAbaPaymentsFromFirestore(filterChatId = '', shopId = '', includeClaimed = false, forceCloudRead = false, isActiveCheckout = false) {
             try {
                 const cleanFilterId = String(filterChatId || '').trim();
+                if (cleanFilterId) this.allowChatId(cleanFilterId, this.shouldBypassFirebaseDb(shopId, cleanFilterId));
                 const mergedByTrxId = new Map();
                 const nowMs = Date.now();
 
@@ -1895,13 +1977,16 @@
                     });
                 }
 
-                // SOURCE 2: Direct Render Listener Bridge
-                if (window.SolarisRenderBridge) {
+                // SOURCE 2: Direct Render Listener Bridge (Strictly gated to active shift owner)
+                if (window.SolarisRenderBridge && window.SolarisRenderBridge.isShiftAuthorized) {
                     window.SolarisRenderBridge.ensureConnected();
                     if (isActiveCheckout || forceCloudRead || !this._lastRenderPollMs || (nowMs - this._lastRenderPollMs > 1800)) {
                         this._lastRenderPollMs = nowMs;
                         const pollStart = performance.now();
-                        const renderRes = await window.SolarisRenderBridge.pollRecentFromRender(forceCloudRead || isActiveCheckout).catch(() => ({ count: 0 }));
+                        const renderRes = await window.SolarisRenderBridge.pollRecentFromRender(
+                            forceCloudRead || isActiveCheckout,
+                            cleanFilterId ? { chatId: cleanFilterId } : {}
+                        ).catch(() => ({ count: 0 }));
                         if (window.SolarisPayWayVerifier) {
                             window.SolarisPayWayVerifier.lastPollTelemetry = {
                                 source: 'Render Live SSE',
@@ -1959,7 +2044,7 @@
                 }
 
                 const allMessages = Array.from(mergedByTrxId.values()).sort((a, b) => (Number(b.date) || 0) - (Number(a.date) || 0));
-                const filterIdsList = cleanFilterId ? cleanFilterId.split(',').map(s => this.normalizeChatId(s)).filter(Boolean) : [];
+                const filterIdsList = cleanFilterId ? cleanFilterId.split(/[\s,|;]+/).map(s => this.normalizeChatId(s)).filter(Boolean) : [];
                 const filteredMessages = allMessages.filter(entry => {
                     if (!entry.chatId) return false;
                     if (!this.isChatIdAllowed(entry.chatId, cleanFilterId)) return false;
@@ -1986,11 +2071,12 @@
             if (window.SolarisPayWayVerifier.inMemoryAbaPayments.has(trxId)) {
                 const ex = window.SolarisPayWayVerifier.inMemoryAbaPayments.get(trxId);
                 if (ex) {
+                    const nextClaimed = ex.claimedByOrderId || parsed.claimedByOrderId || null;
                     const updated = {
                         ...ex,
                         chatId: ex.chatId || resolvedChatId,
                         date: Number(ex.date) > 0 ? Number(ex.date) : recMs,
-                        claimedByOrderId: ex.claimedByOrderId || parsed.claimedByOrderId || null,
+                        claimedByOrderId: nextClaimed,
                         claimedByInvoiceNo: ex.claimedByInvoiceNo || parsed.claimedByInvoiceNo || null,
                         parsedAba: {
                             ...ex.parsedAba,
@@ -2003,7 +2089,11 @@
                         }
                     };
                     window.SolarisPayWayVerifier.inMemoryAbaPayments.set(trxId, updated);
-                    if (!updated.claimedByOrderId) window.SolarisPayWayVerifier.notifySubscribers(updated);
+                    // Only re-notify subscribers if meaningful state changed (avoids redundant 650ms poll storms)
+                    const didChange = ex.claimedByOrderId !== nextClaimed || Number(ex.parsedAba?.amount) !== Number(updated.parsedAba?.amount);
+                    if (didChange && !updated.claimedByOrderId) {
+                        window.SolarisPayWayVerifier.notifySubscribers(updated);
+                    }
                 }
                 return;
             }
@@ -2034,8 +2124,36 @@
         })(),
         eventSource: null,
         isConnected: false,
+        isShiftAuthorized: false,
+        authorizedMeta: null,
         _pollInFlight: false,
         _reconnectTimer: null,
+
+        setShiftAuthorization(authorized, meta = null) {
+            const nextAuth = Boolean(authorized);
+            const prevMeta = this.authorizedMeta || {};
+            const nextMeta = nextAuth ? (meta || null) : null;
+            const sameSession =
+                this.isShiftAuthorized === nextAuth &&
+                (!nextAuth || (
+                    String(prevMeta.shopId || '') === String(nextMeta?.shopId || '') &&
+                    String(prevMeta.shiftId || '') === String(nextMeta?.shiftId || '') &&
+                    String(prevMeta.cashierId || '') === String(nextMeta?.cashierId || '')
+                ));
+
+            this.isShiftAuthorized = nextAuth;
+            this.authorizedMeta = nextMeta;
+
+            if (!nextAuth) {
+                this.disconnect();
+                window.SolarisPayWayVerifier?.clearActiveIntents?.();
+            } else {
+                this.ensureConnected();
+                if (!sameSession) {
+                    this.pollRecentFromRender(false).catch(() => {});
+                }
+            }
+        },
 
         disconnect() {
             if (this._reconnectTimer) {
@@ -2056,7 +2174,7 @@
             this.baseUrl = clean;
             try { localStorage.setItem('solaris_render_listener_url', clean); } catch (e) {}
             if (changed) this.disconnect();
-            if (reconnect && (changed || !this.eventSource)) this.ensureConnected();
+            if (reconnect && this.isShiftAuthorized && (changed || !this.eventSource)) this.ensureConnected();
         },
 
         normalizeRenderItem(rawItem) {
@@ -2119,7 +2237,7 @@
 
         // Dedicated non-blocking fetch for Bank AutoSum (strictly scoped to Shop Chat ID + Opening Shift startMs)
         async fetchShiftPaymentsFromRender({ chatId = '', startMs = 0, endMs = Date.now(), includeHistory = false, signal = null } = {}) {
-            if (!this.baseUrl) return [];
+            if (!this.baseUrl || !this.isShiftAuthorized) return [];
             const resultsMap = new Map();
 
             const fetchEndpoint = async (path, paramsObj, timeoutMs) => {
@@ -2140,6 +2258,11 @@
                         cache: 'no-store',
                         mode: 'cors'
                     });
+                    const dateHdr = r.headers?.get?.('date');
+                    if (dateHdr) {
+                        const hdrMs = Date.parse(dateHdr);
+                        if (!isNaN(hdrMs)) window.SolarisKHQREngine?.syncServerClock?.(hdrMs);
+                    }
                     if (!r.ok) return;
                     this.isConnected = true;
                     const d = await r.json();
@@ -2182,7 +2305,7 @@
         },
 
         ensureConnected() {
-            if (!this.baseUrl || typeof EventSource === 'undefined' || this.eventSource) return;
+            if (!this.baseUrl || !this.isShiftAuthorized || typeof EventSource === 'undefined' || this.eventSource) return;
             if (this._reconnectTimer) {
                 clearTimeout(this._reconnectTimer);
                 this._reconnectTimer = null;
@@ -2196,12 +2319,17 @@
                         this._reconnectTimer = null;
                     }
                     this.isConnected = true;
-                    this.pollRecentFromRender(false).catch(() => {});
+                    if (this.isShiftAuthorized) {
+                        this.pollRecentFromRender(false).catch(() => {});
+                    }
                 };
                 es.onmessage = (ev) => {
-                    if (!ev.data) return;
+                    if (!ev.data || !this.isShiftAuthorized) return;
                     try {
                         const d = JSON.parse(ev.data);
+                        if (d && Number(d.ts) > 1700000000000) {
+                            window.SolarisKHQREngine?.syncServerClock?.(Number(d.ts));
+                        }
                         const arr = Array.isArray(d) ? d : (d.payments || d.recentPayments || null);
                         if (Array.isArray(arr)) arr.forEach(item => this.ingestRenderPayload(item));
                         else if (d.type !== 'CONNECTED') this.ingestRenderPayload(d);
@@ -2212,16 +2340,17 @@
                     try { es.close(); } catch (e) {}
                     if (this.eventSource === es) this.eventSource = null;
                     if (this._reconnectTimer) clearTimeout(this._reconnectTimer);
+                    if (!this.isShiftAuthorized) return;
                     this._reconnectTimer = setTimeout(() => {
                         this._reconnectTimer = null;
-                        this.ensureConnected();
+                        if (this.isShiftAuthorized) this.ensureConnected();
                     }, 8000);
                 };
             } catch (e) {}
         },
 
         async pollRecentFromRender(forceWake = false, filterOpts = {}) {
-            if (!this.baseUrl || this._pollInFlight) return { count: 0 };
+            if (!this.baseUrl || !this.isShiftAuthorized || this._pollInFlight) return { count: 0 };
             this._pollInFlight = true;
             try {
                 const ctrl = new AbortController();
@@ -2234,6 +2363,11 @@
                 if (Number(filterOpts?.endMs) > 0) params.set('endMs', String(Math.floor(Number(filterOpts.endMs))));
                 const r = await fetch(`${this.baseUrl}/recent?${params.toString()}`, { signal: ctrl.signal, cache: 'no-store', mode: 'cors' });
                 clearTimeout(tid);
+                const dateHdr = r.headers?.get?.('date');
+                if (dateHdr) {
+                    const hdrMs = Date.parse(dateHdr);
+                    if (!isNaN(hdrMs)) window.SolarisKHQREngine?.syncServerClock?.(hdrMs);
+                }
                 if (r.ok) {
                     this.isConnected = true;
                     const d = await r.json();
@@ -2310,9 +2444,15 @@
 
         registerKhqrIntent(intentId, data = {}) {
             if (!intentId) return;
+            const authMeta = window.SolarisRenderBridge?.authorizedMeta || null;
+            const cashierId = String(data.cashierId || authMeta?.cashierId || '').trim();
+            const shiftId = String(data.shiftId || authMeta?.shiftId || '').trim();
+            if (!window.SolarisRenderBridge?.isShiftAuthorized || !cashierId || !shiftId) return;
             this.activeKhqrIntents.set(String(intentId), {
                 intentId: String(intentId),
                 shopId: data.shopId || '',
+                cashierId,
+                shiftId,
                 tempInvoiceNo: data.tempInvoiceNo || String(intentId),
                 expectedKhr: Math.round(Number(data.expectedKhr || 0)),
                 expectedUsd: Number(data.expectedUsd || 0),
@@ -2326,18 +2466,23 @@
             this.activeKhqrIntents.delete(String(intentId));
         },
 
-        hasSimultaneousAmountCollision(expectedKhr, currentOrderOrIntentId, shopId = '') {
+        clearActiveIntents() {
+            this.activeKhqrIntents.clear();
+        },
+
+        hasSimultaneousAmountCollision(expectedKhr, excludeIntentId = '', shopId = '') {
+            const targetAmt = Math.round(Number(expectedKhr) || 0);
+            if (targetAmt <= 0 || !this.activeKhqrIntents || this.activeKhqrIntents.size <= 1) return false;
             const now = Date.now();
-            const targetKhr = Math.round(Number(expectedKhr || 0));
-            if (targetKhr <= 0) return false;
-            const selfId = String(currentOrderOrIntentId || '');
+            const excludeStr = String(excludeIntentId || '');
             for (const [id, intent] of this.activeKhqrIntents.entries()) {
-                if (now > intent.expiresAt + 60000) { this.activeKhqrIntents.delete(id); continue; }
-                if (id !== selfId && intent.tempInvoiceNo !== selfId) {
-                    if (!shopId || !intent.shopId || intent.shopId === shopId) {
-                        if (intent.expectedKhr === targetKhr && now <= intent.expiresAt) return true;
-                    }
+                if (!intent || String(id) === excludeStr) continue;
+                if (intent.expiresAt && Number(intent.expiresAt) < now) {
+                    this.activeKhqrIntents.delete(id);
+                    continue;
                 }
+                if (shopId && intent.shopId && String(intent.shopId) !== String(shopId)) continue;
+                if (Math.round(Number(intent.expectedKhr) || 0) === targetAmt) return true;
             }
             return false;
         },
@@ -2345,11 +2490,13 @@
         subscribe(cb) {
             if (typeof cb !== 'function') return () => {};
             this.subscribers.add(cb);
-            window.SolarisRenderBridge.ensureConnected();
+            if (window.SolarisRenderBridge?.isShiftAuthorized) {
+                window.SolarisRenderBridge.ensureConnected();
+            }
             return () => this.subscribers.delete(cb);
         },
         notifySubscribers(entry) { this.subscribers.forEach(fn => { try { fn(entry); } catch (e) {} }); },
-        stopSharedListeners() {},
+        stopSharedListeners() { this.clearActiveIntents(); },
 
         _ensureDisplayWindowListener() {
             if (this._windowMsgBound) return;
@@ -2388,11 +2535,19 @@
 
         broadcastCustomerDisplaySession(shopId, sessionPayload = null) {
             if (!shopId || shopId === 'All') return;
+            const bridge = window.SolarisRenderBridge;
+            const authMeta = bridge?.authorizedMeta || null;
+            if (!bridge?.isShiftAuthorized || !authMeta?.cashierId || !authMeta?.shiftId) return;
+
+            const payloadCashierId = String(sessionPayload?.cashierId || authMeta.cashierId).trim();
+            const payloadShiftId = String(sessionPayload?.shiftId || authMeta.shiftId).trim();
+            if (payloadCashierId !== String(authMeta.cashierId) || payloadShiftId !== String(authMeta.shiftId)) return;
+
             this._ensureDisplayWindowListener();
             const nowTs = Date.now();
             const fullPayload = !sessionPayload
-                ? { status: 'IDLE', shopId, updatedAt: nowTs, sentAt: nowTs }
-                : { ...sessionPayload, shopId, updatedAt: nowTs, sentAt: nowTs };
+                ? { status: 'IDLE', shopId, cashierId: payloadCashierId, shiftId: payloadShiftId, updatedAt: nowTs, sentAt: nowTs }
+                : { ...sessionPayload, shopId, cashierId: payloadCashierId, shiftId: payloadShiftId, updatedAt: nowTs, sentAt: nowTs };
             this._lastSessionPayloadByShop[shopId] = fullPayload;
 
             // 1. 0ms Direct postMessage
@@ -2444,11 +2599,14 @@
             const isKhqrOrder = order.paymentMethod === 'KHQR (ABA)' || order.paymentMethod === 'KHQR' || order.khqrExpectedKhr > 0;
             if (!isKhqrOrder) return false;
 
-            const shopChatId = String(shop?.khqrConfig?.paywayChatId || '').replace(/^-100/, '').replace(/^-/, '').trim();
-            const msgChatId = String(parsedAba.chatId || '').replace(/^-100/, '').replace(/^-/, '').trim();
-            const hasMultipleChatIds = shopChatId.includes(',') || msgChatId.includes(',');
-            if (shopChatId && msgChatId && !hasMultipleChatIds && shopChatId !== msgChatId) {
-                if (/^\d+$/.test(shopChatId) && /^\d+$/.test(msgChatId)) return false;
+            const rawShopChatIds = String(shop?.khqrConfig?.paywayChatId || '').trim();
+            const shopChatIdList = rawShopChatIds
+                ? rawShopChatIds.split(/[\s,|;]+/).map(id => window.SolarisKHQREngine.normalizeChatId(id)).filter(Boolean)
+                : [];
+            const msgChatId = window.SolarisKHQREngine.normalizeChatId(parsedAba.chatId || '');
+            const hasChatIdMatch = shopChatIdList.length > 0 && msgChatId && shopChatIdList.includes(msgChatId);
+            if (shopChatIdList.length > 0 && msgChatId && !hasChatIdMatch) {
+                if (/^\d+$/.test(msgChatId)) return false;
             }
 
             if (!order.bypassRecencyGate) {
@@ -2461,11 +2619,10 @@
 
                 if (effectivePaymentMs > 0 && (now - effectivePaymentMs) > maxAgeMs) return false;
 
+                // Allow device-vs-server clock skew and pre-checkout scans within the configured recency window
                 const qrInitiatedAt = Number(order.khqrInitiatedAt || order.createdAt || 0);
-                if (qrInitiatedAt > 0 && effectivePaymentMs > 0 && effectivePaymentMs < (qrInitiatedAt - 95000)) return false;
-
-                const qrExpiresAt = Number(order.khqrExpiresAt || 0);
-                if (qrExpiresAt > 0 && effectivePaymentMs > (qrExpiresAt + 120000) && !order.khqrCustomerRef) return false;
+                const preInitToleranceMs = Math.max(180000, maxAgeMs);
+                if (qrInitiatedAt > 0 && effectivePaymentMs > 0 && effectivePaymentMs < (qrInitiatedAt - preInitToleranceMs)) return false;
             }
 
             if (order.khqrCustomerRef && String(order.khqrCustomerRef).trim().length >= 3) {
@@ -2475,20 +2632,24 @@
                 if (!apvMatch && !trxMatch) return false;
             }
 
-            const configuredMerchant = String(shop?.khqrConfig?.accountName || '').trim();
-            const incomingMerchant = String(parsedAba.merchantName || '').trim();
-            if (configuredMerchant && incomingMerchant) {
-                const aliases = configuredMerchant.split(',').map(s => s.trim().toUpperCase()).filter(Boolean);
-                const msgMerchUpper = incomingMerchant.toUpperCase();
-                if (aliases.length > 0 && !aliases.some(alias => msgMerchUpper.includes(alias) || alias.includes(msgMerchUpper))) return false;
+            // Only enforce merchant display-name matching when the shop does not have a dedicated PayWay Chat ID match
+            if (!hasChatIdMatch) {
+                const configuredMerchant = String(shop?.khqrConfig?.accountName || '').trim();
+                const incomingMerchant = String(parsedAba.merchantName || '').trim();
+                if (configuredMerchant && incomingMerchant) {
+                    const normalizeMerch = (s) => String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+                    const aliases = configuredMerchant.split(',').map(s => normalizeMerch(s)).filter(Boolean);
+                    const msgMerchNorm = normalizeMerch(incomingMerchant);
+                    if (aliases.length > 0 && msgMerchNorm && !aliases.some(alias => msgMerchNorm.includes(alias) || alias.includes(msgMerchNorm))) return false;
+                }
             }
 
             const expectedKhr = Math.round(Number(order.khqrExpectedKhr || order.totalAmount || 0));
-            const rate = Math.max(100, Number(shop?.khqrConfig?.exchangeRate) || 4000);
+            const rate = Math.max(100, Number(order.exchangeRate || shop?.khqrConfig?.exchangeRate) || 4000);
             const expectedUsd = Number(order.khqrExpectedUsd || (expectedKhr / rate));
 
             if (parsedAba.currency === 'KHR') {
-                return Math.round(Number(parsedAba.amount)) === expectedKhr;
+                return Math.abs(Math.round(Number(parsedAba.amount)) - expectedKhr) <= 1;
             } else if (parsedAba.currency === 'USD') {
                 const usdDiff = Math.abs(Number(parsedAba.amount) - expectedUsd);
                 const khrEquivDiff = Math.abs(Math.round(Number(parsedAba.amount) * rate) - expectedKhr);
@@ -4408,7 +4569,7 @@
     // ========================================================================
     // 7. STANDALONE POS HEADER BAR
     // ========================================================================
-    const POSHeader = ({ userProfile, activeShop, activeShift, isVirtualKeyboardEnabled, onToggleVirtualKeyboard, onOpenInstallModal, onOpenShiftModal, onOpenHistoryModal, onOpenDailyReportModal, onOpenBankAutoSumModal, onOpenKhqrSimulatorModal, skipReceiptModal = false, onToggleSkipReceipt }) => {
+    const POSHeader = ({ userProfile, activeShop, activeShift, blockingShift = null, onOpenInstallModal, onOpenShiftModal, onOpenHistoryModal, onOpenDailyReportModal, onOpenBankAutoSumModal, onOpenKhqrSimulatorModal, skipReceiptModal = false, onToggleSkipReceipt }) => {
         const { systemConfig, forceLiveSync, forceFullProductSync } = useData();
         const [syncing, setSyncing] = useState(false);
         const [syncState, setSyncState] = useState(() => window.SolarisSyncEngine?.getState() || { isOnline: true, isSyncing: false, pendingWrites: 0, queuedRetries: 0 });
@@ -4534,7 +4695,9 @@
             else window.SolarisPWAManager?.enterKioskFullscreen();
         };
 
-        const isShiftOpen = !!(activeShift && activeShift.status === 'open');
+        const isShiftOpen = isShiftOwnedByUser(activeShift, userProfile);
+        const isBlockedByOtherShift = !isShiftOpen && !!(blockingShift && blockingShift.status === 'open');
+        const canOverrideShift = canForceCloseOtherShift(userProfile);
         const canViewDailySalesSummary = canAccessDailySalesSummary(userProfile);
 
         return (
@@ -4553,10 +4716,16 @@
                             <span className={`hidden sm:inline-flex items-center gap-1 px-1.5 py-0.2 rounded text-[9px] font-black uppercase ${
                                 isShiftOpen
                                     ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/30'
-                                    : 'bg-amber-500/15 text-amber-400 border border-amber-500/30'
+                                    : isBlockedByOtherShift
+                                        ? 'bg-rose-500/15 text-rose-400 border border-rose-500/30'
+                                        : 'bg-amber-500/15 text-amber-400 border border-amber-500/30'
                             }`}>
-                                <span className={`w-1.5 h-1.5 rounded-full ${isShiftOpen ? 'bg-emerald-400' : 'bg-amber-400'}`}></span>
-                                {isShiftOpen ? (activeShift.shiftName || 'Shift Open') : 'Shift Closed'}
+                                <span className={`w-1.5 h-1.5 rounded-full ${isShiftOpen ? 'bg-emerald-400' : isBlockedByOtherShift ? 'bg-rose-400' : 'bg-amber-400'}`}></span>
+                                {isShiftOpen
+                                    ? (activeShift.shiftName || 'Shift Open')
+                                    : isBlockedByOtherShift
+                                        ? `Active: ${blockingShift.cashierName || 'Other Cashier'}`
+                                        : 'Shift Closed'}
                             </span>
                         </div>
                     </div>
@@ -4657,10 +4826,16 @@
                                         <span className={`px-2 py-0.5 rounded-md text-[10px] font-bold border ${
                                             isShiftOpen
                                                 ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
-                                                : 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                                                : isBlockedByOtherShift
+                                                    ? 'bg-rose-500/15 text-rose-300 border-rose-500/30'
+                                                    : 'bg-amber-500/15 text-amber-300 border-amber-500/30'
                                         }`}>
-                                            <i className={`fas ${isShiftOpen ? 'fa-clock' : 'fa-play-circle'} mr-1 text-[9px]`}></i>
-                                            {isShiftOpen ? (activeShift.shiftName || 'Shift Open') : 'Shift Closed'}
+                                            <i className={`fas ${isShiftOpen ? 'fa-clock' : isBlockedByOtherShift ? 'fa-user-lock' : 'fa-play-circle'} mr-1 text-[9px]`}></i>
+                                            {isShiftOpen
+                                                ? (activeShift.shiftName || 'Shift Open')
+                                                : isBlockedByOtherShift
+                                                    ? `Locked (${blockingShift.cashierName || 'Other'})`
+                                                    : 'Shift Closed'}
                                         </span>
                                         <span className={`px-2 py-0.5 rounded-md text-[10px] font-bold border ${
                                             keepAwake.isActive
@@ -4686,19 +4861,29 @@
                                         className={`w-full px-3 py-2 rounded-xl text-xs font-bold flex items-center justify-between gap-2 transition text-left ${
                                             isShiftOpen
                                                 ? 'hover:bg-slate-800 text-slate-200'
-                                                : 'bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30'
+                                                : isBlockedByOtherShift
+                                                    ? 'bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/30'
+                                                    : 'bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30'
                                         }`}
                                     >
                                         <span className="flex items-center gap-2.5 min-w-0">
-                                            <i className={`fas ${isShiftOpen ? 'fa-clock text-emerald-400' : 'fa-play-circle text-amber-400'} w-4 text-center`}></i>
-                                            <span className="truncate">{isShiftOpen ? 'Shift Management' : 'Open Shift'}</span>
+                                            <i className={`fas ${isShiftOpen ? 'fa-clock text-emerald-400' : isBlockedByOtherShift ? 'fa-user-lock text-rose-400' : 'fa-play-circle text-amber-400'} w-4 text-center`}></i>
+                                            <span className="truncate">
+                                                {isShiftOpen
+                                                    ? 'Shift Management'
+                                                    : isBlockedByOtherShift
+                                                        ? (canOverrideShift ? 'Shift Override (Close)' : 'Shift Locked')
+                                                        : 'Open Shift'}
+                                            </span>
                                         </span>
                                         <span className={`px-1.5 py-0.5 rounded text-[9px] font-black uppercase shrink-0 ${
                                             isShiftOpen
                                                 ? 'bg-emerald-500/20 text-emerald-300'
-                                                : 'bg-amber-500 text-slate-950'
+                                                : isBlockedByOtherShift
+                                                    ? 'bg-rose-500/25 text-rose-200'
+                                                    : 'bg-amber-500 text-slate-950'
                                         }`}>
-                                            {isShiftOpen ? 'OPEN' : 'CLOSED'}
+                                            {isShiftOpen ? 'OPEN' : isBlockedByOtherShift ? (canOverrideShift ? 'OVERRIDE' : 'LOCKED') : 'CLOSED'}
                                         </span>
                                     </button>
 
@@ -5696,6 +5881,8 @@
                 const batch = db.batch();
                 const nowIso = new Date().toISOString();
                 const performedBy = userProfile?.name || 'Unknown';
+                const performedByUid = userProfile?.uid || '';
+                const verifiedShiftId = isShiftOwnedByUser(activeShift, userProfile) ? activeShift.id : '';
                 const targetShopId = sale.shopId || shopId;
                 const saleRef = db.collection('sales').doc(sale.id);
 
@@ -5710,6 +5897,8 @@
                     voidAmount: lineVoidGross,
                     voidedAt: nowIso,
                     voidedBy: performedBy,
+                    voidedByUid: performedByUid,
+                    voidedShiftId: verifiedShiftId || sale.shiftId || '',
                     voidReason: reason
                 }));
 
@@ -5734,6 +5923,8 @@
                         status: 'void',
                         voidedAt: firebase.firestore.FieldValue.serverTimestamp(),
                         voidedBy: performedBy,
+                        voidedByUid: performedByUid,
+                        voidedShiftId: verifiedShiftId || sale.shiftId || '',
                         voidReason: reason,
                         voidedItems: combinedVoidedItems
                     };
@@ -5742,6 +5933,8 @@
                         status: 'void',
                         voidedAt: nowIso,
                         voidedBy: performedBy,
+                        voidedByUid: performedByUid,
+                        voidedShiftId: verifiedShiftId || sale.shiftId || '',
                         voidReason: reason,
                         voidedItems: combinedVoidedItems
                     };
@@ -5785,6 +5978,8 @@
                         partialVoidBankAmount: prevPartialVoidBank + reverseKhqr,
                         voidedItems: combinedVoidedItems,
                         lastVoidedBy: performedBy,
+                        lastVoidedByUid: performedByUid,
+                        lastVoidedShiftId: verifiedShiftId || sale.shiftId || '',
                         lastVoidReason: reason
                     };
 
@@ -5829,6 +6024,8 @@
                         referenceNo: `${sale.receiptNo} (${isFullVoid ? 'VOID' : 'PARTIAL VOID'})`,
                         note: `Void Reason: ${reason}`,
                         performedBy,
+                        performedByUid,
+                        shiftId: verifiedShiftId || sale.shiftId || '',
                         timestamp: firebase.firestore.FieldValue.serverTimestamp()
                     });
                 });
@@ -6649,20 +6846,31 @@
     };
 
     // --- Shift Management & Cash Reconciliation Modal (100% Copycat from Main Application + Zero-Flash Mode Lock) ---
-    const ShiftManagementModal = ({ currentShift, shopId, userProfile, onClose, deviceId, todaySales = [], onShiftStateChange }) => {
+    const ShiftManagementModal = ({ currentShift, blockingShift = null, shopId, userProfile, onClose, deviceId, todaySales = [], onShiftStateChange, onBlockingShiftClosed }) => {
         const { shops, devices } = useData();
         const shopObj = useMemo(() => shops.find(s => s.id === shopId), [shops, shopId]);
         const shopName = shopObj?.name || 'Unknown Shop';
-        const currentDeviceName = currentShift?.deviceName || devices.find(d => d.id === deviceId)?.name || 'Current Terminal';
+        const currentDeviceName = currentShift?.deviceName || blockingShift?.deviceName || devices.find(d => d.id === deviceId)?.name || 'Current Terminal';
         const currentRate = Math.max(100, Number(shopObj?.khqrConfig?.exchangeRate) || 4000);
 
+        const isOwnOpenShift = isShiftOwnedByUser(currentShift, userProfile);
+        const hasOtherOpenShift = !isOwnOpenShift && !!(blockingShift && blockingShift.status === 'open');
+        const canOverrideOtherShift = canForceCloseOtherShift(userProfile);
+
         // Lock modal mode on mount so opening a shift NEVER flashes Close Shift for 1ms before unmount
-        const [modalMode] = useState(() => (currentShift && currentShift.status === 'open') ? 'close' : 'open');
-        const lockedShiftRef = useRef(currentShift && currentShift.status === 'open' ? currentShift : null);
-        if (modalMode === 'close' && currentShift && currentShift.status === 'open') {
-            lockedShiftRef.current = currentShift;
+        const [modalMode, setModalMode] = useState(() => (isOwnOpenShift ? 'close' : (hasOtherOpenShift ? 'locked' : 'open')));
+        const [isOverrideClose, setIsOverrideClose] = useState(false);
+        const lockedShiftRef = useRef(isOwnOpenShift ? currentShift : (hasOtherOpenShift ? blockingShift : null));
+        if (modalMode === 'close') {
+            if (isOverrideClose && blockingShift && blockingShift.status === 'open') {
+                lockedShiftRef.current = blockingShift;
+            } else if (!isOverrideClose && currentShift && currentShift.status === 'open') {
+                lockedShiftRef.current = currentShift;
+            }
         }
-        const activeCloseShift = modalMode === 'close' ? (currentShift || lockedShiftRef.current) : null;
+        const activeCloseShift = modalMode === 'close'
+            ? (isOverrideClose ? (blockingShift || lockedShiftRef.current) : (currentShift || lockedShiftRef.current))
+            : null;
 
         // Open Shift State
         const [startCash, setStartCash] = useState('');
@@ -6898,6 +7106,10 @@
         };
 
         const handleOpenShift = async () => {
+            if (blockingShift && blockingShift.status === 'open') {
+                setError(`Cannot open a new shift while ${blockingShift.cashierName || 'another cashier'}'s shift is still open.`);
+                return;
+            }
             if (!startCash && startCash !== '0') {
                 setError("Please enter starting cash (enter 0 if empty).");
                 return;
@@ -6958,6 +7170,17 @@
                 return;
             }
 
+            const isClosingOwnShift = isShiftOwnedByUser(activeCloseShift, userProfile);
+            if (!isClosingOwnShift && !canForceCloseOtherShift(userProfile)) {
+                setError("Unauthorized: Only the shift owner or an Admin / Shop Manager can close this shift.");
+                return;
+            }
+
+            if (!isClosingOwnShift && !note.trim()) {
+                setError("Please enter a Manager / Admin override reason in the note field before force-closing another cashier's shift.");
+                return;
+            }
+
             if (reconciliation.enteredFloat !== reconciliation.expectedFloat) {
                 setError(`Closing floating cash (៛${khrFormatter.format(reconciliation.enteredFloat)}) must match starting float (៛${khrFormatter.format(reconciliation.expectedFloat)}).`);
                 return;
@@ -6986,6 +7209,13 @@
                     difference: reconciliation.totalVariance,
                     status: 'closed',
                     closedBy: userProfile?.name || 'Staff',
+                    closedByUid: userProfile?.uid || '',
+                    ...(!isClosingOwnShift ? {
+                        isManagerOverride: true,
+                        overrideByUid: userProfile?.uid || '',
+                        overrideByName: userProfile?.name || 'Manager',
+                        overrideByRole: userProfile?.role || ''
+                    } : {}),
                     totalSales: reconciliation.rawSysGrandTotal,
                     totalCashSales: reconciliation.rawExpectedCashTotal,
                     totalKHQRSales: reconciliation.rawExpectedBankTotal,
@@ -7030,7 +7260,11 @@
                     stats: shiftSalesStats
                 });
 
-                if (typeof onShiftStateChange === 'function') {
+                if (!isClosingOwnShift) {
+                    if (typeof onBlockingShiftClosed === 'function') {
+                        onBlockingShiftClosed();
+                    }
+                } else if (typeof onShiftStateChange === 'function') {
                     onShiftStateChange(null);
                 }
             } catch (err) {
@@ -7091,6 +7325,88 @@
                                 Done
                             </button>
                         </div>
+                    </ModalFooter>
+                </Modal>
+            );
+        }
+
+        // 1B. SHIFT LOCKED BY ANOTHER CASHIER VIEW (With Admin / Shop Manager Override)
+        if (modalMode === 'locked' && blockingShift) {
+            const ownerOpenedAt = safeFormatDateTime(blockingShift.startTime || blockingShift.openedAtClientIso || blockingShift.createdAt, 'Unknown');
+            return (
+                <Modal show={true} onClose={onClose} maxWidth="max-w-md">
+                    <ModalHeader title="Shift Locked — Active Cashier Session" onClose={onClose} />
+                    <ModalBody>
+                        <div className="space-y-4">
+                            <div className="flex items-start gap-3 p-3.5 rounded-xl bg-rose-500/15 border border-rose-500/40 text-rose-200">
+                                <div className="w-10 h-10 rounded-xl bg-rose-500/20 border border-rose-500/40 text-rose-400 flex items-center justify-center shrink-0">
+                                    <i className="fas fa-user-lock text-lg"></i>
+                                </div>
+                                <div className="text-xs leading-relaxed">
+                                    <div className="font-black text-rose-300 uppercase tracking-wider mb-0.5">
+                                        Your Login, Your Shift, Your Responsibility
+                                    </div>
+                                    <p>
+                                        An active shift is currently open under <strong className="text-white">{blockingShift.cashierName || 'another cashier'}</strong>. Selling, barcode scanning, and checkout are locked for your account until that shift is closed.
+                                    </p>
+                                </div>
+                            </div>
+
+                            <div className="bg-slate-900/80 border border-slate-700 rounded-xl p-3.5 space-y-2 text-xs">
+                                <div className="flex justify-between items-center">
+                                    <span className="text-slate-400">Active Shift Owner:</span>
+                                    <span className="font-black text-white">{blockingShift.cashierName || 'Unknown Cashier'}</span>
+                                </div>
+                                <div className="flex justify-between items-center">
+                                    <span className="text-slate-400">Shift Session:</span>
+                                    <span className="font-bold text-blue-400">{blockingShift.shiftName || 'AM'} Shift</span>
+                                </div>
+                                <div className="flex justify-between items-center">
+                                    <span className="text-slate-400">Shop / Terminal:</span>
+                                    <span className="font-semibold text-slate-200">{shopName} • {blockingShift.deviceName || 'Terminal'}</span>
+                                </div>
+                                <div className="flex justify-between items-center">
+                                    <span className="text-slate-400">Opened At:</span>
+                                    <span className="font-mono text-slate-300">{ownerOpenedAt}</span>
+                                </div>
+                            </div>
+
+                            {canOverrideOtherShift ? (
+                                <div className="p-3 rounded-xl bg-amber-500/15 border border-amber-500/40 text-amber-200 text-xs flex items-start gap-2.5">
+                                    <i className="fas fa-shield-alt text-amber-400 mt-0.5 shrink-0"></i>
+                                    <span>
+                                        As <strong>{userProfile?.role}</strong>, you may perform an audited <strong>Manager Override</strong> to reconcile and close <strong>{blockingShift.cashierName || 'this cashier'}</strong>'s shift.
+                                    </span>
+                                </div>
+                            ) : (
+                                <div className="p-3 rounded-xl bg-slate-900/60 border border-slate-700 text-slate-400 text-xs flex items-start gap-2.5">
+                                    <i className="fas fa-info-circle text-sky-400 mt-0.5 shrink-0"></i>
+                                    <span>
+                                        Please ask <strong>{blockingShift.cashierName || 'the active cashier'}</strong> to sign in and close their shift, or contact an <strong>Admin / Shop Manager</strong> for an override.
+                                    </span>
+                                </div>
+                            )}
+                        </div>
+                    </ModalBody>
+                    <ModalFooter>
+                        <button type="button" onClick={onClose} className="bg-slate-700 hover:bg-slate-600 text-slate-200 font-bold py-2.5 px-5 rounded-xl text-sm transition">
+                            Close
+                        </button>
+                        {canOverrideOtherShift && (
+                            <button
+                                type="button"
+                                onClick={() => {
+                                    lockedShiftRef.current = blockingShift;
+                                    setIsOverrideClose(true);
+                                    setError('');
+                                    setModalMode('close');
+                                }}
+                                className="bg-rose-600 hover:bg-rose-500 text-white font-black py-2.5 px-5 rounded-xl text-sm flex items-center gap-2 shadow-lg shadow-rose-900/30 transition"
+                            >
+                                <i className="fas fa-user-shield"></i>
+                                <span>Manager Override: Close Shift</span>
+                            </button>
+                        )}
                     </ModalFooter>
                 </Modal>
             );
@@ -7190,11 +7506,20 @@
                 )}
 
                 <ModalHeader
-                    title={`Close Shift & Cash Reconciliation — ${activeCloseShift?.shiftName || 'AM'} Shift`}
+                    title={`${isOverrideClose ? 'Manager Override — ' : ''}Close Shift & Cash Reconciliation — ${activeCloseShift?.shiftName || 'AM'} Shift`}
                     onClose={onClose}
                 />
 
                 <ModalBody>
+                    {isOverrideClose && activeCloseShift && (
+                        <div className="mb-4 p-3 bg-amber-500/15 border border-amber-500/50 rounded-xl flex items-center gap-3 text-amber-200 text-xs sm:text-sm">
+                            <i className="fas fa-user-shield text-amber-400 text-lg shrink-0"></i>
+                            <div>
+                                <span className="font-black text-amber-300 uppercase">Manager / Admin Override Active: </span>
+                                You are reconciling and closing <strong>{activeCloseShift.cashierName || 'another cashier'}</strong>'s shift as <strong>{userProfile?.name} ({userProfile?.role})</strong>. An override reason is required below.
+                            </div>
+                        </div>
+                    )}
                     {error && (
                         <div className="mb-4 p-3 bg-rose-500/15 border border-rose-500/40 rounded-xl flex items-center gap-3 text-rose-200 text-xs sm:text-sm animate-fade-in-up">
                             <i className="fas fa-exclamation-triangle text-rose-400 text-lg shrink-0"></i>
@@ -7214,7 +7539,7 @@
                                         <i className="fas fa-desktop text-cyan-400"></i> {currentDeviceName}
                                     </span>
                                     <span className="inline-flex items-center gap-1.5 font-semibold text-slate-300">
-                                        <i className="fas fa-user-check text-blue-400"></i> {userProfile.name}
+                                        <i className="fas fa-user-check text-blue-400"></i> {activeCloseShift?.cashierName || userProfile.name}
                                     </span>
                                 </div>
                                 <div className="text-slate-400 font-mono text-[11px]">
@@ -7390,15 +7715,34 @@
                                 </div>
 
                                 {/* Step 4: Shift Closing Note */}
-                                <div className="bg-slate-900/80 border border-slate-700/80 rounded-2xl p-3.5">
+                                <div className={`bg-slate-900/80 border rounded-2xl p-3.5 ${isOverrideClose ? 'border-amber-500/50' : 'border-slate-700/80'}`}>
                                     <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">
-                                        <i className="fas fa-comment-alt text-slate-500 mr-1.5"></i>Handover / Variance Note (Optional)
+                                        <i className={`fas ${isOverrideClose ? 'fa-user-shield text-amber-400' : 'fa-comment-alt text-slate-500'} mr-1.5`}></i>
+                                        {isOverrideClose ? 'Manager / Admin Override Reason *' : 'Handover / Variance Note (Optional)'}
                                     </label>
+                                    {isOverrideClose && (
+                                        <div className="flex flex-wrap gap-1.5 mb-2">
+                                            {['Cashier forgot to close shift', 'Emergency shift handover', 'End-of-day manager close'].map(preset => (
+                                                <button
+                                                    key={preset}
+                                                    type="button"
+                                                    onClick={() => setNote(preset)}
+                                                    className={`px-2 py-1 rounded-lg text-[10px] font-bold border transition ${
+                                                        note === preset
+                                                            ? 'bg-amber-500 text-slate-950 border-amber-300'
+                                                            : 'bg-slate-800 text-amber-300 border-slate-600 hover:border-amber-400'
+                                                    }`}
+                                                >
+                                                    {preset}
+                                                </button>
+                                            ))}
+                                        </div>
+                                    )}
                                     <textarea
                                         value={note}
                                         onChange={e => setNote(e.target.value)}
                                         className="w-full bg-slate-800 text-white px-3.5 py-2 rounded-xl border border-slate-600 focus:border-blue-500 outline-none text-xs sm:text-sm resize-none"
-                                        placeholder="Add any shift handover remarks or explanation for cash/bank variance..."
+                                        placeholder={isOverrideClose ? 'Enter required override reason...' : 'Add any shift handover remarks or explanation for cash/bank variance...'}
                                         rows="2"
                                     ></textarea>
                                 </div>
@@ -7633,10 +7977,11 @@
     };
 
     // --- Bank AutoSum Modal (Live Shift ABA PayWay Feed) ---
-    const BankAutoSumModal = ({ show, onClose, currentShift, shop }) => {
+    const BankAutoSumModal = ({ show, onClose, currentShift, shop, userProfile = null }) => {
         const [payments, setPayments] = useState([]);
         const [loading, setLoading] = useState(false);
         const [refreshTick, setRefreshTick] = useState(0);
+        const isOwnedShift = isShiftOwnedByUser(currentShift, userProfile);
 
         const shopScopeMeta = useMemo(() => {
             const rawChat = String(shop?.khqrConfig?.paywayChatId || '').trim();
@@ -7651,7 +7996,7 @@
         }, [shop]);
 
         useEffect(() => {
-            if (!show || !currentShift || !shop) return;
+            if (!show || !currentShift || !shop || !isOwnedShift) return;
             let active = true;
             const ctrl = new AbortController();
             const startMs = safeToDate(currentShift.startTime || currentShift.createdAt)?.getTime() || (Date.now() - 12 * 3600 * 1000);
@@ -7714,9 +8059,9 @@
                 if (active) syncFromMemory();
             });
             return () => { active = false; ctrl.abort(); unsub(); };
-        }, [show, currentShift?.id, shop?.id, refreshTick, shopScopeMeta]);
+        }, [show, currentShift?.id, shop?.id, refreshTick, shopScopeMeta, isOwnedShift]);
 
-        if (!show || !currentShift || !shop) return null;
+        if (!show || !currentShift || !shop || !isOwnedShift) return null;
 
         const totalKHR = payments.filter(p => p.currency === 'KHR').reduce((s, p) => s + (Number(p.amount) || 0), 0);
         const totalUSD = payments.filter(p => p.currency === 'USD').reduce((s, p) => s + (Number(p.amount) || 0), 0);
@@ -7851,7 +8196,7 @@
     };
 
     // --- PIN-Protected Live Dynamic KHQR Simulator Modal for POS Terminal (100% Copycat) ---
-    const LiveDynamicKhqrSimulatorModal = ({ show, onClose, shop, systemConfig }) => {
+    const LiveDynamicKhqrSimulatorModal = ({ show, onClose, shop, systemConfig, activeShift = null, userProfile = null }) => {
         const [isUnlocked, setIsUnlocked] = useState(false);
         const [pinInput, setPinInput] = useState('');
         const [showPin, setShowPin] = useState(false);
@@ -7863,7 +8208,9 @@
         const [simAmountUSD, setSimAmountUSD] = useState('2.50');
         const [simInvoiceNo, setSimInvoiceNo] = useState('');
         const [pushedToDisplay, setPushedToDisplay] = useState(false);
+        const [qrRefreshTick, setQrRefreshTick] = useState(0);
 
+        const hasOwnOpenShift = isShiftOwnedByUser(activeShift, userProfile);
         const cfg = shop?.khqrConfig || {};
         const exchangeRate = Math.max(100, Number(cfg.exchangeRate) || 4000);
         const requiredPin = useMemo(() => {
@@ -7877,12 +8224,29 @@
                 setPinInput('');
                 setPinError('');
                 setPushedToDisplay(false);
+            } else {
+                // Force fresh EMV Tag 99 timestamp whenever simulator opens
+                setQrRefreshTick(t => t + 1);
             }
         }, [show]);
 
+        // Auto-refresh EMV Tag 99 timestamp upon unlock and every 60s while simulator is open
+        useEffect(() => {
+            if (!show || !isUnlocked) return;
+            setQrRefreshTick(t => t + 1);
+            const interval = setInterval(() => {
+                setQrRefreshTick(t => t + 1);
+            }, 60000);
+            return () => clearInterval(interval);
+        }, [show, isUnlocked]);
+
         const handleCloseModal = () => {
-            if (pushedToDisplay && shop?.id && window.SolarisPayWayVerifier) {
-                window.SolarisPayWayVerifier.broadcastCustomerDisplaySession(shop.id, { status: 'IDLE' });
+            if (pushedToDisplay && hasOwnOpenShift && shop?.id && window.SolarisPayWayVerifier) {
+                window.SolarisPayWayVerifier.broadcastCustomerDisplaySession(shop.id, {
+                    status: 'IDLE',
+                    cashierId: userProfile.uid,
+                    shiftId: activeShift.id
+                });
             }
             onClose();
         };
@@ -7945,9 +8309,10 @@
         const displayMid = extractedMeta.mid || 'N/A';
 
         const simulatedDynamicPayload = useMemo(() => {
-            if (!cfg.baseEmvPayload || !window.SolarisKHQREngine) return null;
+            if (!show || !isUnlocked || !cfg.baseEmvPayload || !window.SolarisKHQREngine) return null;
             const targetAmt = simCurrency === 'USD' ? Number(simulatedUsd) : Number(simulatedKhr);
-            const expMins = Math.max(5, Number(cfg.qrValidMinutes) || 15);
+            // Guarantee a generous 30-minute interbank Tag 99 validity window for ACLEDA / Bakong scanners
+            const expMins = Math.max(30, Number(cfg.qrValidMinutes) || 30);
             return window.SolarisKHQREngine.generateDynamicKHQR(
                 cfg.baseEmvPayload,
                 targetAmt,
@@ -7955,16 +8320,18 @@
                 simCurrency,
                 expMins
             );
-        }, [cfg.baseEmvPayload, cfg.qrValidMinutes, simCurrency, simulatedUsd, simulatedKhr, simInvoiceNo]);
+        }, [show, isUnlocked, qrRefreshTick, cfg.baseEmvPayload, cfg.qrValidMinutes, simCurrency, simulatedUsd, simulatedKhr, simInvoiceNo]);
 
         const handlePushToCustomerDisplay = () => {
-            if (!shop?.id || !window.SolarisPayWayVerifier) return;
-            const nowMs = Date.now();
-            const expMs = nowMs + Math.max(5, Number(cfg.qrValidMinutes) || 15) * 60 * 1000;
+            if (!hasOwnOpenShift || !shop?.id || !window.SolarisPayWayVerifier) return;
+            const nowMs = window.SolarisKHQREngine?.getServerNowMs?.() || Date.now();
+            const expMs = nowMs + Math.max(30, Number(cfg.qrValidMinutes) || 30) * 60 * 1000;
             window.SolarisPayWayVerifier.broadcastCustomerDisplaySession(shop.id, {
                 status: 'ACTIVE',
                 sessionId: `SIM_${simInvoiceNo}_${nowMs}`,
                 shopId: shop.id,
+                cashierId: userProfile.uid,
+                shiftId: activeShift.id,
                 shopName: shop.brandingName || shop.name || systemConfig?.appName || 'POS Terminal',
                 accountName: displayMerchantName,
                 khrAccount: cfg.khrAccount || '',
@@ -8096,9 +8463,21 @@
                                         <i className="fas fa-qrcode text-rose-400"></i>
                                         <span>Live Dynamic QR</span>
                                     </span>
-                                    <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${simulatedDynamicPayload ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40' : 'bg-amber-500/20 text-amber-300 border border-amber-500/40'}`}>
-                                        {simulatedDynamicPayload ? `Dynamic ${simCurrency} Active` : 'Static / Awaiting QR'}
-                                    </span>
+                                    <div className="flex items-center gap-1.5">
+                                        <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${simulatedDynamicPayload ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40' : 'bg-amber-500/20 text-amber-300 border border-amber-500/40'}`}>
+                                            {simulatedDynamicPayload ? `Dynamic ${simCurrency} Active` : 'Static / Awaiting QR'}
+                                        </span>
+                                        {simulatedDynamicPayload && (
+                                            <button
+                                                type="button"
+                                                onClick={() => setQrRefreshTick(t => t + 1)}
+                                                className="w-6 h-6 rounded-full bg-slate-800 hover:bg-emerald-600 text-slate-300 hover:text-white border border-slate-600 flex items-center justify-center transition"
+                                                title="Refresh Dynamic KHQR Timestamp (Tag 99)"
+                                            >
+                                                <i className="fas fa-sync-alt text-[9px]"></i>
+                                            </button>
+                                        )}
+                                    </div>
                                 </div>
 
                                 <div className="w-full max-w-[300px] rounded-[22px] overflow-hidden shadow-2xl bg-[#004459] p-[7px] relative select-none border border-[#003647]">
@@ -8332,11 +8711,16 @@
                                 <div className="pt-2 border-t border-slate-700/80 space-y-2">
                                     <button
                                         type="button"
+                                        disabled={!hasOwnOpenShift}
                                         onClick={handlePushToCustomerDisplay}
-                                        className="w-full py-2.5 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-bold text-xs shadow-lg shadow-indigo-900/30 flex items-center justify-center gap-2 transition active:scale-95"
+                                        className="w-full py-2.5 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:bg-slate-700 disabled:text-slate-400 disabled:cursor-not-allowed text-white font-bold text-xs shadow-lg shadow-indigo-900/30 flex items-center justify-center gap-2 transition active:scale-95"
                                     >
-                                        <i className="fas fa-tv"></i>
-                                        <span>{pushedToDisplay ? 'Updated on Customer Display!' : 'Push QR to Customer Display'}</span>
+                                        <i className={`fas ${hasOwnOpenShift ? 'fa-tv' : 'fa-lock'}`}></i>
+                                        <span>
+                                            {!hasOwnOpenShift
+                                                ? 'Open Your Shift to Push QR'
+                                                : (pushedToDisplay ? 'Updated on Customer Display!' : 'Push QR to Customer Display')}
+                                        </span>
                                     </button>
                                     <button
                                         type="button"
@@ -8391,8 +8775,9 @@
         const refBill = (billNumber || `POS${Date.now().toString().slice(-6)}`).slice(0, 20);
         const tag62 = formatTag('62', formatTag('01', refBill));
 
-        const nowMs = Date.now();
-        const expMs = nowMs + 10 * 60 * 1000;
+        const serverNow = window.SolarisKHQREngine?.getServerNowMs?.() || Date.now();
+        const nowMs = serverNow - 15000;
+        const expMs = serverNow + 15 * 60 * 1000;
         const tag99 = formatTag('99', formatTag('00', String(nowMs)) + formatTag('01', String(expMs)));
 
         const payloadWithoutCRC = `${tag00}${tag01}${tag29}${tag52}${tag53}${tag54}${tag58}${tag59}${tag60}${tag62}${tag99}6304`;
@@ -8499,8 +8884,8 @@
             </div>
         );
     };
-
-    const PaymentModal = ({ total, cart = [], products = [], loyaltyRule = null, customer, shop, systemConfig, todaySales = [], onConfirm, onCancel, isProcessing }) => {
+    const PaymentModal = ({ total, cart = [], products = [], loyaltyRule = null, customer, shop, systemConfig, todaySales = [], activeShift = null, userProfile = null, onConfirm, onCancel, isProcessing }) => {
+        const hasOwnOpenShift = isShiftOwnedByUser(activeShift, userProfile);
         const [method, setMethod] = useState('Cash');
         const [tenderedKHR, setTenderedKHR] = useState('');
         const [tenderedUSD, setTenderedUSD] = useState('');
@@ -8577,6 +8962,12 @@
             let active = true;
             if (shop?.khqrConfig) {
                 setFreshKhqrConfig(shop.khqrConfig);
+                if (shop.khqrConfig.paywayChatId) {
+                    window.SolarisKHQREngine?.allowChatId?.(shop.khqrConfig.paywayChatId, shop.khqrConfig.bypassFirebaseDb !== false);
+                }
+                if (shop.khqrConfig.renderListenerUrl) {
+                    window.SolarisRenderBridge?.setBaseUrl?.(shop.khqrConfig.renderListenerUrl, true);
+                }
                 if (Number(shop.khqrConfig.exchangeRate) >= 100) {
                     setExchangeRate(Number(shop.khqrConfig.exchangeRate));
                 }
@@ -8584,8 +8975,17 @@
             if (shop?.id && window.SolarisKHQREngine?.getStaffPaywaySecrets) {
                 window.SolarisKHQREngine.getStaffPaywaySecrets(shop.id).then(sec => {
                     if (!active) return;
+                    if (sec?.paywayChatId) {
+                        window.SolarisKHQREngine?.allowChatId?.(sec.paywayChatId, sec.bypassFirebaseDb !== false);
+                    }
                     if (sec?.khqrConfigBackup) {
                         const backup = sec.khqrConfigBackup;
+                        if (backup.paywayChatId) {
+                            window.SolarisKHQREngine?.allowChatId?.(backup.paywayChatId, backup.bypassFirebaseDb !== false);
+                        }
+                        if (backup.renderListenerUrl) {
+                            window.SolarisRenderBridge?.setBaseUrl?.(backup.renderListenerUrl, true);
+                        }
                         setFreshKhqrConfig(prev => ({ ...backup, ...(prev || {}) }));
                         if (Number(backup.exchangeRate) >= 100 && !shop?.khqrConfig?.exchangeRate) {
                             setExchangeRate(Number(backup.exchangeRate));
@@ -8875,7 +9275,7 @@
 
         const dynamicKhqrPayload = useMemo(() => {
             const targetAmt = khqrCurrency === 'USD' ? Number(usdEquivalent) : Number(khqrDueKhr || 0);
-            const expMins = Math.max(2, Number(cfg?.qrValidMinutes) || 15);
+            const expMins = Math.max(15, Number(cfg?.qrValidMinutes) || 15);
             if (cfg?.baseEmvPayload && window.SolarisKHQREngine) {
                 const generated = window.SolarisKHQREngine.generateDynamicKHQR(
                     cfg.baseEmvPayload,
@@ -8953,22 +9353,33 @@
                 setShowEnlargedQrModal(false);
                 return;
             }
+            // Refresh QR expiry window when entering KHQR / Split mode so the timer never starts expired
+            setKhqrExpiresAt(prev => {
+                const minTarget = Date.now() + Math.max(60000, validDurationSec * 1000);
+                return prev < Date.now() + 60000 ? minTarget : prev;
+            });
+        }, [isKhqrLiveActive, validDurationSec]);
+
+        useEffect(() => {
+            if (!isKhqrLiveActive) return;
             const tick = () => setRemainingValidSec(Math.max(0, Math.ceil((khqrExpiresAt - Date.now()) / 1000)));
             tick();
-            const timerId = setInterval(tick, 1000);
-            return () => clearInterval(timerId);
+            const timer = setInterval(tick, 1000);
+            return () => clearInterval(timer);
         }, [isKhqrLiveActive, khqrExpiresAt]);
 
         const handleExtendValidTimer = () => {
-            const newExp = Date.now() + 120 * 1000;
-            setKhqrExpiresAt(newExp);
+            setKhqrExpiresAt(Date.now() + 120000);
             setRemainingValidSec(120);
-            triggerToast("Extended KHQR valid window by +2 minutes!");
         };
 
-        // Register KHQR Intent & Broadcast to Customer-Facing Display
+        // Register KHQR Intent & Broadcast to Customer-Facing Display (Strictly Shift Owner Only)
         useEffect(() => {
             if (!effectiveShop?.id || !window.SolarisPayWayVerifier) return;
+            if (!hasOwnOpenShift) {
+                window.SolarisPayWayVerifier.unregisterKhqrIntent(billRef);
+                return;
+            }
             const displayItems = (cart || []).map(item => ({
                 productId: item.productId,
                 code: item.code || '',
@@ -8993,6 +9404,8 @@
             if (isKhqrLiveActive) {
                 window.SolarisPayWayVerifier.registerKhqrIntent(billRef, {
                     shopId: effectiveShop?.id || '',
+                    cashierId: userProfile.uid,
+                    shiftId: activeShift.id,
                     tempInvoiceNo: billRef,
                     expectedKhr: Number(khqrDueKhr || 0),
                     expectedUsd: Number(usdEquivalent),
@@ -9005,6 +9418,8 @@
                     status: 'ACTIVE',
                     sessionId: `${billRef}_${khqrInitiatedAt}`,
                     shopId: effectiveShop.id,
+                    cashierId: userProfile.uid,
+                    shiftId: activeShift.id,
                     shopName: effectiveShop.brandingName || effectiveShop.name || 'POS Terminal',
                     accountName,
                     khrAccount,
@@ -9040,6 +9455,8 @@
                     status: 'CART',
                     checkoutStage: isSplitMethod ? 'SPLIT_PAYMENT' : 'CASH_PAYMENT',
                     shopId: effectiveShop.id,
+                    cashierId: userProfile.uid,
+                    shiftId: activeShift.id,
                     shopName: effectiveShop.brandingName || effectiveShop.name || 'POS Terminal',
                     exchangeRate: validRate,
                     items: displayItems,
@@ -9063,6 +9480,7 @@
 
             return () => window.SolarisPayWayVerifier.unregisterKhqrIntent(billRef);
         }, [
+            hasOwnOpenShift, activeShift?.id, userProfile?.uid,
             method, isKhqrLiveActive, isSplitMethod, splitCashAmount, khqrDueKhr, billRef, effectiveShop?.id, effectiveShop?.brandingName, effectiveShop?.name,
             cart, total, effectiveGrossTotal, totalDiscount, parsedManualDiscountPct, parsedRedemption,
             voidCreditApplied, linkedVoidCredit?.receiptNo,
@@ -9072,9 +9490,9 @@
         ]);
 
         const checkCandidateAbaMatch = (parsedAba) => {
+            if (!isShiftOwnedByUser(activeShift, userProfile)) return false;
             if (!parsedAba || !parsedAba.isValid || !parsedAba.trxId || !window.SolarisPayWayVerifier) return false;
             if (!isKhqrLiveActive) return false;
-            if (remainingValidSec <= 0 && !apvRefInput.trim()) return false;
             const trxId = String(parsedAba.trxId).trim();
             if (window.SolarisPayWayVerifier.processedTrxIdsMemory.has(trxId)) return false;
 
@@ -9087,6 +9505,7 @@
                 totalAmount: Number(khqrDueKhr || 0),
                 khqrExpectedKhr: Number(khqrDueKhr || 0),
                 khqrExpectedUsd: Number(usdEquivalent),
+                exchangeRate: validRate,
                 khqrCustomerRef: apvRefInput.trim(),
                 khqrInitiatedAt: khqrInitiatedAt,
                 khqrExpiresAt: khqrExpiresAt
@@ -9096,10 +9515,13 @@
 
         const handleAutoVerifiedMatch = (parsedAba, forceConfirm = false) => {
             if (hasAutoConfirmedRef.current) return;
+            if (!isShiftOwnedByUser(activeShift, userProfile)) return;
             if (isBelowVoidCredit) return;
             if (isSplitMethod && !isSplitReady) return;
             if (!forceConfirm && (!apvRefInput || apvRefInput.trim().length < 3)) {
-                const hasCollision = window.SolarisPayWayVerifier.hasSimultaneousAmountCollision(khqrDueKhr, billRef, effectiveShop?.id || '');
+                const hasCollision = typeof window.SolarisPayWayVerifier?.hasSimultaneousAmountCollision === 'function'
+                    ? window.SolarisPayWayVerifier.hasSimultaneousAmountCollision(khqrDueKhr, billRef, effectiveShop?.id || '')
+                    : false;
                 if (hasCollision) {
                     setCollisionCandidateAba(parsedAba);
                     playVerifiedChime();
@@ -9128,11 +9550,11 @@
                 }, 420);
             }
 
-            triggerToast(isSplitMethod ? "Split Bank KHQR Verified! Completing Sale..." : "Payment Verified! Completing Sale...");
-
-            if (effectiveShop?.id) {
+            if (effectiveShop?.id && hasOwnOpenShift) {
                 window.SolarisPayWayVerifier.broadcastCustomerDisplaySession(effectiveShop.id, {
                     status: 'PAID',
+                    cashierId: userProfile.uid,
+                    shiftId: activeShift.id,
                     invoiceNo: billRef,
                     amountKhr: Number(netTotal || 0),
                     amountUsd: Number((netTotal / validRate).toFixed(2)),
@@ -9179,6 +9601,7 @@
         };
 
         const checkLivePaymentNow = async (includeClipboard = false) => {
+            if (!isShiftOwnedByUser(activeShift, userProfile)) return;
             if (!isKhqrLiveActive || hasAutoConfirmedRef.current || isProcessing || !isMountedRef.current) return;
             if (isPollingInFlightRef.current && !includeClipboard) return;
             isPollingInFlightRef.current = true;
@@ -9288,14 +9711,11 @@
         const checkMatchRef = useRef(checkCandidateAbaMatch);
         const handleMatchRef = useRef(handleAutoVerifiedMatch);
         const checkLiveNowRef = useRef(checkLivePaymentNow);
+        checkMatchRef.current = checkCandidateAbaMatch;
+        handleMatchRef.current = handleAutoVerifiedMatch;
+        checkLiveNowRef.current = checkLivePaymentNow;
         useEffect(() => {
-            checkMatchRef.current = checkCandidateAbaMatch;
-            handleMatchRef.current = handleAutoVerifiedMatch;
-            checkLiveNowRef.current = checkLivePaymentNow;
-        });
-
-        useEffect(() => {
-            if (!isKhqrLiveActive || !isPaywayAutoVerifyEnabled || hasAutoConfirmedRef.current || !window.SolarisPayWayVerifier) return;
+            if (!hasOwnOpenShift || !isKhqrLiveActive || !isPaywayAutoVerifyEnabled || hasAutoConfirmedRef.current || !window.SolarisPayWayVerifier) return;
             const entries = Array.from(window.SolarisPayWayVerifier.inMemoryAbaPayments.values())
                 .filter(e => !e.claimedByOrderId && e.parsedAba?.isValid)
                 .sort((a, b) => (Number(b.date) || 0) - (Number(a.date) || 0));
@@ -9305,10 +9725,10 @@
                     return;
                 }
             }
-        }, [isKhqrLiveActive, isPaywayAutoVerifyEnabled, khqrDueKhr, khqrCurrency, apvRefInput]);
+        }, [hasOwnOpenShift, isKhqrLiveActive, isPaywayAutoVerifyEnabled, khqrDueKhr, khqrCurrency, apvRefInput]);
 
         useEffect(() => {
-            if (!isKhqrLiveActive || !isPaywayAutoVerifyEnabled || !window.SolarisPayWayVerifier) return;
+            if (!hasOwnOpenShift || !isKhqrLiveActive || !isPaywayAutoVerifyEnabled || !window.SolarisPayWayVerifier) return;
             const targetChatId = (cfg?.paywayChatId || '').trim();
             checkLiveNowRef.current(false);
 
@@ -9341,19 +9761,27 @@
                 clearInterval(pollInterval);
                 unsubShared();
             };
-        }, [isKhqrLiveActive, isPaywayAutoVerifyEnabled, effectiveShop?.id, cfg?.paywayChatId]);
+        }, [hasOwnOpenShift, isKhqrLiveActive, isPaywayAutoVerifyEnabled, effectiveShop?.id, cfg?.paywayChatId]);
 
         useEffect(() => {
-            if (!isKhqrLiveActive || !effectiveShop?.id) return;
+            if (!hasOwnOpenShift || !isKhqrLiveActive || !effectiveShop?.id || !activeShift?.id || !userProfile?.uid) return;
             const unsubDisplay = db.collection('system_settings').doc(`khqr_display_${effectiveShop.id}`).onSnapshot((snap) => {
                 if (!snap.exists || hasAutoConfirmedRef.current) return;
+                if (!isShiftOwnedByUser(activeShift, userProfile)) return;
                 const d = snap.data();
-                if (d && d.status === 'PAID' && d.invoiceNo === billRef && d.verifiedAbaPayload) {
+                if (
+                    d &&
+                    d.status === 'PAID' &&
+                    d.invoiceNo === billRef &&
+                    String(d.cashierId || '') === String(userProfile.uid) &&
+                    String(d.shiftId || '') === String(activeShift.id) &&
+                    d.verifiedAbaPayload
+                ) {
                     handleMatchRef.current(d.verifiedAbaPayload, true);
                 }
             }, () => {});
             return () => unsubDisplay();
-        }, [isKhqrLiveActive, effectiveShop?.id, billRef]);
+        }, [hasOwnOpenShift, isKhqrLiveActive, effectiveShop?.id, activeShift?.id, activeShift?.status, activeShift?.cashierId, userProfile?.uid, billRef]);
 
         const smartChange = useMemo(() => {
             if (change <= 0) {
@@ -10608,7 +11036,7 @@
     // ========================================================================
     // 10. STANDALONE POS TERMINAL WORKSPACE
     // ========================================================================
-    const POSTerminal = ({ userProfile, activeShopId, setActiveShopId, activeShift, setActiveShift, isVirtualKeyboardEnabled, setIsVirtualKeyboardEnabled, toggleVirtualKeyboardRef, showShiftModal, setShowShiftModal, showHistoryModal, setShowHistoryModal, showDailyReportModal, setShowDailyReportModal, showBankAutoSumModal, setShowBankAutoSumModal, showKhqrSimulatorModal, setShowKhqrSimulatorModal, skipReceiptModal = false }) => {
+    const POSTerminal = ({ userProfile, activeShopId, setActiveShopId, activeShift, setActiveShift, blockingShift = null, setBlockingShift, isVirtualKeyboardEnabled, setIsVirtualKeyboardEnabled, showShiftModal, setShowShiftModal, showHistoryModal, setShowHistoryModal, showDailyReportModal, setShowDailyReportModal, showBankAutoSumModal, setShowBankAutoSumModal, showKhqrSimulatorModal, setShowKhqrSimulatorModal, skipReceiptModal = false }) => {
         const { products, vendors, shops, devices, customers, loyaltyRules, systemConfig, currentDeviceId } = useData();
         const [searchTerm, setSearchTerm] = useState('');
         const [selectedCategory, setSelectedCategory] = useState('All');
@@ -10657,6 +11085,9 @@
         const isTogglingKeyboardRef = useRef(false);
         const refocusTimerRef = useRef(null);
         const canViewDailySalesSummary = canAccessDailySalesSummary(userProfile);
+        const hasOwnOpenShift = isShiftOwnedByUser(activeShift, userProfile);
+        const isBlockedByOtherShift = !hasOwnOpenShift && !!(blockingShift && blockingShift.status === 'open');
+        const canOverrideOtherShift = canForceCloseOtherShift(userProfile);
 
         useEffect(() => {
             isVirtualKeyboardEnabledRef.current = Boolean(isVirtualKeyboardEnabled);
@@ -10692,31 +11123,28 @@
             showShiftModal ||
             showHistoryModal ||
             (showDailyReportModal && canViewDailySalesSummary) ||
-            (showBankAutoSumModal && !!activeShift) ||
+            (showBankAutoSumModal && hasOwnOpenShift) ||
             showKhqrSimulatorModal ||
             showQuickGroupModal
         );
 
-        // Guard Bank AutoSum opening when no active shift is open to prevent silent isAnyModalOpen trap
+        // Guard Bank AutoSum opening when current user does not own an active shift
         useEffect(() => {
-            if (showBankAutoSumModal && (!activeShift || activeShift.status !== 'open')) {
+            if (showBankAutoSumModal && !hasOwnOpenShift) {
                 setShowBankAutoSumModal(false);
                 setModalMsg({
                     show: true,
-                    title: 'Shift Required',
-                    message: 'Please open a shift first before viewing Bank AutoSum.',
+                    title: isBlockedByOtherShift ? 'Shift Locked' : 'Shift Required',
+                    message: isBlockedByOtherShift
+                        ? `Bank AutoSum is locked while ${blockingShift?.cashierName || 'another cashier'}'s shift is open.`
+                        : 'Please open your own shift first before viewing Bank AutoSum.',
                     isError: true
                 });
             }
-        }, [showBankAutoSumModal, activeShift, setShowBankAutoSumModal]);
+        }, [showBankAutoSumModal, hasOwnOpenShift, isBlockedByOtherShift, blockingShift?.cashierName, setShowBankAutoSumModal]);
 
         const isAnyModalOpenRef = useRef(isAnyModalOpen);
-        useEffect(() => {
-            isAnyModalOpenRef.current = isAnyModalOpen;
-            if (isAnyModalOpen && isVirtualKeyboardEnabledRef.current) {
-                syncVirtualKeyboardState(false);
-            }
-        }, [isAnyModalOpen, syncVirtualKeyboardState]);
+        isAnyModalOpenRef.current = isAnyModalOpen;
 
         const cancelPendingRefocus = useCallback(() => {
             if (refocusTimerRef.current) {
@@ -10805,17 +11233,6 @@
                 isTogglingKeyboardRef.current = false;
             });
         }, [cancelPendingRefocus, setIsVirtualKeyboardEnabled, activeMobileTab]);
-
-        useEffect(() => {
-            if (toggleVirtualKeyboardRef) {
-                toggleVirtualKeyboardRef.current = handleToggleVirtualKeyboard;
-            }
-            return () => {
-                if (toggleVirtualKeyboardRef && toggleVirtualKeyboardRef.current === handleToggleVirtualKeyboard) {
-                    toggleVirtualKeyboardRef.current = null;
-                }
-            };
-        }, [toggleVirtualKeyboardRef, handleToggleVirtualKeyboard]);
 
         useEffect(() => () => cancelPendingRefocus(), [cancelPendingRefocus]);
 
@@ -11102,13 +11519,15 @@
             return loyaltyRate > 0 ? Math.floor(cartTotal * (loyaltyRate / 100)) : 0;
         }, [selectedCustomerId, cartTotal, activeLoyaltyRule, loyaltyRate]);
 
-        // 0ms Pre-Paint Synchronous Broadcast of Live Cart to Customer Display (`POS-KHRQ.html`)
+        // 0ms Pre-Paint Synchronous Broadcast of Live Cart to Customer Display (`POS-KHRQ.html`) — Strictly Shift Owner Only
         React.useLayoutEffect(() => {
-            if (!activeShop?.id || showPaymentModal || completedReceipt || thankYouModalData || showKhqrSimulatorModal) return;
+            if (!hasOwnOpenShift || !activeShop?.id || showPaymentModal || completedReceipt || thankYouModalData || showKhqrSimulatorModal) return;
             if (cart.length === 0) {
                 window.SolarisPayWayVerifier.broadcastCustomerDisplaySession(activeShop.id, {
                     status: 'IDLE',
                     shopId: activeShop.id,
+                    cashierId: userProfile.uid,
+                    shiftId: activeShift.id,
                     shopName: activeShop.brandingName || activeShop.name || systemConfig?.appName || 'POS Terminal',
                     exchangeRate,
                     items: [],
@@ -11137,6 +11556,8 @@
                 window.SolarisPayWayVerifier.broadcastCustomerDisplaySession(activeShop.id, {
                     status: 'CART',
                     shopId: activeShop.id,
+                    cashierId: userProfile.uid,
+                    shiftId: activeShift.id,
                     shopName: activeShop.brandingName || activeShop.name || systemConfig?.appName || 'POS Terminal',
                     deviceId: currentDeviceId || '',
                     deviceName: currentDevice?.name || 'Counter Terminal',
@@ -11158,6 +11579,7 @@
                 });
             }
         }, [
+            hasOwnOpenShift, activeShift?.id, userProfile?.uid,
             activeShop?.id, activeShop?.brandingName, activeShop?.name, systemConfig?.appName,
             showPaymentModal, completedReceipt, thankYouModalData, showKhqrSimulatorModal,
             cart, cartItemCount, cartTotal, exchangeRate,
@@ -11172,6 +11594,7 @@
             const totalAmount = targetItems.reduce((sum, i) => sum + ((Number(i.price) || 0) * (Number(i.quantity) || 1)), 0);
             const logRef = db.collection('clearedCarts').doc();
             const nowIso = new Date().toISOString();
+            const verifiedOwnedShift = isShiftOwnedByUser(activeShift, userProfile) ? activeShift : null;
             const statusLabel = actionType === 'delete_item'
                 ? 'Delete Item'
                 : (actionType === 'delete_recall' || actionType === 'delete_saved_bill')
@@ -11188,7 +11611,8 @@
                 cashierName: userProfile?.name || 'Cashier',
                 deviceId: currentDevice?.id || '',
                 deviceName: currentDevice?.name || 'POS-01',
-                shiftId: activeShift?.id || '',
+                shiftId: verifiedOwnedShift?.id || '',
+                shiftName: verifiedOwnedShift?.shiftName || '',
                 ...extraMeta,
                 items: targetItems.map(i => ({
                     productId: i.productId || '',
@@ -11209,8 +11633,29 @@
             }).catch(() => {});
         }, [activeShop, userProfile, currentDevice, activeShift]);
 
+        const showScanToast = useCallback((message, type = 'info') => {
+            setScanFeedback({ message, type });
+            if (scanFeedbackTimerRef.current) {
+                clearTimeout(scanFeedbackTimerRef.current);
+            }
+            scanFeedbackTimerRef.current = setTimeout(() => {
+                scanFeedbackTimerRef.current = null;
+                setScanFeedback(null);
+            }, 3000);
+        }, []);
+
+        useEffect(() => () => {
+            if (scanFeedbackTimerRef.current) {
+                clearTimeout(scanFeedbackTimerRef.current);
+                scanFeedbackTimerRef.current = null;
+            }
+        }, []);
+
         const addToCart = useCallback((product) => {
-            if (!activeShift || activeShift.status !== 'open') {
+            if (!hasOwnOpenShift) {
+                if (isBlockedByOtherShift) {
+                    showScanToast(`Selling locked — Shift is owned by ${blockingShift?.cashierName || 'another cashier'}.`, 'error');
+                }
                 setShowShiftModal(true);
                 return;
             }
@@ -11234,7 +11679,7 @@
                 }];
             });
             refocusSearchInput();
-        }, [activeShift, setShowShiftModal, activeShop?.id, refocusSearchInput]);
+        }, [hasOwnOpenShift, isBlockedByOtherShift, blockingShift?.cashierName, showScanToast, setShowShiftModal, activeShop?.id, refocusSearchInput]);
 
         const handleApplyLineItemEdit = (productId, updates) => {
             setCart(prev => prev.map(item => {
@@ -11287,14 +11732,17 @@
             setIsProcessing(true);
             try {
                 const referenceName = note || (selectedCustomerObj ? selectedCustomerObj.name : 'Walk-in Customer');
+                const verifiedShiftId = isShiftOwnedByUser(activeShift, userProfile) ? activeShift.id : '';
                 await db.collection('heldTickets').add({
                     shopId: activeShop.id,
+                    shiftId: verifiedShiftId,
                     items: cart,
                     customerId: selectedCustomerId,
                     customerName: selectedCustomerObj ? selectedCustomerObj.name : 'Walk-in Customer',
                     referenceNote: referenceName,
                     totalAmount: cartTotal,
                     savedBy: userProfile?.name || 'Cashier',
+                    savedByUid: userProfile?.uid || '',
                     savedAt: firebase.firestore.FieldValue.serverTimestamp()
                 });
                 setCart([]);
@@ -11346,27 +11794,22 @@
             refocusSearchInput();
         };
 
-        const showScanToast = useCallback((message, type = 'info') => {
-            setScanFeedback({ message, type });
-            if (scanFeedbackTimerRef.current) {
-                clearTimeout(scanFeedbackTimerRef.current);
-            }
-            scanFeedbackTimerRef.current = setTimeout(() => {
-                scanFeedbackTimerRef.current = null;
-                setScanFeedback(null);
-            }, 3000);
-        }, []);
-
-        useEffect(() => () => {
-            if (scanFeedbackTimerRef.current) {
-                clearTimeout(scanFeedbackTimerRef.current);
-                scanFeedbackTimerRef.current = null;
-            }
-        }, []);
-
         const submitBarcodeOrSearch = useCallback((rawInput) => {
             const rawVal = String(rawInput ?? '').trim();
             if (!rawVal) return false;
+
+            if (!hasOwnOpenShift) {
+                scannerBufferRef.current = '';
+                setSearchTerm('');
+                showScanToast(
+                    isBlockedByOtherShift
+                        ? `Scan blocked — Active shift belongs to ${blockingShift?.cashierName || 'another cashier'}.`
+                        : 'Please open your own shift before scanning items.',
+                    'error'
+                );
+                setShowShiftModal(true);
+                return false;
+            }
 
             const qLow = rawVal.toLowerCase();
             const qCompact = qLow.replace(/[\s\-]/g, '');
@@ -11391,7 +11834,7 @@
                 setSearchTerm('');
                 return false;
             }
-        }, [barcodeIndex, filteredProducts, addToCart, showScanToast]);
+        }, [hasOwnOpenShift, isBlockedByOtherShift, blockingShift?.cashierName, setShowShiftModal, barcodeIndex, filteredProducts, addToCart, showScanToast]);
 
         const handleSearchKeyDown = (e) => {
             if (e.key !== 'Enter') return;
@@ -11456,13 +11899,15 @@
 
         const handleProcessSale = async (paymentDetails) => {
             if (!activeShop) return;
-            if (!activeShift || activeShift.status !== 'open') {
+            if (!hasOwnOpenShift) {
                 setShowPaymentModal(false);
                 setShowShiftModal(true);
                 setModalMsg({
                     show: true,
-                    title: 'Shift Required',
-                    message: 'Please open a shift first before processing sales.',
+                    title: isBlockedByOtherShift ? 'Shift Locked' : 'Shift Required',
+                    message: isBlockedByOtherShift
+                        ? `Selling is locked. The active shift belongs to ${blockingShift?.cashierName || 'another cashier'}.`
+                        : 'Please open your own shift first before processing sales.',
                     isError: true
                 });
                 return;
@@ -11622,6 +12067,8 @@
                 }
                 window.SolarisPayWayVerifier.broadcastCustomerDisplaySession(activeShop.id, {
                     status: 'PAID',
+                    cashierId: userProfile.uid,
+                    shiftId: activeShift.id,
                     shopName: activeShop.brandingName || activeShop.name,
                     invoiceNo: receiptNo,
                     amountKhr: finalGrandTotal,
@@ -11638,7 +12085,7 @@
                 });
 
                 // 2. Update Local Shift Totals immediately (Accurately splits Cash vs. Bank KHQR)
-                if (activeShift) {
+                if (activeShift && isShiftOwnedByUser(activeShift, userProfile)) {
                     const nextShift = {
                         ...activeShift,
                         totalSales: (Number(activeShift.totalSales) || 0) + finalGrandTotal,
@@ -11647,82 +12094,11 @@
                         transactionCount: (Number(activeShift.transactionCount) || 0) + 1
                     };
                     setActiveShift(nextShift);
-                    try {
-                        localStorage.setItem(`solaris_active_shift_${activeShop.id}`, JSON.stringify(nextShift));
-                    } catch (e) {}
-                }
-
-                const saleFirestoreDoc = {
-                    ...saleObj,
-                    timestamp: firebase.firestore.FieldValue.serverTimestamp(),
-                    createdAt: firebase.firestore.FieldValue.serverTimestamp()
-                };
-
-                // Priority 1: Critical 1-4 doc batch (Sale + Linked Void Lock + Shift + Customer) commits to Firebase in <200ms
-                const commitCriticalBatch = () => {
-                    const primaryBatch = db.batch();
-                    primaryBatch.set(saleRef, saleFirestoreDoc, { merge: true });
-                    if (linkedVoidCredit?.saleId) {
-                        primaryBatch.set(db.collection('sales').doc(linkedVoidCredit.saleId), {
-                            voidCreditRedeemed: true,
-                            voidCreditRedeemedAmount: voidCreditApplied,
-                            voidCreditRedeemedAt: firebase.firestore.FieldValue.serverTimestamp(),
-                            voidCreditRedeemedBy: userProfile.name || 'Cashier',
-                            linkedReplacementSaleId: saleRef.id,
-                            linkedReplacementReceiptNo: receiptNo
-                        }, { merge: true });
-                    }
-                    if (selectedCustomerObj?.id) {
-                        const custUpdate = {
-                            visitCount: firebase.firestore.FieldValue.increment(1),
-                            totalSpent: firebase.firestore.FieldValue.increment(finalGrandTotal),
-                            lastVisit: firebase.firestore.FieldValue.serverTimestamp()
-                        };
-                        if (loyaltyEval.isExpired) custUpdate.points = updatedPointsBalance;
-                        else if (pointsEarned - pointsRedeemed !== 0) custUpdate.points = firebase.firestore.FieldValue.increment(pointsEarned - pointsRedeemed);
-                        primaryBatch.set(db.collection('customers').doc(selectedCustomerObj.id), custUpdate, { merge: true });
-                    }
-                    if (activeShift?.id) {
-                        const shiftInc = {
-                            totalSales: firebase.firestore.FieldValue.increment(finalGrandTotal),
-                            transactionCount: firebase.firestore.FieldValue.increment(1)
-                        };
-                        if (splitCashAmount > 0) shiftInc.totalCashSales = firebase.firestore.FieldValue.increment(splitCashAmount);
-                        if (splitKhqrAmount > 0) shiftInc.totalKHQRSales = firebase.firestore.FieldValue.increment(splitKhqrAmount);
-                        primaryBatch.set(db.collection('shifts').doc(activeShift.id), shiftInc, { merge: true });
-                    }
-                    return primaryBatch.commit();
-                };
-
-                window.SolarisSyncEngine.trackWrite(`Sale ${receiptNo}`, commitCriticalBatch, 3).catch((batchErr) => {
-                    console.warn('Primary sale batch failed, queuing direct saleRef fallback:', batchErr);
-                    window.SolarisSyncEngine.trackWrite(`Sale Fallback ${receiptNo}`, () => saleRef.set(saleFirestoreDoc, { merge: true }), 3).catch(() => {});
-                });
-
-                // Priority 2: Local 0ms stock update + parallel Firestore stock batch (avoids blocking Sale commit)
-                if (activeShop.manageStock !== false) {
-                    const stockTargets = workingCart.filter(item => item.productId);
-                    stockTargets.forEach(item => {
-                        window.SolarisSmartProductEngine.applyLocalStockDelta(item.productId, activeShop.id, -item.quantity);
-                    });
-                    if (stockTargets.length > 0) {
-                        const commitStockBatch = async () => {
-                            const CHUNK = 400;
-                            for (let i = 0; i < stockTargets.length; i += CHUNK) {
-                                const slice = stockTargets.slice(i, i + CHUNK);
-                                const stockBatch = db.batch();
-                                slice.forEach(item => {
-                                    stockBatch.set(db.collection('products').doc(item.productId), {
-                                        stockByShop: {
-                                            [activeShop.id]: firebase.firestore.FieldValue.increment(-item.quantity)
-                                        },
-                                        updatedAt: firebase.firestore.FieldValue.serverTimestamp()
-                                    }, { merge: true });
-                                });
-                                await stockBatch.commit();
-                            }
-                        };
-                        window.SolarisSyncEngine.trackWrite(`Stock ${receiptNo}`, commitStockBatch, 3).catch(() => {});
+                    const shiftCacheKey = getUserScopedShiftCacheKey(activeShop.id, userProfile?.uid);
+                    if (shiftCacheKey) {
+                        try {
+                            localStorage.setItem(shiftCacheKey, JSON.stringify(nextShift));
+                        } catch (e) {}
                     }
                 }
 
@@ -11820,21 +12196,26 @@
                 {showShiftModal && (
                     <ShiftManagementModal
                         currentShift={activeShift}
+                        blockingShift={blockingShift}
                         shopId={activeShop?.id || ''}
                         userProfile={userProfile}
                         deviceId={currentDeviceId}
                         todaySales={todaySales}
                         onShiftStateChange={(nextShift) => {
                             setActiveShift(nextShift);
-                            if (activeShop?.id) {
+                            const shiftCacheKey = getUserScopedShiftCacheKey(activeShop?.id, userProfile?.uid);
+                            if (shiftCacheKey) {
                                 try {
-                                    if (nextShift) {
-                                        localStorage.setItem(`solaris_active_shift_${activeShop.id}`, JSON.stringify(nextShift));
+                                    if (nextShift && isShiftOwnedByUser(nextShift, userProfile)) {
+                                        localStorage.setItem(shiftCacheKey, JSON.stringify(nextShift));
                                     } else {
-                                        localStorage.removeItem(`solaris_active_shift_${activeShop.id}`);
+                                        localStorage.removeItem(shiftCacheKey);
                                     }
                                 } catch (e) {}
                             }
+                        }}
+                        onBlockingShiftClosed={() => {
+                            if (typeof setBlockingShift === 'function') setBlockingShift(null);
                         }}
                         onClose={() => {
                             setShowShiftModal(false);
@@ -11843,10 +12224,11 @@
                     />
                 )}
                 <BankAutoSumModal
-                    show={showBankAutoSumModal && !!activeShift}
+                    show={showBankAutoSumModal && hasOwnOpenShift}
                     onClose={() => setShowBankAutoSumModal(false)}
                     currentShift={activeShift}
                     shop={activeShop}
+                    userProfile={userProfile}
                 />
                 <LiveDynamicKhqrSimulatorModal
                     show={showKhqrSimulatorModal}
@@ -11856,6 +12238,8 @@
                     }}
                     shop={activeShop}
                     systemConfig={systemConfig}
+                    activeShift={activeShift}
+                    userProfile={userProfile}
                 />
                 <QuickAccessGroupModal
                     show={showQuickGroupModal}
@@ -11883,6 +12267,8 @@
                         shop={activeShop}
                         systemConfig={systemConfig}
                         todaySales={todaySales}
+                        activeShift={activeShift}
+                        userProfile={userProfile}
                         onConfirm={handleProcessSale}
                         onCancel={() => { setShowPaymentModal(false); refocusSearchInput(); }}
                         isProcessing={isProcessing}
@@ -11963,8 +12349,9 @@
                                     totalCashSales: Math.max(0, (Number(prev.totalCashSales) || 0) - cashAmount),
                                     totalKHQRSales: Math.max(0, (Number(prev.totalKHQRSales) || 0) - khqrAmount)
                                 };
-                                if (activeShop?.id) {
-                                    try { localStorage.setItem(`solaris_active_shift_${activeShop.id}`, JSON.stringify(updatedShift)); } catch (e) {}
+                                const shiftCacheKey = getUserScopedShiftCacheKey(activeShop?.id, userProfile?.uid);
+                                if (shiftCacheKey && isShiftOwnedByUser(updatedShift, userProfile)) {
+                                    try { localStorage.setItem(shiftCacheKey, JSON.stringify(updatedShift)); } catch (e) {}
                                 }
                                 try {
                                     const cachedShifts = JSON.parse(localStorage.getItem('solaris_shifts_report_cache_v1') || '[]');
@@ -12295,6 +12682,24 @@
                             </div>
                         )}
 
+                        {isBlockedByOtherShift && (
+                            <div className="px-3 py-2 rounded-xl border border-rose-500/40 bg-rose-500/15 text-rose-200 text-xs flex items-center justify-between gap-2 shrink-0">
+                                <span className="truncate flex items-center gap-2 font-bold">
+                                    <i className="fas fa-user-lock text-rose-400 shrink-0"></i>
+                                    <span className="truncate">
+                                        Selling Locked — Active Shift Owner: <strong className="text-white">{blockingShift?.cashierName || 'Another Cashier'}</strong> ({blockingShift?.shiftName || 'AM'})
+                                    </span>
+                                </span>
+                                <button
+                                    type="button"
+                                    onClick={() => setShowShiftModal(true)}
+                                    className="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-black text-[11px] shrink-0 transition"
+                                >
+                                    {canOverrideOtherShift ? 'Manager Override' : 'Details'}
+                                </button>
+                            </div>
+                        )}
+
                         {/* Product Catalog List / Grid */}
                         <div className="flex-1 overflow-y-auto min-h-0 pr-0.5">
                             {filteredProducts.length === 0 ? (
@@ -12550,12 +12955,16 @@
                         <div className="flex-1 overflow-y-auto p-2.5 space-y-2 min-h-0">
                             {cart.length === 0 ? (
                                 <div className="h-full flex flex-col items-center justify-center text-slate-500 p-6 text-center">
-                                    <i className="fas fa-shopping-basket text-4xl mb-3 opacity-30"></i>
-                                    <p className="text-sm font-bold text-slate-400">Cart is Empty</p>
+                                    <i className={`fas ${isBlockedByOtherShift ? 'fa-user-lock text-rose-400/60' : 'fa-shopping-basket opacity-30'} text-4xl mb-3`}></i>
+                                    <p className="text-sm font-bold text-slate-400">
+                                        {isBlockedByOtherShift ? 'Terminal Locked' : 'Cart is Empty'}
+                                    </p>
                                     <p className="text-xs text-slate-500 mt-1">
-                                        {activeShift && activeShift.status === 'open'
+                                        {hasOwnOpenShift
                                             ? 'Scan a barcode or tap a product to begin.'
-                                            : 'Open a shift first to start ringing up sales.'}
+                                            : isBlockedByOtherShift
+                                                ? `Selling is locked while ${blockingShift?.cashierName || 'another cashier'}'s shift is open.`
+                                                : 'Open your own shift first to start ringing up sales.'}
                                     </p>
                                 </div>
                             ) : (
@@ -12642,20 +13051,38 @@
                         </div>
 
                         {/* Cart Footer: Totals & Checkout Button (Checkout CTA hidden on mobile since pinned mobile footer handles Checkout directly) */}
-                        <div className="p-3 bg-slate-900/90 border-t border-slate-700 space-y-2.5 shrink-0">
-                            <div className="flex items-baseline justify-between">
-                                <span className="text-xs font-bold uppercase tracking-wider text-slate-400">Grand Total</span>
-                                <div className="text-right">
-                                    <div className="text-xl sm:text-2xl font-black text-emerald-400 font-mono leading-none">
+                        <div className="p-3 bg-slate-900/90 border-t border-slate-700/80 space-y-2.5 shrink-0">
+                            <div className="flex items-end justify-between gap-2">
+                                <div>
+                                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Total Due</div>
+                                    <div className="text-xl sm:text-2xl font-black text-emerald-400 font-mono leading-tight">
                                         ៛{khrFormatter.format(cartTotal)}
                                     </div>
-                                    <div className="text-[11px] text-slate-400 font-mono mt-0.5">
-                                        ≈ ${(cartTotal / exchangeRate).toFixed(2)} USD
+                                </div>
+                                <div className="text-right font-mono">
+                                    <div className="text-xs font-bold text-slate-300">
+                                        ≈ ${(cartTotal / exchangeRate).toFixed(2)}
+                                    </div>
+                                    <div className="text-[10px] text-slate-500">
+                                        {cartItemCount} item{cartItemCount === 1 ? '' : 's'}
                                     </div>
                                 </div>
                             </div>
 
-                            {!activeShift || activeShift.status !== 'open' ? (
+                            {isBlockedByOtherShift ? (
+                                <button
+                                    type="button"
+                                    onClick={() => setShowShiftModal(true)}
+                                    className="hidden md:flex w-full py-3.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-black text-sm shadow-lg shadow-rose-900/30 items-center justify-center gap-2 transition active:scale-95"
+                                >
+                                    <i className={`fas ${canOverrideOtherShift ? 'fa-user-shield' : 'fa-user-lock'} text-base`}></i>
+                                    <span className="truncate">
+                                        {canOverrideOtherShift
+                                            ? `Override Shift (${blockingShift?.cashierName || 'Active'})`
+                                            : `Locked by ${blockingShift?.cashierName || 'Another Cashier'}`}
+                                    </span>
+                                </button>
+                            ) : !hasOwnOpenShift ? (
                                 <button
                                     type="button"
                                     onClick={() => setShowShiftModal(true)}
@@ -12717,15 +13144,24 @@
                                 )}
                             </div>
                             <div className="min-w-0 text-left leading-tight">
-                                <div className="text-[10px] font-bold uppercase tracking-wide opacity-90">Ticket</div>
-                                <div className="text-[11px] font-black font-mono truncate">
-                                    {cartTotal > 0 ? `៛${khrFormatter.format(cartTotal)}` : 'Empty'}
+                                <div className="text-[10px] font-bold opacity-80">Cart</div>
+                                <div className="text-xs font-black font-mono truncate">
+                                    ៛{khrFormatter.format(cartTotal)}
                                 </div>
                             </div>
                         </button>
 
-                        {/* 3. Direct Checkout / Open Shift Bill Payment Button */}
-                        {!activeShift || activeShift.status !== 'open' ? (
+                        {/* 3. Direct Checkout / Open Shift / Locked Shift Bill Payment Button */}
+                        {isBlockedByOtherShift ? (
+                            <button
+                                type="button"
+                                onClick={() => setShowShiftModal(true)}
+                                className="col-span-5 h-12 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-black text-xs shadow-lg shadow-rose-900/30 flex items-center justify-center gap-1.5 transition active:scale-95 px-2"
+                            >
+                                <i className={`fas ${canOverrideOtherShift ? 'fa-user-shield' : 'fa-user-lock'} text-sm shrink-0`}></i>
+                                <span className="truncate">{canOverrideOtherShift ? 'Override' : 'Shift Locked'}</span>
+                            </button>
+                        ) : !hasOwnOpenShift ? (
                             <button
                                 type="button"
                                 onClick={() => setShowShiftModal(true)}
@@ -12844,8 +13280,8 @@
         const { shops, systemConfig } = useData();
         const [activeShopId, setActiveShopId] = useState('');
         const [activeShift, setActiveShift] = useState(null);
+        const [blockingShift, setBlockingShift] = useState(null);
         const [isVirtualKeyboardEnabled, setIsVirtualKeyboardEnabled] = useState(false);
-        const toggleVirtualKeyboardRef = useRef(null);
         const [showInstallModal, setShowInstallModal] = useState(false);
         const [showShiftModal, setShowShiftModal] = useState(false);
         const [showHistoryModal, setShowHistoryModal] = useState(false);
@@ -12862,19 +13298,11 @@
                 return next;
             });
         }, []);
-        const canViewDailySalesSummary = canAccessDailySalesSummary(userProfile);
-
-        const handleHeaderToggleVirtualKeyboard = useCallback((e) => {
-            if (typeof toggleVirtualKeyboardRef.current === 'function') {
-                toggleVirtualKeyboardRef.current(e);
-            }
-        }, []);
 
         const availableShops = useMemo(() => {
-            if (!shops || shops.length === 0) return [];
             if (userProfile?.role === 'Admin') return shops;
             const assigned = userProfile?.assignedShops || [];
-            return assigned.length > 0 ? shops.filter(s => assigned.includes(s.id)) : shops;
+            return shops.filter(s => assigned.includes(s.id));
         }, [shops, userProfile]);
 
         useEffect(() => {
@@ -12888,28 +13316,42 @@
             [availableShops, activeShopId]
         );
 
-        // Subscribe to Invoice Counter & Recover Active Open Shift (0ms Local Cache + Live Firestore Sync)
+        const canViewDailySalesSummary = canAccessDailySalesSummary(userProfile);
+
         useEffect(() => {
-            if (!activeShop?.id) {
+            window.SolarisKeepAwakeManager?.start?.();
+        }, []);
+
+        // Subscribe to Invoice Counter & Recover Active Open Shift (User-Scoped Cache + Live Firestore Ownership Sync)
+        useEffect(() => {
+            if (!activeShop?.id || !userProfile?.uid) {
                 setActiveShift(null);
+                setBlockingShift(null);
                 return;
             }
 
             const unsubInv = window.SolarisInvoiceEngine?.subscribeShopCounter(activeShop.id) || (() => {});
+            const shiftCacheKey = getUserScopedShiftCacheKey(activeShop.id, userProfile.uid);
+            const legacyCacheKey = `solaris_active_shift_${activeShop.id}`;
 
-            // 1. 0ms Local Cache Recovery
+            // Clean up legacy unscoped shift cache so previous cashier sessions never leak into another login
+            try { localStorage.removeItem(legacyCacheKey); } catch (e) {}
+
+            // 1. 0ms User-Scoped Local Cache Recovery (Strictly owned by current userProfile.uid)
             try {
-                const cachedShift = JSON.parse(localStorage.getItem(`solaris_active_shift_${activeShop.id}`) || 'null');
-                if (cachedShift && cachedShift.id && cachedShift.status === 'open') {
+                const cachedShift = shiftCacheKey ? JSON.parse(localStorage.getItem(shiftCacheKey) || 'null') : null;
+                if (cachedShift && cachedShift.id && isShiftOwnedByUser(cachedShift, userProfile)) {
                     setActiveShift(cachedShift);
                 } else {
                     setActiveShift(null);
+                    if (shiftCacheKey) localStorage.removeItem(shiftCacheKey);
                 }
             } catch (e) {
                 setActiveShift(null);
             }
+            setBlockingShift(null);
 
-            // 2. Live Firestore Open-Shift Sync
+            // 2. Live Firestore Open-Shift Sync (Separates current user's owned shift vs. another cashier's blocking shift)
             const unsubShift = db.collection('shifts')
                 .where('shopId', '==', activeShop.id)
                 .where('status', '==', 'open')
@@ -12919,33 +13361,48 @@
                             safeToDate(s.startTime || s.openedAtClientIso || s.createdAt)?.getTime() ||
                             Number(s.openedAtClientMs) ||
                             0;
-                        const openDocs = snap.docs
-                            .map(d => ({ id: d.id, ...d.data() }))
+                        const normalizedDocs = snap.docs
+                            .map(d => {
+                                const raw = { id: d.id, ...d.data() };
+                                const resolvedStartIso =
+                                    safeToDate(raw.startTime)?.toISOString() ||
+                                    raw.openedAtClientIso ||
+                                    safeToDate(raw.createdAt)?.toISOString() ||
+                                    new Date().toISOString();
+                                const resolvedCreatedIso =
+                                    safeToDate(raw.createdAt)?.toISOString() ||
+                                    raw.openedAtClientIso ||
+                                    resolvedStartIso;
+                                return {
+                                    ...raw,
+                                    startTime: resolvedStartIso,
+                                    createdAt: resolvedCreatedIso
+                                };
+                            })
                             .sort((a, b) => getShiftSortMs(b) - getShiftSortMs(a));
-                        const latestOpen = openDocs[0];
-                        // Preserve valid timestamp while Firestore serverTimestamp() is still pending (null)
-                        const resolvedStartIso =
-                            safeToDate(latestOpen.startTime)?.toISOString() ||
-                            latestOpen.openedAtClientIso ||
-                            safeToDate(latestOpen.createdAt)?.toISOString() ||
-                            new Date().toISOString();
-                        const resolvedCreatedIso =
-                            safeToDate(latestOpen.createdAt)?.toISOString() ||
-                            latestOpen.openedAtClientIso ||
-                            resolvedStartIso;
-                        const normalizedShift = {
-                            ...latestOpen,
-                            startTime: resolvedStartIso,
-                            createdAt: resolvedCreatedIso
-                        };
-                        setActiveShift(normalizedShift);
-                        try {
-                            localStorage.setItem(`solaris_active_shift_${activeShop.id}`, JSON.stringify(normalizedShift));
-                        } catch (e) {}
+
+                        const ownOpenShift = normalizedDocs.find(s => isShiftOwnedByUser(s, userProfile)) || null;
+                        const otherOpenShift = normalizedDocs.find(s => !isShiftOwnedByUser(s, userProfile)) || null;
+
+                        setActiveShift(ownOpenShift);
+                        setBlockingShift(ownOpenShift ? null : otherOpenShift);
+
+                        if (shiftCacheKey) {
+                            try {
+                                if (ownOpenShift) {
+                                    localStorage.setItem(shiftCacheKey, JSON.stringify(ownOpenShift));
+                                } else {
+                                    localStorage.removeItem(shiftCacheKey);
+                                }
+                            } catch (e) {}
+                        }
                     } else if (!snap.metadata?.fromCache) {
                         // Shift was closed on another device or Back-Office — clear stale local cache
                         setActiveShift(null);
-                        try { localStorage.removeItem(`solaris_active_shift_${activeShop.id}`); } catch (e) {}
+                        setBlockingShift(null);
+                        if (shiftCacheKey) {
+                            try { localStorage.removeItem(shiftCacheKey); } catch (e) {}
+                        }
                     }
                 }, () => {});
 
@@ -12953,7 +13410,30 @@
                 unsubInv();
                 unsubShift();
             };
-        }, [activeShop?.id]);
+        }, [activeShop?.id, userProfile?.uid]);
+
+        // Sync custom Render Listener URL from Shop or System Config when present
+        useEffect(() => {
+            const configuredUrl = activeShop?.khqrConfig?.renderListenerUrl || systemConfig?.renderListenerUrl || '';
+            if (configuredUrl && /^https?:\/\//i.test(String(configuredUrl).trim())) {
+                window.SolarisRenderBridge?.setBaseUrl?.(configuredUrl, true);
+            }
+        }, [activeShop?.khqrConfig?.renderListenerUrl, systemConfig?.renderListenerUrl]);
+
+        // Phase 3A: Strictly gate PayWay Render SSE & polling to the authenticated shift owner
+        useEffect(() => {
+            const owned = isShiftOwnedByUser(activeShift, userProfile) && !blockingShift;
+            window.SolarisRenderBridge?.setShiftAuthorization?.(owned, owned ? {
+                shopId: activeShop?.id || '',
+                shiftId: activeShift?.id || '',
+                cashierId: userProfile?.uid || ''
+            } : null);
+        }, [activeShift?.id, activeShift?.status, activeShift?.cashierId, blockingShift?.id, activeShop?.id, userProfile?.uid]);
+
+        // Disconnect PayWay SSE cleanly only when POSWorkspaceShell unmounts
+        useEffect(() => () => {
+            window.SolarisRenderBridge?.setShiftAuthorization?.(false);
+        }, []);
 
         return (
             <div className="fixed inset-0 h-[100dvh] w-full bg-slate-950 flex flex-col overflow-hidden pt-[env(safe-area-inset-top)]">
@@ -12962,8 +13442,7 @@
                     userProfile={userProfile}
                     activeShop={activeShop}
                     activeShift={activeShift}
-                    isVirtualKeyboardEnabled={isVirtualKeyboardEnabled}
-                    onToggleVirtualKeyboard={handleHeaderToggleVirtualKeyboard}
+                    blockingShift={blockingShift}
                     onOpenInstallModal={() => setShowInstallModal(true)}
                     onOpenShiftModal={() => setShowShiftModal(true)}
                     onOpenHistoryModal={() => setShowHistoryModal(true)}
@@ -12983,9 +13462,10 @@
                     setActiveShopId={setActiveShopId}
                     activeShift={activeShift}
                     setActiveShift={setActiveShift}
+                    blockingShift={blockingShift}
+                    setBlockingShift={setBlockingShift}
                     isVirtualKeyboardEnabled={isVirtualKeyboardEnabled}
                     setIsVirtualKeyboardEnabled={setIsVirtualKeyboardEnabled}
-                    toggleVirtualKeyboardRef={toggleVirtualKeyboardRef}
                     showShiftModal={showShiftModal}
                     setShowShiftModal={setShowShiftModal}
                     showHistoryModal={showHistoryModal}
