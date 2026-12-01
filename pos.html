@@ -1635,6 +1635,7 @@
     // ========================================================================
     window.SolarisKHQREngine = {
         _qrCache: new Map(),
+        _inspectCache: new Map(),
         _secretsCache: new Map(),
         _allowedChatIdsSet: new Set(),
         _bypassDbByShopIdMap: new Map(),
@@ -1765,12 +1766,13 @@
             const rawNum = Number(amountValue) || 0;
             const amtStr = isUsd ? (rawNum > 0 ? rawNum.toFixed(2) : '') : (Math.round(rawNum) > 0 ? String(Math.round(rawNum)) : '');
             const hasAmt = rawNum > 0 && amtStr.length > 0;
-            const cleanInv = String(invoiceNo || '').replace(/[^a-zA-Z0-9\-_]/g, '').slice(0, 25);
+            // Strict alphanumeric + hyphen bill number (<= 20 chars) keeps QR version & module count compact
+            const cleanInv = String(invoiceNo || '').replace(/[^a-zA-Z0-9-]/g, '').slice(0, 20);
             const serverNow = this.getServerNowMs();
             const minInterbankMs = Math.max(15, Number(expMins) || 15) * 60000;
-            // Backdate Tag 99 creation time by 15s so minor clock jitter never triggers future-timestamp rejection on ACLEDA/Bakong
+            // Backdate Tag 99 creation time by 20s so minor device clock skew never triggers future-timestamp rejection on ACLEDA/Bakong
             const rawCreatedMs = customTs?.createdAtMs > 0 ? Math.floor(Number(customTs.createdAtMs)) : serverNow;
-            const nowMs = Math.min(rawCreatedMs, serverNow) - 15000;
+            const nowMs = Math.min(rawCreatedMs, serverNow) - 20000;
             const minExpMs = serverNow + minInterbankMs;
             const expMs = Math.max(
                 minExpMs,
@@ -1778,28 +1780,49 @@
             );
             const tag99 = this.formatTLV('00', String(nowMs)) + this.formatTLV('01', String(expMs));
 
-            const filtered = parsed.filter(t => t.tag !== '63' && t.tag !== '99');
-            const out = [];
-            let has01 = false, has53 = false, has54 = false, has62 = false;
+            const filtered = parsed.filter(t => t.tag !== '63' && t.tag !== '99' && String(t.value ?? '').length > 0);
+            const tagMap = new Map();
             filtered.forEach(item => {
-                if (item.tag === '01') { has01 = true; out.push({ tag: '01', value: hasAmt ? '12' : '11' }); }
-                else if (item.tag === '53') { has53 = true; out.push({ tag: '53', value: curCode }); }
-                else if (item.tag === '54') { has54 = true; if (hasAmt) out.push({ tag: '54', value: amtStr }); }
-                else if (item.tag === '62') {
-                    has62 = true;
+                if (item.tag === '01') {
+                    tagMap.set('01', hasAmt ? '12' : '11');
+                } else if (item.tag === '53') {
+                    tagMap.set('53', curCode);
+                } else if (item.tag === '54') {
+                    if (hasAmt) tagMap.set('54', amtStr);
+                    else tagMap.delete('54');
+                } else if (item.tag === '62') {
                     if (cleanInv) {
-                        const subs = this.parseTLV(item.value).filter(st => st.tag !== '01');
+                        const subs = this.parseTLV(item.value).filter(st => st.tag !== '01' && String(st.value ?? '').length > 0);
                         subs.unshift({ tag: '01', value: cleanInv });
-                        out.push({ tag: '62', value: subs.map(st => this.formatTLV(st.tag, st.value)).join('') });
-                    } else out.push(item);
-                } else out.push(item);
+                        tagMap.set('62', subs.map(st => this.formatTLV(st.tag, st.value)).join(''));
+                    } else {
+                        const cleanSubs = this.parseTLV(item.value).filter(st => String(st.value ?? '').length > 0);
+                        if (cleanSubs.length > 0) tagMap.set('62', cleanSubs.map(st => this.formatTLV(st.tag, st.value)).join(''));
+                        else tagMap.delete('62');
+                    }
+                } else {
+                    tagMap.set(item.tag, item.value);
+                }
             });
-            if (!has01) out.splice(1, 0, { tag: '01', value: hasAmt ? '12' : '11' });
-            if (!has53) { const idx = out.findIndex(t => t.tag === '52'); out.splice(idx !== -1 ? idx + 1 : out.length, 0, { tag: '53', value: curCode }); }
-            if (!has54 && hasAmt) { const idx = out.findIndex(t => t.tag === '53'); out.splice(idx !== -1 ? idx + 1 : out.length, 0, { tag: '54', value: amtStr }); }
-            if (!has62 && cleanInv) out.push({ tag: '62', value: this.formatTLV('01', cleanInv) });
-            if (hasAmt) out.push({ tag: '99', value: tag99 });
-            const body = out.map(t => this.formatTLV(t.tag, t.value)).join('') + '6304';
+
+            if (!tagMap.has('00')) tagMap.set('00', '01');
+            if (!tagMap.has('01')) tagMap.set('01', hasAmt ? '12' : '11');
+            if (!tagMap.has('53')) tagMap.set('53', curCode);
+            if (hasAmt) tagMap.set('54', amtStr);
+            if (cleanInv && !tagMap.has('62')) tagMap.set('62', this.formatTLV('01', cleanInv));
+            if (hasAmt) tagMap.set('99', tag99);
+
+            // Enforce strict canonical ascending EMVCo / NBC KHQR tag ordering (00 -> ... -> 99 -> 63)
+            const sortedTags = Array.from(tagMap.entries())
+                .filter(([tag, val]) => tag !== '63' && String(val ?? '').length > 0)
+                .sort((a, b) => {
+                    const na = parseInt(a[0], 10);
+                    const nb = parseInt(b[0], 10);
+                    if (!isNaN(na) && !isNaN(nb) && na !== nb) return na - nb;
+                    return String(a[0]).localeCompare(String(b[0]));
+                });
+
+            const body = sortedTags.map(([tag, val]) => this.formatTLV(tag, val)).join('') + '6304';
             return body + this.crc16(body);
         },
 
@@ -1807,38 +1830,122 @@
             const clean = String(payloadText || '').trim();
             if (!clean) return '';
             const quietModules = Math.max(4, parseInt(margin, 10) || 4);
-            const key = `${clean}__${sizePx}__${quietModules}__${ec}`;
+            const safeEc = ['L', 'M', 'Q', 'H'].includes(String(ec || 'M').toUpperCase())
+                ? String(ec).toUpperCase()
+                : 'M';
+            // Resolution-independent vector cache key (reused seamlessly across normal & zoom views)
+            const key = `svg__${clean}__${quietModules}__${safeEc}`;
             if (this._qrCache.has(key)) return this._qrCache.get(key);
             try {
                 if (typeof window.qrcode === 'function') {
-                    const qr = window.qrcode(0, ec);
-                    qr.addData(clean); qr.make();
+                    const qr = window.qrcode(0, safeEc);
+                    qr.addData(clean);
+                    qr.make();
                     const count = qr.getModuleCount();
                     const total = count + quietModules * 2;
-                    // Exact integer pixel-per-module grid prevents sub-pixel rounding bleed
-                    const modulePx = Math.max(2, Math.floor(sizePx / total));
-                    const exactSize = total * modulePx;
-                    const canvas = document.createElement('canvas');
-                    canvas.width = exactSize; canvas.height = exactSize;
-                    const ctx = canvas.getContext('2d');
-                    ctx.imageSmoothingEnabled = false;
-                    ctx.fillStyle = '#FFFFFF'; ctx.fillRect(0, 0, exactSize, exactSize);
-                    ctx.fillStyle = '#000000';
+                    // Merge horizontal consecutive dark runs into a single SVG path to prevent
+                    // sub-pixel anti-aliasing seams on iPads, tablets, and Retina screens
+                    const pathParts = [];
                     for (let r = 0; r < count; r++) {
-                        const y = (r + quietModules) * modulePx;
-                        for (let c = 0; c < count; c++) {
+                        const y = r + quietModules;
+                        let c = 0;
+                        while (c < count) {
                             if (qr.isDark(r, c)) {
-                                ctx.fillRect((c + quietModules) * modulePx, y, modulePx, modulePx);
+                                const startCol = c;
+                                while (c < count && qr.isDark(r, c)) c++;
+                                const runLen = c - startCol;
+                                pathParts.push(`M${startCol + quietModules} ${y}h${runLen}v1h-${runLen}z`);
+                            } else {
+                                c++;
                             }
                         }
                     }
-                    const url = canvas.toDataURL('image/png');
+                    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${total} ${total}" width="${total}" height="${total}" shape-rendering="crispEdges"><rect width="${total}" height="${total}" fill="#FFFFFF"/><path fill="#000000" d="${pathParts.join('')}"/></svg>`;
+                    const url = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
                     if (this._qrCache.size > 120) this._qrCache.delete(this._qrCache.keys().next().value);
                     this._qrCache.set(key, url);
                     return url;
                 }
             } catch (e) {}
             return '';
+        },
+
+        // Cached EMVCo CRC-16 validator & QR matrix density inspector (Version / Modules / Payload Bytes)
+        inspectKHQRPayload(payloadText, ec = 'L') {
+            const clean = String(payloadText || '').trim();
+            const safeEc = ['L', 'M', 'Q', 'H'].includes(String(ec || 'L').toUpperCase())
+                ? String(ec).toUpperCase()
+                : 'L';
+            if (!clean || clean.length < 12) {
+                return {
+                    valid: false,
+                    crcOk: false,
+                    crcHex: '',
+                    coreTagsOk: false,
+                    length: clean.length,
+                    ec: safeEc,
+                    version: 0,
+                    modules: 0,
+                    currency: '',
+                    isDynamic: false
+                };
+            }
+
+            const cacheKey = `${clean}__${safeEc}`;
+            if (!this._inspectCache) this._inspectCache = new Map();
+            if (this._inspectCache.has(cacheKey)) return this._inspectCache.get(cacheKey);
+
+            // Verify EMVCo Tag 63 CRC-16/CCITT-FALSE checksum
+            const hasCrcTag = clean.slice(-8, -4) === '6304';
+            const expectedCrc = hasCrcTag ? clean.slice(-4).toUpperCase() : '';
+            const computedCrc = hasCrcTag ? this.crc16(clean.slice(0, -4)) : '';
+            const crcOk = Boolean(hasCrcTag && expectedCrc && expectedCrc === computedCrc);
+
+            // Verify mandatory NBC KHQR / EMVCo tags (00, 29/30, 53, 58, 59, 63)
+            const tags = this.parseTLV(clean);
+            const tagSet = new Set(tags.map(t => t.tag));
+            const coreTagsOk =
+                tagSet.has('00') &&
+                (tagSet.has('29') || tagSet.has('30')) &&
+                tagSet.has('53') &&
+                tagSet.has('58') &&
+                tagSet.has('59') &&
+                tagSet.has('63');
+
+            const curCode = tags.find(t => t.tag === '53')?.value || '';
+            const currency = curCode === '840' ? 'USD' : (curCode === '116' ? 'KHR' : curCode);
+            const isDynamic = tags.find(t => t.tag === '01')?.value === '12';
+
+            let modules = 0;
+            let version = 0;
+            try {
+                if (typeof window.qrcode === 'function') {
+                    const qr = window.qrcode(0, safeEc);
+                    qr.addData(clean);
+                    qr.make();
+                    modules = qr.getModuleCount();
+                    version = modules >= 21 ? Math.round((modules - 17) / 4) : 0;
+                }
+            } catch (e) {}
+
+            const result = {
+                valid: Boolean(crcOk && coreTagsOk),
+                crcOk,
+                crcHex: expectedCrc || computedCrc,
+                coreTagsOk,
+                length: clean.length,
+                ec: safeEc,
+                version,
+                modules,
+                currency,
+                isDynamic
+            };
+
+            if (this._inspectCache.size > 120) {
+                this._inspectCache.delete(this._inspectCache.keys().next().value);
+            }
+            this._inspectCache.set(cacheKey, result);
+            return result;
         },
 
         parseABAPayWayMessage(rawText) {
@@ -4569,7 +4676,7 @@
     // ========================================================================
     // 7. STANDALONE POS HEADER BAR
     // ========================================================================
-    const POSHeader = ({ userProfile, activeShop, activeShift, blockingShift = null, onOpenInstallModal, onOpenShiftModal, onOpenHistoryModal, onOpenDailyReportModal, onOpenBankAutoSumModal, onOpenKhqrSimulatorModal, skipReceiptModal = false, onToggleSkipReceipt }) => {
+    const POSHeader = ({ userProfile, activeShop, activeShift, blockingShift = null, onOpenInstallModal, onOpenShiftModal, onOpenHistoryModal, onOpenDailyReportModal, onOpenBankAutoSumModal, onOpenKhqrSimulatorModal, skipReceiptModal = true, onToggleSkipReceipt }) => {
         const { systemConfig, forceLiveSync, forceFullProductSync } = useData();
         const [syncing, setSyncing] = useState(false);
         const [syncState, setSyncState] = useState(() => window.SolarisSyncEngine?.getState() || { isOnline: true, isSyncing: false, pendingWrites: 0, queuedRetries: 0 });
@@ -8209,6 +8316,16 @@
         const [simInvoiceNo, setSimInvoiceNo] = useState('');
         const [pushedToDisplay, setPushedToDisplay] = useState(false);
         const [qrRefreshTick, setQrRefreshTick] = useState(0);
+        const [khqrFastScanMode, setKhqrFastScanMode] = useState(() => {
+            try { return localStorage.getItem('solaris_pos_khqr_fast_scan_v1') !== 'false'; } catch (e) { return true; }
+        });
+        const toggleKhqrFastScanMode = () => {
+            setKhqrFastScanMode(prev => {
+                const next = !prev;
+                try { localStorage.setItem('solaris_pos_khqr_fast_scan_v1', String(next)); } catch (e) {}
+                return next;
+            });
+        };
 
         const hasOwnOpenShift = isShiftOwnedByUser(activeShift, userProfile);
         const cfg = shop?.khqrConfig || {};
@@ -8321,6 +8438,11 @@
                 expMins
             );
         }, [show, isUnlocked, qrRefreshTick, cfg.baseEmvPayload, cfg.qrValidMinutes, simCurrency, simulatedUsd, simulatedKhr, simInvoiceNo]);
+
+        const simulatedKhqrTelemetry = useMemo(() => {
+            if (!simulatedDynamicPayload || !window.SolarisKHQREngine?.inspectKHQRPayload) return null;
+            return window.SolarisKHQREngine.inspectKHQRPayload(simulatedDynamicPayload, khqrFastScanMode ? 'L' : 'Q');
+        }, [simulatedDynamicPayload, khqrFastScanMode]);
 
         const handlePushToCustomerDisplay = () => {
             if (!hasOwnOpenShift || !shop?.id || !window.SolarisPayWayVerifier) return;
@@ -8464,8 +8586,23 @@
                                         <span>Live Dynamic QR</span>
                                     </span>
                                     <div className="flex items-center gap-1.5">
+                                        {simulatedDynamicPayload && (
+                                            <button
+                                                type="button"
+                                                onClick={toggleKhqrFastScanMode}
+                                                className={`px-2 py-0.5 rounded-full text-[10px] font-black border transition flex items-center gap-1 ${
+                                                    khqrFastScanMode
+                                                        ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40 hover:bg-emerald-600 hover:text-white'
+                                                        : 'bg-rose-500/20 text-rose-300 border-rose-500/40 hover:bg-rose-600 hover:text-white'
+                                                }`}
+                                                title={khqrFastScanMode ? 'Fast Scan (Pure EC-L, larger modules) — Tap for Branded Logo (EC-Q)' : 'Branded Logo Mode (EC-Q) — Tap for Fast Scan (Pure EC-L)'}
+                                            >
+                                                <i className={`fas ${khqrFastScanMode ? 'fa-bolt' : 'fa-shield-alt'} text-[9px]`}></i>
+                                                <span>{khqrFastScanMode ? 'Fast' : 'Logo'}</span>
+                                            </button>
+                                        )}
                                         <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${simulatedDynamicPayload ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40' : 'bg-amber-500/20 text-amber-300 border border-amber-500/40'}`}>
-                                            {simulatedDynamicPayload ? `Dynamic ${simCurrency} Active` : 'Static / Awaiting QR'}
+                                            {simulatedDynamicPayload ? `${simCurrency} • ${khqrFastScanMode ? 'EC-L' : 'EC-Q'}` : 'Static / Awaiting QR'}
                                         </span>
                                         {simulatedDynamicPayload && (
                                             <button
@@ -8522,22 +8659,23 @@
                                                 {simulatedDynamicPayload ? (
                                                     <>
                                                         <img
-                                                            src={window.SolarisKHQREngine.renderInstantQRDataURL(simulatedDynamicPayload, 480, 4, 'M')}
+                                                            src={window.SolarisKHQREngine.renderInstantQRDataURL(simulatedDynamicPayload, 480, 4, khqrFastScanMode ? 'L' : 'Q')}
                                                             alt="Live Dynamic KHQR"
-                                                            style={{ imageRendering: 'pixelated' }}
                                                             className="w-48 h-48 object-contain"
                                                         />
-                                                        <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
-                                                            <div className="w-7 h-7 rounded-full bg-white p-[2px] shadow flex items-center justify-center">
-                                                                <div className="w-full h-full rounded-full bg-[#E1232E] flex items-center justify-center">
-                                                                    <svg viewBox="0 0 36 36" className="w-4 h-4 text-white">
-                                                                        <rect x="9.5" y="9.5" width="17" height="17" rx="1.5" fill="none" stroke="currentColor" strokeWidth="2.2" />
-                                                                        <rect x="9.5" y="9.5" width="17" height="17" rx="1.5" fill="none" stroke="currentColor" strokeWidth="2.2" transform="rotate(45 18 18)" />
-                                                                        <path d="M20.5 14.8 A 4.2 4.2 0 1 0 20.5 21.2" fill="none" stroke="currentColor" strokeWidth="2.3" strokeLinecap="round" />
-                                                                    </svg>
+                                                        {!khqrFastScanMode && (
+                                                            <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
+                                                                <div className="w-6 h-6 rounded-full bg-white p-[2px] shadow flex items-center justify-center">
+                                                                    <div className="w-full h-full rounded-full bg-[#E1232E] flex items-center justify-center">
+                                                                        <svg viewBox="0 0 36 36" className="w-3.5 h-3.5 text-white">
+                                                                            <rect x="9.5" y="9.5" width="17" height="17" rx="1.5" fill="none" stroke="currentColor" strokeWidth="2.2" />
+                                                                            <rect x="9.5" y="9.5" width="17" height="17" rx="1.5" fill="none" stroke="currentColor" strokeWidth="2.2" transform="rotate(45 18 18)" />
+                                                                            <path d="M20.5 14.8 A 4.2 4.2 0 1 0 20.5 21.2" fill="none" stroke="currentColor" strokeWidth="2.3" strokeLinecap="round" />
+                                                                        </svg>
+                                                                    </div>
                                                                 </div>
                                                             </div>
-                                                        </div>
+                                                        )}
                                                     </>
                                                 ) : cfg.staticQrImage ? (
                                                     <img src={cfg.staticQrImage} alt="Static KHQR" className="w-48 h-48 object-contain" />
@@ -8587,6 +8725,20 @@
                                         </div>
                                     </div>
                                 </div>
+                                {simulatedKhqrTelemetry && (
+                                    <div
+                                        className="w-full max-w-[300px] mt-2 px-2.5 py-1.5 rounded-xl bg-slate-900/80 border border-slate-700/80 flex items-center justify-between gap-2 text-[10px] font-mono"
+                                        title={`EMVCo CRC-16: ${simulatedKhqrTelemetry.crcHex || 'N/A'} • Payload: ${simulatedKhqrTelemetry.length} bytes`}
+                                    >
+                                        <span className={`inline-flex items-center gap-1 font-black shrink-0 ${simulatedKhqrTelemetry.valid ? 'text-emerald-400' : 'text-rose-400'}`}>
+                                            <i className={`fas ${simulatedKhqrTelemetry.valid ? 'fa-check-circle' : 'fa-exclamation-triangle'} text-[10px]`}></i>
+                                            <span>{simulatedKhqrTelemetry.crcOk ? 'EMV CRC OK' : 'CRC ERR'}</span>
+                                        </span>
+                                        <span className="text-slate-300 truncate">
+                                            {simulatedKhqrTelemetry.version ? `V${simulatedKhqrTelemetry.version} • ${simulatedKhqrTelemetry.modules}×${simulatedKhqrTelemetry.modules}` : `${simulatedKhqrTelemetry.length}B`} • EC-{simulatedKhqrTelemetry.ec} • {simulatedKhqrTelemetry.length}B
+                                        </span>
+                                    </div>
+                                )}
                             </div>
 
                             {/* Right Column: Dynamic Amount, Currency & Purpose Controls */}
@@ -8753,34 +8905,47 @@
         merchantCity = 'Phnom Penh',
         currency = 'KHR',
         amount = 0,
-        billNumber = ''
+        billNumber = '',
+        customTs = null
     }) => {
         const formatTag = (id, val) => window.SolarisKHQREngine.formatTLV(id, val);
         const cleanAccount = (bakongAccountId || 'merchant@aba').trim();
         const cleanName = (merchantName || 'PO SYSTEM POS').replace(/[^a-zA-Z0-9 .-]/g, '').slice(0, 25).trim() || 'MERCHANT';
         const cleanCity = (merchantCity || 'Phnom Penh').replace(/[^a-zA-Z0-9 .-]/g, '').slice(0, 15).trim() || 'Phnom Penh';
 
-        const tag00 = formatTag('00', '01');
-        const tag01 = formatTag('01', '12');
-        const tag29 = formatTag('29', formatTag('00', cleanAccount));
-        const tag52 = formatTag('52', '5999');
-        const isUSD = currency === 'USD';
-        const tag53 = formatTag('53', isUSD ? '840' : '116');
+        const tagMap = new Map();
+        tagMap.set('00', '01');
+        tagMap.set('01', '12');
+        if (cleanAccount) tagMap.set('29', formatTag('00', cleanAccount));
+        tagMap.set('52', '5999');
+        const isUSD = String(currency || 'KHR').toUpperCase() === 'USD';
+        tagMap.set('53', isUSD ? '840' : '116');
         const formattedAmt = isUSD ? Number(amount || 0).toFixed(2) : String(Math.round(Number(amount || 0)));
-        const tag54 = formatTag('54', formattedAmt);
-        const tag58 = formatTag('58', 'KH');
-        const tag59 = formatTag('59', cleanName);
-        const tag60 = formatTag('60', cleanCity);
+        if (Number(amount || 0) > 0 && formattedAmt) tagMap.set('54', formattedAmt);
+        tagMap.set('58', 'KH');
+        if (cleanName) tagMap.set('59', cleanName);
+        if (cleanCity) tagMap.set('60', cleanCity);
 
-        const refBill = (billNumber || `POS${Date.now().toString().slice(-6)}`).slice(0, 20);
-        const tag62 = formatTag('62', formatTag('01', refBill));
+        const refBill = String(billNumber || `POS${Date.now().toString().slice(-6)}`).replace(/[^a-zA-Z0-9-]/g, '').slice(0, 20);
+        if (refBill) tagMap.set('62', formatTag('01', refBill));
 
         const serverNow = window.SolarisKHQREngine?.getServerNowMs?.() || Date.now();
-        const nowMs = serverNow - 15000;
-        const expMs = serverNow + 15 * 60 * 1000;
-        const tag99 = formatTag('99', formatTag('00', String(nowMs)) + formatTag('01', String(expMs)));
+        const rawCreatedMs = customTs?.createdAtMs > 0 ? Math.floor(Number(customTs.createdAtMs)) : serverNow;
+        const nowMs = Math.min(rawCreatedMs, serverNow) - 20000;
+        const minExpMs = serverNow + 15 * 60 * 1000;
+        const expMs = Math.max(
+            minExpMs,
+            customTs?.expiresAtMs > nowMs ? Math.floor(Number(customTs.expiresAtMs)) : minExpMs
+        );
+        tagMap.set('99', formatTag('00', String(nowMs)) + formatTag('01', String(expMs)));
 
-        const payloadWithoutCRC = `${tag00}${tag01}${tag29}${tag52}${tag53}${tag54}${tag58}${tag59}${tag60}${tag62}${tag99}6304`;
+        const sortedBody = Array.from(tagMap.entries())
+            .filter(([tag, val]) => tag !== '63' && String(val ?? '').length > 0)
+            .sort((a, b) => parseInt(a[0], 10) - parseInt(b[0], 10))
+            .map(([tag, val]) => formatTag(tag, val))
+            .join('');
+
+        const payloadWithoutCRC = `${sortedBody}6304`;
         const crcHex = window.SolarisKHQREngine.crc16(payloadWithoutCRC);
         return `${payloadWithoutCRC}${crcHex}`;
     };
@@ -8897,6 +9062,16 @@
         const [manualDiscountType, setManualDiscountType] = useState('pct'); // 'pct' (%) | 'amt' (៛)
         const [changeMode, setChangeMode] = useState('khr');
         const [khqrCurrency, setKhqrCurrency] = useState('KHR');
+        const [khqrFastScanMode, setKhqrFastScanMode] = useState(() => {
+            try { return localStorage.getItem('solaris_pos_khqr_fast_scan_v1') !== 'false'; } catch (e) { return true; }
+        });
+        const toggleKhqrFastScanMode = () => {
+            setKhqrFastScanMode(prev => {
+                const next = !prev;
+                try { localStorage.setItem('solaris_pos_khqr_fast_scan_v1', String(next)); } catch (e) {}
+                return next;
+            });
+        };
 
         // Phase 2: Open Voided Invoice / Exchange Credit Linking States
         const [showVoidCreditPicker, setShowVoidCreditPicker] = useState(false);
@@ -8953,7 +9128,7 @@
             const fallbackPrefix = String(shop?.name || 'POS').replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(-3).padStart(3, 'X');
             return `${fallbackPrefix}-000000001`;
         });
-        const [khqrInitiatedAt] = useState(() => Date.now());
+        const [khqrInitiatedAt, setKhqrInitiatedAt] = useState(() => Date.now());
         const validDurationSec = Math.max(60, (Number(shop?.khqrConfig?.qrValidMinutes) || 2) * 60);
         const [khqrExpiresAt, setKhqrExpiresAt] = useState(() => Date.now() + validDurationSec * 1000);
         const [remainingValidSec, setRemainingValidSec] = useState(validDurationSec);
@@ -9293,23 +9468,29 @@
                 merchantCity: extractedEmvMeta.merchantCity || 'Phnom Penh',
                 currency: khqrCurrency,
                 amount: targetAmt,
-                billNumber: billRef
+                billNumber: billRef,
+                customTs: { createdAtMs: khqrInitiatedAt, expiresAtMs: khqrExpiresAt }
             });
         }, [cfg?.baseEmvPayload, cfg?.qrValidMinutes, cfg?.bakongId, khqrCurrency, usdEquivalent, khqrDueKhr, billRef, khqrInitiatedAt, khqrExpiresAt, accountName, extractedEmvMeta.merchantCity]);
 
         const qrImageDataUrl = useMemo(() => {
             if (dynamicKhqrPayload && window.SolarisKHQREngine) {
-                return window.SolarisKHQREngine.renderInstantQRDataURL(dynamicKhqrPayload, 480, 4, 'M');
+                return window.SolarisKHQREngine.renderInstantQRDataURL(dynamicKhqrPayload, 480, 4, khqrFastScanMode ? 'L' : 'Q');
+            }
+            return cfg?.staticQrImage || '';
+        }, [dynamicKhqrPayload, cfg?.staticQrImage, khqrFastScanMode]);
+
+        const enlargedQrImageDataUrl = useMemo(() => {
+            if (dynamicKhqrPayload && window.SolarisKHQREngine) {
+                return window.SolarisKHQREngine.renderInstantQRDataURL(dynamicKhqrPayload, 640, 4, 'L');
             }
             return cfg?.staticQrImage || '';
         }, [dynamicKhqrPayload, cfg?.staticQrImage]);
 
-        const enlargedQrImageDataUrl = useMemo(() => {
-            if (dynamicKhqrPayload && window.SolarisKHQREngine) {
-                return window.SolarisKHQREngine.renderInstantQRDataURL(dynamicKhqrPayload, 640, 4, 'M');
-            }
-            return cfg?.staticQrImage || '';
-        }, [dynamicKhqrPayload, cfg?.staticQrImage]);
+        const khqrTelemetry = useMemo(() => {
+            if (!dynamicKhqrPayload || !window.SolarisKHQREngine?.inspectKHQRPayload) return null;
+            return window.SolarisKHQREngine.inspectKHQRPayload(dynamicKhqrPayload, khqrFastScanMode ? 'L' : 'Q');
+        }, [dynamicKhqrPayload, khqrFastScanMode]);
 
         const triggerToast = useCallback((msg) => {
             if (!isMountedRef.current) return;
@@ -9353,11 +9534,10 @@
                 setShowEnlargedQrModal(false);
                 return;
             }
-            // Refresh QR expiry window when entering KHQR / Split mode so the timer never starts expired
-            setKhqrExpiresAt(prev => {
-                const minTarget = Date.now() + Math.max(60000, validDurationSec * 1000);
-                return prev < Date.now() + 60000 ? minTarget : prev;
-            });
+            // Auto-refresh Tag 99 creation & expiry timestamps whenever entering KHQR / Split mode
+            const nowMs = Date.now();
+            setKhqrInitiatedAt(nowMs);
+            setKhqrExpiresAt(nowMs + Math.max(60000, validDurationSec * 1000));
         }, [isKhqrLiveActive, validDurationSec]);
 
         useEffect(() => {
@@ -9369,7 +9549,9 @@
         }, [isKhqrLiveActive, khqrExpiresAt]);
 
         const handleExtendValidTimer = () => {
-            setKhqrExpiresAt(Date.now() + 120000);
+            const nowMs = Date.now();
+            setKhqrInitiatedAt(nowMs);
+            setKhqrExpiresAt(nowMs + 120000);
             setRemainingValidSec(120);
         };
 
@@ -10570,12 +10752,27 @@
                                         {qrImageDataUrl && (
                                             <button
                                                 type="button"
+                                                onClick={toggleKhqrFastScanMode}
+                                                className={`px-2 py-1 rounded-md text-[10px] font-black border transition flex items-center gap-1 ${
+                                                    khqrFastScanMode
+                                                        ? 'bg-emerald-600/25 text-emerald-300 border-emerald-500/40 hover:bg-emerald-600 hover:text-white'
+                                                        : 'bg-rose-600/25 text-rose-300 border-rose-500/40 hover:bg-rose-600 hover:text-white'
+                                                }`}
+                                                title={khqrFastScanMode ? 'Fast Scan Mode (Pure EC-L, zero center emblem) — Tap to switch to Branded Logo (EC-Q)' : 'Branded Logo Mode (EC-Q, 24px emblem) — Tap to switch to Fast Scan (Pure EC-L)'}
+                                            >
+                                                <i className={`fas ${khqrFastScanMode ? 'fa-bolt' : 'fa-shield-alt'} text-[9px]`}></i>
+                                                <span>{khqrFastScanMode ? 'Fast' : 'Logo'}</span>
+                                            </button>
+                                        )}
+                                        {qrImageDataUrl && (
+                                            <button
+                                                type="button"
                                                 onClick={() => setShowEnlargedQrModal(true)}
                                                 className="px-2.5 py-1 rounded-md bg-sky-600/25 hover:bg-sky-600 text-sky-300 hover:text-white border border-sky-500/40 text-[10px] font-black transition flex items-center gap-1"
-                                                title="Open 320px full-contrast unobstructed QR for easy phone scanning"
+                                                title="Open 340px full-contrast unobstructed EC-L QR for instant phone scanning"
                                             >
                                                 <i className="fas fa-expand-alt"></i>
-                                                <span>Enlarge QR</span>
+                                                <span>Zoom</span>
                                             </button>
                                         )}
                                         <span className={`px-2 py-1 rounded-md text-[10px] font-mono font-bold border ${
@@ -10631,10 +10828,10 @@
                                             )}
                                         </div>
 
-                                        {/* Unobstructed 208px–224px QR Code with ISO 4-Module White Quiet Zone & 28px Center Emblem */}
+                                        {/* Unobstructed 208px–224px QR Code (Fast Scan Pure EC-L default / Branded EC-Q 24px emblem) */}
                                         <div
                                             onClick={() => qrImageDataUrl && setShowEnlargedQrModal(true)}
-                                            title={qrImageDataUrl ? 'Tap to enlarge QR (320px unobstructed scan view)' : ''}
+                                            title={qrImageDataUrl ? 'Tap to enlarge QR (340px unobstructed EC-L scan view)' : ''}
                                             className={`relative my-0.5 flex items-center justify-center bg-white group ${qrImageDataUrl ? 'cursor-zoom-in' : ''}`}
                                         >
                                             <div className="relative w-52 h-52 sm:w-56 sm:h-56 flex items-center justify-center bg-white">
@@ -10643,20 +10840,21 @@
                                                         <img
                                                             src={qrImageDataUrl}
                                                             alt="Dynamic ABA KHQR"
-                                                            style={{ imageRendering: 'pixelated' }}
                                                             className="w-52 h-52 sm:w-56 sm:h-56 object-contain"
                                                         />
-                                                        <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
-                                                            <div className="w-[28px] h-[28px] rounded-full bg-white p-[2px] shadow flex items-center justify-center">
-                                                                <div className="w-full h-full rounded-full bg-[#E1232E] flex items-center justify-center">
-                                                                    <svg viewBox="0 0 36 36" className="w-4 h-4 text-white">
-                                                                        <rect x="9.5" y="9.5" width="17" height="17" rx="1.5" fill="none" stroke="currentColor" strokeWidth="2.2" />
-                                                                        <rect x="9.5" y="9.5" width="17" height="17" rx="1.5" fill="none" stroke="currentColor" strokeWidth="2.2" transform="rotate(45 18 18)" />
-                                                                        <path d="M20.5 14.8 A 4.2 4.2 0 1 0 20.5 21.2" fill="none" stroke="currentColor" strokeWidth="2.3" strokeLinecap="round" />
-                                                                    </svg>
+                                                        {!khqrFastScanMode && (
+                                                            <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
+                                                                <div className="w-6 h-6 rounded-full bg-white p-[2px] shadow flex items-center justify-center">
+                                                                    <div className="w-full h-full rounded-full bg-[#E1232E] flex items-center justify-center">
+                                                                        <svg viewBox="0 0 36 36" className="w-3.5 h-3.5 text-white">
+                                                                            <rect x="9.5" y="9.5" width="17" height="17" rx="1.5" fill="none" stroke="currentColor" strokeWidth="2.2" />
+                                                                            <rect x="9.5" y="9.5" width="17" height="17" rx="1.5" fill="none" stroke="currentColor" strokeWidth="2.2" transform="rotate(45 18 18)" />
+                                                                            <path d="M20.5 14.8 A 4.2 4.2 0 1 0 20.5 21.2" fill="none" stroke="currentColor" strokeWidth="2.3" strokeLinecap="round" />
+                                                                        </svg>
+                                                                    </div>
                                                                 </div>
                                                             </div>
-                                                        </div>
+                                                        )}
                                                     </>
                                                 ) : (
                                                     <div className="w-52 h-52 sm:w-56 sm:h-56 rounded-xl border-2 border-dashed border-stone-200 flex flex-col items-center justify-center text-stone-400 p-3 text-center text-xs">
@@ -10709,7 +10907,23 @@
                                     </div>
                                 </div>
 
-                                {/* 1-Tap Enlarged 320px Unobstructed KHQR Scan Modal */}
+                                {/* Live EMVCo CRC-16 & QR Grid Telemetry Pill */}
+                                {khqrTelemetry && (
+                                    <div
+                                        className="w-full max-w-[330px] px-2.5 py-1.5 rounded-xl bg-slate-950/75 border border-slate-700/80 flex items-center justify-between gap-2 text-[10px] font-mono"
+                                        title={`EMVCo CRC-16: ${khqrTelemetry.crcHex || 'N/A'} • Payload: ${khqrTelemetry.length} bytes`}
+                                    >
+                                        <span className={`inline-flex items-center gap-1 font-black shrink-0 ${khqrTelemetry.valid ? 'text-emerald-400' : 'text-rose-400'}`}>
+                                            <i className={`fas ${khqrTelemetry.valid ? 'fa-check-circle' : 'fa-exclamation-triangle'} text-[10px]`}></i>
+                                            <span>{khqrTelemetry.crcOk ? 'EMV CRC OK' : 'CRC ERR'}</span>
+                                        </span>
+                                        <span className="text-slate-300 truncate">
+                                            {khqrTelemetry.version ? `V${khqrTelemetry.version} • ${khqrTelemetry.modules}×${khqrTelemetry.modules}` : `${khqrTelemetry.length}B`} • EC-{khqrTelemetry.ec} • {khqrTelemetry.length}B
+                                        </span>
+                                    </div>
+                                )}
+
+                                {/* 1-Tap Enlarged 340px Unobstructed Pure EC-L KHQR Scan Modal */}
                                 {showEnlargedQrModal && enlargedQrImageDataUrl && (
                                     <div
                                         onClick={() => setShowEnlargedQrModal(false)}
@@ -10717,12 +10931,12 @@
                                     >
                                         <div
                                             onClick={(e) => e.stopPropagation()}
-                                            className="bg-white text-slate-900 rounded-3xl p-5 sm:p-6 shadow-2xl max-w-sm w-full flex flex-col items-center text-center space-y-3 border-2 border-slate-200"
+                                            className="bg-white text-slate-900 rounded-3xl p-5 sm:p-6 shadow-2xl max-w-md w-full flex flex-col items-center text-center space-y-3 border-2 border-slate-200"
                                         >
                                             <div className="w-full flex items-center justify-between">
                                                 <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-rose-50 text-[#E1232E] text-[11px] font-black uppercase tracking-wider border border-rose-200">
-                                                    <i className="fas fa-qrcode"></i>
-                                                    <span>KHQR Scan View</span>
+                                                    <i className="fas fa-bolt"></i>
+                                                    <span>KHQR Fast Scan (EC-L)</span>
                                                 </span>
                                                 <button
                                                     type="button"
@@ -10749,13 +10963,12 @@
                                                 </div>
                                             </div>
 
-                                            {/* Pure 320px Unobstructed High-Contrast QR Image (Zero Center Logo) */}
+                                            {/* Pure 340px Unobstructed High-Contrast EC-L QR Image (Zero Center Logo) */}
                                             <div className="bg-white p-2 rounded-2xl border border-slate-200 shadow-inner flex items-center justify-center">
                                                 <img
                                                     src={enlargedQrImageDataUrl}
                                                     alt="Enlarged Unobstructed KHQR"
-                                                    style={{ imageRendering: 'pixelated' }}
-                                                    className="w-[320px] h-[320px] max-w-[76vw] max-h-[76vw] object-contain block"
+                                                    className="w-[340px] h-[340px] max-w-[82vw] max-h-[82vw] object-contain block"
                                                 />
                                             </div>
 
@@ -11036,7 +11249,7 @@
     // ========================================================================
     // 10. STANDALONE POS TERMINAL WORKSPACE
     // ========================================================================
-    const POSTerminal = ({ userProfile, activeShopId, setActiveShopId, activeShift, setActiveShift, blockingShift = null, setBlockingShift, isVirtualKeyboardEnabled, setIsVirtualKeyboardEnabled, showShiftModal, setShowShiftModal, showHistoryModal, setShowHistoryModal, showDailyReportModal, setShowDailyReportModal, showBankAutoSumModal, setShowBankAutoSumModal, showKhqrSimulatorModal, setShowKhqrSimulatorModal, skipReceiptModal = false }) => {
+    const POSTerminal = ({ userProfile, activeShopId, setActiveShopId, activeShift, setActiveShift, blockingShift = null, setBlockingShift, isVirtualKeyboardEnabled, setIsVirtualKeyboardEnabled, showShiftModal, setShowShiftModal, showHistoryModal, setShowHistoryModal, showDailyReportModal, setShowDailyReportModal, showBankAutoSumModal, setShowBankAutoSumModal, showKhqrSimulatorModal, setShowKhqrSimulatorModal, skipReceiptModal = true }) => {
         const { products, vendors, shops, devices, customers, loyaltyRules, systemConfig, currentDeviceId } = useData();
         const [searchTerm, setSearchTerm] = useState('');
         const [selectedCategory, setSelectedCategory] = useState('All');
@@ -12744,15 +12957,15 @@
                                                     </div>
                                                 </div>
                                                 <div className="min-w-0 flex-1">
-                                                    <div className="text-sm font-bold text-white truncate">{p.name}</div>
-                                                    <div className="text-xs font-mono text-slate-400 truncate mt-0.5">
+                                                    <div className="text-base font-bold text-white truncate">{p.name}</div>
+                                                    <div className="text-sm font-mono text-slate-400 truncate mt-0.5">
                                                         <span>{p.code || '-'}</span>
                                                         {p.barcode && <span> • {p.barcode}</span>}
                                                         <span className={`font-bold ${stockColor}`}> • {stockQty}</span>
                                                     </div>
                                                 </div>
                                                 <div className="text-right shrink-0">
-                                                    <div className="text-sm font-black text-emerald-400 font-mono">៛{khrFormatter.format(price)}</div>
+                                                    <div className="text-base font-black text-emerald-400 font-mono">៛{khrFormatter.format(price)}</div>
                                                 </div>
                                             </button>
                                         );
@@ -12794,26 +13007,26 @@
                                                     >
                                                         <i className="fas fa-box text-2xl"></i>
                                                     </div>
-                                                    <span className={`absolute top-1.5 right-1.5 px-1.5 py-0.5 rounded-md text-[10px] font-mono font-black bg-slate-950/85 border border-slate-700/70 ${stockBadgeColor}`}>
+                                                    <span className={`absolute top-1.5 right-1.5 px-1.5 py-0.5 rounded-md text-xs font-mono font-black bg-slate-950/85 border border-slate-700/70 ${stockBadgeColor}`}>
                                                         {stockQty}
                                                     </span>
                                                 </div>
 
                                                 {/* Product Name */}
-                                                <div className="text-xs font-bold text-white truncate leading-snug" title={p.name}>
+                                                <div className="text-sm font-bold text-white truncate leading-snug" title={p.name}>
                                                     {p.name}
                                                 </div>
 
                                                 {/* Code • Price */}
-                                                <div className="flex items-center gap-1 text-[11px] font-mono mt-1 min-w-0">
+                                                <div className="flex items-center gap-1 text-[13px] font-mono mt-1 min-w-0">
                                                     <span className="text-slate-300 font-bold truncate">{p.code || '-'}</span>
                                                     <span className="text-slate-500 shrink-0">•</span>
                                                     <span className="text-emerald-400 font-black shrink-0">៛{khrFormatter.format(price)}</span>
                                                 </div>
 
                                                 {/* Barcode */}
-                                                <div className="text-[10px] font-mono text-slate-400 truncate mt-0.5 flex items-center gap-1">
-                                                    <i className="fas fa-barcode text-[9px] text-slate-500 shrink-0"></i>
+                                                <div className="text-xs font-mono text-slate-400 truncate mt-0.5 flex items-center gap-1">
+                                                    <i className="fas fa-barcode text-[11px] text-slate-500 shrink-0"></i>
                                                     <span className="truncate">{p.barcode || 'No Barcode'}</span>
                                                 </div>
                                             </button>
@@ -12984,10 +13197,10 @@
                                                     className="min-w-0 flex-1 cursor-pointer"
                                                     title="Tap to edit quantity, price (PIN), or note"
                                                 >
-                                                    <div className="text-xs sm:text-sm font-bold text-slate-100 leading-snug break-words">
+                                                    <div className="text-sm sm:text-base font-bold text-slate-100 leading-snug break-words">
                                                         {item.name}
                                                     </div>
-                                                    <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono text-slate-400 mt-0.5">
+                                                    <div className="flex flex-wrap items-center gap-1.5 text-[13px] font-mono text-slate-400 mt-0.5">
                                                         <span className={isPriceModified ? 'text-amber-400 font-bold' : 'text-emerald-400'}>
                                                             ៛{khrFormatter.format(item.price)}
                                                         </span>
@@ -13026,7 +13239,7 @@
                                                     <button
                                                         type="button"
                                                         onClick={() => canEditLineItem && setEditingCartItem(item)}
-                                                        className="min-w-[36px] h-7 px-2 rounded-lg bg-slate-950 hover:bg-blue-600/20 text-white border border-slate-700 hover:border-blue-500 font-mono text-xs font-black transition"
+                                                        className="min-w-[38px] h-7 px-2 rounded-lg bg-slate-950 hover:bg-blue-600/20 text-white border border-slate-700 hover:border-blue-500 font-mono text-sm font-black transition"
                                                         title="Tap to enter quantity via NumPad"
                                                     >
                                                         {qty}
@@ -13289,7 +13502,7 @@
         const [showBankAutoSumModal, setShowBankAutoSumModal] = useState(false);
         const [showKhqrSimulatorModal, setShowKhqrSimulatorModal] = useState(false);
         const [skipReceiptModal, setSkipReceiptModal] = useState(() => {
-            try { return localStorage.getItem('solaris_pos_skip_receipt_v1') === 'true'; } catch (e) { return false; }
+            try { return localStorage.getItem('solaris_pos_skip_receipt_v1') !== 'false'; } catch (e) { return true; }
         });
         const handleToggleSkipReceipt = useCallback(() => {
             setSkipReceiptModal(prev => {
