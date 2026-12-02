@@ -202,6 +202,8 @@
         window.SolarisPWAManager = {
             deferredPrompt: null,
             isInstalled: false,
+            manifestReady: false,
+            swRegistered: false,
             listeners: new Set(),
             subscribe(fn) { this.listeners.add(fn); return () => this.listeners.delete(fn); },
             notify() { this.listeners.forEach(fn => { try { fn(this.getState()); } catch (e) {} }); },
@@ -209,9 +211,23 @@
                 const isStandalone = window.matchMedia('(display-mode: standalone)').matches || window.navigator.standalone === true || document.referrer.includes('android-app://');
                 const ua = window.navigator.userAgent || '';
                 const isIOS = /iPad|iPhone|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
-                return { canInstallPrompt: !!this.deferredPrompt, isInstalled: isStandalone || this.isInstalled, isIOS };
+                const isAndroid = /Android/i.test(ua);
+                const isChrome = /Chrome|CriOS/i.test(ua) && !/Edg|OPR|SamsungBrowser/i.test(ua);
+                let isInIframe = false;
+                try { isInIframe = window.self !== window.top; } catch (e) { isInIframe = true; }
+                return {
+                    canInstallPrompt: !!this.deferredPrompt,
+                    isInstalled: isStandalone || this.isInstalled,
+                    isIOS,
+                    isAndroid,
+                    isChrome,
+                    isSecureContext: Boolean(window.isSecureContext),
+                    isInIframe,
+                    manifestReady: this.manifestReady,
+                    swRegistered: this.swRegistered
+                };
             },
-            generateAppIcon(size = 512) {
+            generateAppIcon(size = 512, maskable = false) {
                 try {
                     const canvas = document.createElement('canvas');
                     canvas.width = size; canvas.height = size;
@@ -219,18 +235,42 @@
                     const grad = ctx.createLinearGradient(0, 0, size, size);
                     grad.addColorStop(0, '#1e3a8a'); grad.addColorStop(0.5, '#1d4ed8'); grad.addColorStop(1, '#0f172a');
                     ctx.fillStyle = grad; ctx.fillRect(0, 0, size, size);
-                    ctx.fillStyle = '#ffffff'; ctx.font = `900 ${Math.round(size * 0.28)}px Arial, sans-serif`;
+                    // Respect Chrome maskable safe zone (inner 80%) so icon never clips on Android adaptive shapes
+                    const scale = maskable ? 0.8 : 1;
+                    ctx.fillStyle = '#ffffff'; ctx.font = `900 ${Math.round(size * 0.28 * scale)}px Arial, sans-serif`;
                     ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-                    ctx.fillText('POS', size / 2, size * 0.43);
-                    const pillW = size * 0.56, pillH = size * 0.14;
+                    ctx.fillText('POS', size / 2, size * (maskable ? 0.44 : 0.43));
+                    const pillW = size * 0.56 * scale, pillH = size * 0.14 * scale;
+                    const pillY = size * (maskable ? 0.61 : 0.64);
                     ctx.fillStyle = '#10b981';
                     ctx.beginPath();
-                    ctx.roundRect((size - pillW) / 2, size * 0.64, pillW, pillH, pillH / 2);
+                    if (typeof ctx.roundRect === 'function') {
+                        ctx.roundRect((size - pillW) / 2, pillY, pillW, pillH, pillH / 2);
+                    } else {
+                        ctx.rect((size - pillW) / 2, pillY, pillW, pillH);
+                    }
                     ctx.fill();
-                    ctx.fillStyle = '#052e16'; ctx.font = `900 ${Math.round(size * 0.075)}px Arial, sans-serif`;
-                    ctx.fillText('TERMINAL', size / 2, size * 0.64 + pillH / 2 + 2);
+                    ctx.fillStyle = '#052e16'; ctx.font = `900 ${Math.round(size * 0.075 * scale)}px Arial, sans-serif`;
+                    ctx.fillText('TERMINAL', size / 2, pillY + pillH / 2 + 1);
                     return canvas.toDataURL('image/png');
                 } catch (e) { return ''; }
+            },
+            async triggerInstall() {
+                const promptEvt = this.deferredPrompt;
+                if (!promptEvt) return { outcome: 'unavailable' };
+                try {
+                    await promptEvt.prompt();
+                    const choice = await promptEvt.userChoice;
+                    if (choice && choice.outcome === 'accepted') {
+                        this.deferredPrompt = null;
+                        this.isInstalled = true;
+                    }
+                    this.notify();
+                    return choice || { outcome: 'dismissed' };
+                } catch (e) {
+                    this.notify();
+                    return { outcome: 'error', error: e && e.message ? e.message : 'Install prompt failed' };
+                }
             },
             enterKioskFullscreen() {
                 try {
@@ -249,130 +289,157 @@
                     }
                 } catch (e) {}
             },
+            async registerOptionalServiceWorker() {
+                try {
+                    if (!('serviceWorker' in navigator) || !window.isSecureContext) return;
+                    if (!/^https?:$/i.test(window.location.protocol)) return;
+                    const swUrl = new URL('./sw.js', window.location.href);
+                    const probe = await fetch(swUrl.href, { method: 'HEAD', cache: 'no-store' });
+                    const ctype = String(probe.headers.get('content-type') || '').toLowerCase();
+                    if (probe.ok && (ctype.includes('javascript') || ctype.includes('ecmascript'))) {
+                        const reg = await navigator.serviceWorker.register(swUrl.href, { scope: './' });
+                        this.swRegistered = Boolean(reg);
+                        this.notify();
+                    }
+                } catch (e) {}
+            },
             init(appName = 'POS Terminal') {
-                const icon192 = this.generateAppIcon(192);
-                const icon512 = this.generateAppIcon(512);
-                if (icon192) {
+                const icon192Any = this.generateAppIcon(192, false);
+                const icon512Any = this.generateAppIcon(512, false);
+                const icon192Mask = this.generateAppIcon(192, true);
+                const icon512Mask = this.generateAppIcon(512, true);
+
+                if (icon192Any) {
                     let appleIcon = document.querySelector('link[rel="apple-touch-icon"]');
                     if (!appleIcon) { appleIcon = document.createElement('link'); appleIcon.rel = 'apple-touch-icon'; document.head.appendChild(appleIcon); }
-                    appleIcon.href = icon192;
+                    appleIcon.href = icon192Any;
+
+                    let favIcon = document.querySelector('link[rel="icon"]');
+                    if (!favIcon) { favIcon = document.createElement('link'); favIcon.rel = 'icon'; favIcon.type = 'image/png'; favIcon.sizes = '192x192'; document.head.appendChild(favIcon); }
+                    favIcon.href = icon192Any;
                 }
+
+                // Resolve absolute same-origin start_url, scope & id (required by Chrome 120-157+ when using inline manifest)
+                const isHttp = /^https?:$/i.test(window.location.protocol);
+                const startUrl = isHttp ? window.location.href.split('#')[0] : '/';
+                let scopeUrl = '/';
+                try { scopeUrl = isHttp ? new URL('./', startUrl).href : '/'; } catch (e) {}
+
+                const icons = [];
+                if (icon192Any) icons.push({ src: icon192Any, sizes: '192x192', type: 'image/png', purpose: 'any' });
+                if (icon192Mask) icons.push({ src: icon192Mask, sizes: '192x192', type: 'image/png', purpose: 'maskable' });
+                if (icon512Any) icons.push({ src: icon512Any, sizes: '512x512', type: 'image/png', purpose: 'any' });
+                if (icon512Mask) icons.push({ src: icon512Mask, sizes: '512x512', type: 'image/png', purpose: 'maskable' });
+
                 const manifestObj = {
-                    name: appName, short_name: 'POS Terminal', start_url: window.location.href.split('#')[0],
-                    display: 'standalone', background_color: '#0f172a', theme_color: '#0f172a',
-                    icons: [
-                        { src: icon192, sizes: '192x192', type: 'image/png', purpose: 'any maskable' },
-                        { src: icon512, sizes: '512x512', type: 'image/png', purpose: 'any maskable' }
-                    ]
+                    id: startUrl,
+                    name: appName,
+                    short_name: appName.length <= 14 ? appName : 'POS Terminal',
+                    description: 'Fast Standalone POS Cashier Terminal',
+                    start_url: startUrl,
+                    scope: scopeUrl,
+                    display: 'standalone',
+                    display_override: ['standalone', 'minimal-ui'],
+                    orientation: 'any',
+                    background_color: '#0f172a',
+                    theme_color: '#0f172a',
+                    prefer_related_applications: false,
+                    icons
                 };
                 try {
-                    const blob = new Blob([JSON.stringify(manifestObj)], { type: 'application/manifest+json' });
+                    // Use UTF-8 data: URI instead of blob: URL so Chrome's manifest fetcher resolves absolute URLs cleanly
+                    const manifestHref = 'data:application/manifest+json;charset=utf-8,' + encodeURIComponent(JSON.stringify(manifestObj));
                     let manifestLink = document.querySelector('link[rel="manifest"]');
-                    if (!manifestLink) { manifestLink = document.createElement('link'); manifestLink.rel = 'manifest'; document.head.appendChild(manifestLink); }
-                    manifestLink.href = URL.createObjectURL(blob);
+                    if (!manifestLink) {
+                        manifestLink = document.createElement('link');
+                        manifestLink.rel = 'manifest';
+                        document.head.appendChild(manifestLink);
+                    }
+                    manifestLink.href = manifestHref;
+                    this.manifestReady = true;
+                    this.notify();
                 } catch (e) {}
             }
         };
         window.addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); window.SolarisPWAManager.deferredPrompt = e; window.SolarisPWAManager.notify(); });
         window.addEventListener('appinstalled', () => { window.SolarisPWAManager.deferredPrompt = null; window.SolarisPWAManager.isInstalled = true; window.SolarisPWAManager.notify(); });
-        // Defer canvas icon & PWA manifest generation so it never competes with Babel/React initial boot
-        window.addEventListener('DOMContentLoaded', () => {
-            const runPwaInit = () => window.SolarisPWAManager.init('POS Terminal');
-            if (typeof window.requestIdleCallback === 'function') {
-                window.requestIdleCallback(runPwaInit, { timeout: 2500 });
-            } else {
-                setTimeout(runPwaInit, 1200);
-            }
-        });
+        // Inject manifest immediately during <head> parse so Chrome v157+ detects PWA installability right away
+        try {
+            const cachedAppName = localStorage.getItem('solaris_cached_app_name') || 'POS Terminal';
+            window.SolarisPWAManager.init(cachedAppName);
+        } catch (e) {
+            window.SolarisPWAManager.init('POS Terminal');
+        }
+        window.addEventListener('load', () => {
+            window.SolarisPWAManager.registerOptionalServiceWorker();
+        }, { once: true });
 
-        // Always-On Keep-Awake Engine (POS Terminal Never Sleeps or Locks While Open)
+        // Lightweight Keep-Awake Engine (Native WakeLock first; zero heavy hidden video RAM on 2GB devices)
         window.SolarisKeepAwakeManager = {
-            wakeLock: null, noSleepVideo: null, noSleepCanvas: null, noSleepDrawTimer: null, watchdogTimer: null,
-            isActive: false, started: false, listeners: new Set(),
-            subscribe(fn) { this.listeners.add(fn); try { fn(this.getState()); } catch (e) {} return () => this.listeners.delete(fn); },
-            notify() { const st = this.getState(); this.listeners.forEach(fn => { try { fn(st); } catch (e) {} }); },
+            isActive: false,
+            _wakeLock: null,
+            _started: false,
+            _listeners: new Set(),
+
             getState() {
-                const hasNativeLock = !!(this.wakeLock && !this.wakeLock.released);
-                const hasVideoLock = !!(this.noSleepVideo && !this.noSleepVideo.paused);
-                return { isActive: hasNativeLock || hasVideoLock || this.isActive, mode: hasNativeLock ? 'WakeLock' : (hasVideoLock ? 'NoSleep' : 'Standby') };
+                return { isActive: this.isActive };
             },
-            async requestNativeWakeLock() {
-                if (typeof navigator === 'undefined' || !('wakeLock' in navigator) || document.visibilityState !== 'visible') return false;
-                if (this.wakeLock && !this.wakeLock.released) { this.isActive = true; return true; }
+
+            subscribe(fn) {
+                if (typeof fn !== 'function') return () => {};
+                this._listeners.add(fn);
+                try { fn(this.getState()); } catch (e) {}
+                return () => this._listeners.delete(fn);
+            },
+
+            notify() {
+                const st = this.getState();
+                this._listeners.forEach(fn => { try { fn(st); } catch (e) {} });
+            },
+
+            async requestWakeLock() {
                 try {
-                    const sentinel = await navigator.wakeLock.request('screen');
-                    this.wakeLock = sentinel; this.isActive = true;
-                    sentinel.addEventListener('release', () => {
-                        this.wakeLock = null; this.notify();
-                        if (document.visibilityState === 'visible') setTimeout(() => this.requestNativeWakeLock(), 500);
+                    if (!('wakeLock' in navigator) || document.visibilityState !== 'visible') return false;
+                    if (this._wakeLock && !this._wakeLock.released) {
+                        if (!this.isActive) { this.isActive = true; this.notify(); }
+                        return true;
+                    }
+                    const lock = await navigator.wakeLock.request('screen');
+                    this._wakeLock = lock;
+                    this.isActive = true;
+                    this.notify();
+                    lock.addEventListener('release', () => {
+                        if (this._wakeLock === lock) this._wakeLock = null;
+                        this.isActive = false;
+                        this.notify();
                     });
-                    this.notify(); return true;
-                } catch (e) { this.notify(); return false; }
-            },
-            startNoSleepVideoFallback() {
-                try {
-                    if (this.noSleepVideo && !this.noSleepVideo.paused) { this.isActive = true; this.notify(); return true; }
-                    if (!this.noSleepCanvas) {
-                        const c = document.createElement('canvas'); c.width = 2; c.height = 2;
-                        const ctx = c.getContext('2d'); if (ctx) { ctx.fillStyle = '#0f172a'; ctx.fillRect(0, 0, 2, 2); }
-                        this.noSleepCanvas = c;
-                    }
-                    if (!this.noSleepDrawTimer && this.noSleepCanvas) {
-                        let toggle = false;
-                        this.noSleepDrawTimer = setInterval(() => {
-                            const ctx = this.noSleepCanvas.getContext('2d');
-                            if (ctx) { toggle = !toggle; ctx.fillStyle = toggle ? '#0f172a' : '#111827'; ctx.fillRect(0, 0, 2, 2); }
-                        }, 10000);
-                    }
-                    if (typeof this.noSleepCanvas.captureStream !== 'function') return false;
-                    if (!this.noSleepVideo) {
-                        const v = document.createElement('video');
-                        v.muted = true; v.loop = true; v.playsInline = true;
-                        v.setAttribute('muted', ''); v.setAttribute('playsinline', ''); v.setAttribute('webkit-playsinline', '');
-                        v.style.cssText = 'position:fixed;bottom:0;left:0;width:1px;height:1px;opacity:0.001;pointer-events:none;z-index:-1;';
-                        v.srcObject = this.noSleepCanvas.captureStream(1);
-                        document.body.appendChild(v); this.noSleepVideo = v;
-                    }
-                    const p = this.noSleepVideo.play();
-                    if (p && typeof p.then === 'function') p.then(() => { this.isActive = true; this.notify(); }).catch(() => {});
                     return true;
-                } catch (e) { return false; }
-            },
-            async engage(fromGesture = false) {
-                const ok = await this.requestNativeWakeLock();
-                // Avoid allocating hidden captureStream <video> (~80-120MB RAM on 2GB devices) when native WakeLock is active
-                const supportsNativeWakeLock = typeof navigator !== 'undefined' && 'wakeLock' in navigator;
-                if (!ok && (!supportsNativeWakeLock || fromGesture)) {
-                    this.startNoSleepVideoFallback();
+                } catch (e) {
+                    return false;
                 }
-                this.notify();
             },
+
             start() {
-                if (this.started) { this.engage(false); return; }
-                this.started = true; this.engage(false);
-                const onGesture = () => this.engage(true);
-                const onVis = () => { if (document.visibilityState === 'visible') this.engage(false); };
-                window.addEventListener('pointerdown', onGesture, { passive: true });
-                window.addEventListener('touchstart', onGesture, { passive: true });
-                window.addEventListener('keydown', onGesture, { passive: true });
-                document.addEventListener('visibilitychange', onVis);
-                window.addEventListener('focus', onVis);
-                window.addEventListener('pageshow', onVis);
-                this.watchdogTimer = setInterval(() => {
-                    if (document.visibilityState === 'visible' && !this.getState().isActive) this.engage(false);
-                }, 30000);
+                if (this._started) {
+                    this.requestWakeLock();
+                    return;
+                }
+                this._started = true;
+                this.requestWakeLock();
+                const onVisible = () => {
+                    if (document.visibilityState === 'visible') this.requestWakeLock();
+                };
+                document.addEventListener('visibilitychange', onVisible);
+                window.addEventListener('pointerdown', onVisible, { passive: true, once: true });
             }
         };
 
-        // ====================================================================
-        // KHQR PAYMENT RECEIVED VOICE ANNOUNCEMENT ENGINE (KHMER FEMALE DEFAULT)
-        // Lives globally so voice continues smoothly even after PaymentModal closes
-        // ====================================================================
+        // KHQR Auto-Verified Voice Announcer (Khmer Female Default, English & Bilingual Support)
         window.SolarisVoiceAnnouncer = {
             STORAGE_KEY: 'solaris_pos_voice_announcer_v1',
             VALID_LANGS: ['km', 'en', 'both'],
             enabled: true,
-            lang: 'km', // Default: Khmer Female Voice ('km'), plus 'en' and 'both'
+            lang: 'km',
             rate: 0.94,
             pitch: 1.06,
             volume: 1.0,
@@ -3859,7 +3926,18 @@
     };
 
     const InstallAppModal = ({ show, onClose, appName = 'POS Terminal' }) => {
-        const [pwaState, setPwaState] = useState(() => window.SolarisPWAManager?.getState() || { canInstallPrompt: false, isInstalled: false, isIOS: false });
+        const [pwaState, setPwaState] = useState(() => window.SolarisPWAManager?.getState() || {
+            canInstallPrompt: false,
+            isInstalled: false,
+            isIOS: false,
+            isAndroid: false,
+            isChrome: false,
+            isSecureContext: true,
+            isInIframe: false,
+            manifestReady: false,
+            swRegistered: false
+        });
+        const [installing, setInstalling] = useState(false);
 
         useEffect(() => {
             if (!show || !window.SolarisPWAManager) return;
@@ -3870,40 +3948,121 @@
         if (!show) return null;
 
         const handleInstall = async () => {
-            const promptEvt = window.SolarisPWAManager?.deferredPrompt;
-            if (!promptEvt) return;
+            if (!window.SolarisPWAManager?.deferredPrompt || installing) return;
+            setInstalling(true);
             try {
-                promptEvt.prompt();
-                await promptEvt.userChoice;
-                window.SolarisPWAManager.deferredPrompt = null;
-                window.SolarisPWAManager.notify();
-            } catch (e) {}
-            onClose();
+                const res = await window.SolarisPWAManager.triggerInstall();
+                if (res && res.outcome === 'accepted') onClose();
+            } finally {
+                setInstalling(false);
+            }
         };
 
         return (
-            <Modal show={show} onClose={onClose} maxWidth="max-w-sm">
+            <Modal show={show} onClose={onClose} maxWidth="max-w-md">
                 <ModalHeader title={`Install ${appName}`} onClose={onClose} />
                 <ModalBody>
-                    <div className="space-y-3 text-xs sm:text-sm text-slate-300">
+                    <div className="space-y-3.5 text-xs sm:text-sm text-slate-300">
                         {pwaState.isInstalled ? (
-                            <p className="text-emerald-400 font-bold">This POS app is already installed in standalone mode.</p>
+                            <div className="p-3.5 rounded-xl bg-emerald-500/15 border border-emerald-500/35 text-emerald-300 font-bold flex items-center gap-2.5">
+                                <i className="fas fa-check-circle text-lg shrink-0"></i>
+                                <span>This POS app is already installed and running in standalone mode.</span>
+                            </div>
+                        ) : pwaState.isInIframe ? (
+                            <div className="p-3.5 rounded-xl bg-amber-500/15 border border-amber-500/40 text-amber-200 space-y-1.5">
+                                <div className="font-black text-amber-300 flex items-center gap-2">
+                                    <i className="fas fa-exclamation-triangle"></i>
+                                    <span>Opened Inside Preview Frame</span>
+                                </div>
+                                <p className="text-xs leading-relaxed">
+                                    Chrome blocks PWA installation inside embedded iframes. Open the app directly in its own HTTPS Chrome tab (e.g. your hosted URL) to install it to your Home Screen or Desktop.
+                                </p>
+                            </div>
+                        ) : !pwaState.isSecureContext ? (
+                            <div className="p-3.5 rounded-xl bg-rose-500/15 border border-rose-500/40 text-rose-200 space-y-1.5">
+                                <div className="font-black text-rose-300 flex items-center gap-2">
+                                    <i className="fas fa-lock-open"></i>
+                                    <span>HTTPS Required by Chrome</span>
+                                </div>
+                                <p className="text-xs leading-relaxed">
+                                    Chrome requires <strong>https://</strong> (or <strong>localhost</strong>) to enable Add to Home Screen / Install App. Local <code>file://</code> pages cannot be installed as apps.
+                                </p>
+                            </div>
                         ) : pwaState.canInstallPrompt ? (
-                            <p>Install <strong>{appName}</strong> onto your home screen for instant full-screen kiosk startup.</p>
+                            <div className="p-3.5 rounded-xl bg-blue-500/15 border border-blue-500/35 text-slate-200 space-y-2">
+                                <div className="font-black text-blue-300 flex items-center gap-2">
+                                    <i className="fas fa-mobile-alt"></i>
+                                    <span>Ready for 1-Tap Chrome Install</span>
+                                </div>
+                                <p className="text-xs leading-relaxed">
+                                    Install <strong>{appName}</strong> onto your Home Screen / Desktop for instant full-screen kiosk launch with no address bar.
+                                </p>
+                            </div>
                         ) : pwaState.isIOS ? (
-                            <p>On iPad / iPhone Safari, tap the <strong>Share</strong> icon and choose <strong>Add to Home Screen</strong>.</p>
+                            <div className="p-3.5 rounded-xl bg-slate-900/80 border border-slate-700 space-y-2">
+                                <div className="font-black text-white">Install on iPad / iPhone (Safari)</div>
+                                <ol className="list-decimal list-inside space-y-1 text-xs text-slate-300">
+                                    <li>Tap the <strong>Share</strong> icon <i className="fas fa-share-square text-sky-400 mx-0.5"></i> in Safari.</li>
+                                    <li>Scroll down and tap <strong>Add to Home Screen</strong>.</li>
+                                    <li>Tap <strong>Add</strong> in the top-right corner.</li>
+                                </ol>
+                            </div>
+                        ) : pwaState.isAndroid ? (
+                            <div className="p-3.5 rounded-xl bg-slate-900/80 border border-slate-700 space-y-2">
+                                <div className="font-black text-white flex items-center gap-2">
+                                    <i className="fab fa-chrome text-emerald-400"></i>
+                                    <span>Install on Chrome Android</span>
+                                </div>
+                                <ol className="list-decimal list-inside space-y-1.5 text-xs text-slate-300">
+                                    <li>Tap the Chrome menu <strong>⋮</strong> (top-right corner).</li>
+                                    <li>Tap <strong>Add to Home screen</strong> (or <strong>Install app</strong>).</li>
+                                    <li>Select <strong>Install</strong> to create the full-screen POS app icon.</li>
+                                </ol>
+                            </div>
                         ) : (
-                            <p>Open your browser menu and select <strong>Install App</strong> or <strong>Add to Home Screen</strong>.</p>
+                            <div className="p-3.5 rounded-xl bg-slate-900/80 border border-slate-700 space-y-2">
+                                <div className="font-black text-white flex items-center gap-2">
+                                    <i className="fab fa-chrome text-blue-400"></i>
+                                    <span>Install on Chrome Desktop (v157+)</span>
+                                </div>
+                                <ol className="list-decimal list-inside space-y-1.5 text-xs text-slate-300">
+                                    <li>Click the <strong>Install</strong> icon in the right side of the address bar, <em>or</em></li>
+                                    <li>Click Chrome Menu <strong>⋮</strong> &rarr; <strong>Cast, save, and share</strong> &rarr; <strong>Install page as app…</strong></li>
+                                    <li>Click <strong>Install</strong> to pin <strong>{appName}</strong> as a standalone window.</li>
+                                </ol>
+                            </div>
                         )}
+
+                        {/* Compact Chrome PWA Readiness Indicators */}
+                        <div className="grid grid-cols-3 gap-1.5 pt-1 text-[10px] font-bold">
+                            <div className={`px-2 py-1.5 rounded-lg border text-center ${pwaState.isSecureContext ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300' : 'bg-rose-500/10 border-rose-500/30 text-rose-300'}`}>
+                                <i className={`fas ${pwaState.isSecureContext ? 'fa-lock' : 'fa-unlock'} mr-1`}></i>
+                                {pwaState.isSecureContext ? 'HTTPS OK' : 'Not HTTPS'}
+                            </div>
+                            <div className={`px-2 py-1.5 rounded-lg border text-center ${pwaState.manifestReady ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300' : 'bg-amber-500/10 border-amber-500/30 text-amber-300'}`}>
+                                <i className={`fas ${pwaState.manifestReady ? 'fa-check' : 'fa-clock'} mr-1`}></i>
+                                {pwaState.manifestReady ? 'Manifest OK' : 'Pending'}
+                            </div>
+                            <div className={`px-2 py-1.5 rounded-lg border text-center ${!pwaState.isInIframe ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300' : 'bg-amber-500/10 border-amber-500/30 text-amber-300'}`}>
+                                <i className={`fas ${!pwaState.isInIframe ? 'fa-window-maximize' : 'fa-columns'} mr-1`}></i>
+                                {!pwaState.isInIframe ? 'Top Tab' : 'In Frame'}
+                            </div>
+                        </div>
                     </div>
                 </ModalBody>
                 <ModalFooter>
                     <button type="button" onClick={onClose} className="px-4 py-2 rounded-xl bg-slate-700 hover:bg-slate-600 text-slate-200 font-bold text-xs">
                         Close
                     </button>
-                    {pwaState.canInstallPrompt && (
-                        <button type="button" onClick={handleInstall} className="px-5 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-black text-xs">
-                            Install Now
+                    {pwaState.canInstallPrompt && !pwaState.isInstalled && (
+                        <button
+                            type="button"
+                            disabled={installing}
+                            onClick={handleInstall}
+                            className="px-5 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-black text-xs flex items-center gap-1.5 shadow-lg shadow-blue-900/30"
+                        >
+                            {installing ? <div className="loader w-3.5 h-3.5"></div> : <i className="fas fa-download"></i>}
+                            <span>Install Now</span>
                         </button>
                     )}
                 </ModalFooter>
@@ -4853,15 +5012,27 @@
                                                 ? 'bg-amber-400 animate-pulse'
                                                 : 'bg-emerald-400'
                                 }`}></span>
-                                <i className={`fas fa-sync-alt text-xs ${isBusy ? 'fa-spin text-blue-400' : ''}`}></i>
-                                <span className="hidden xl:inline">{statusLabel}</span>
+                                <i className={`fas fa-sync-alt text-[11px] ${isBusy ? 'fa-spin' : ''}`}></i>
+                                <span className="hidden md:inline">{statusLabel}</span>
                             </button>
                         );
                     })()}
                 </div>
 
-                {/* Right: User Login Profile Dropdown */}
+                {/* Right: Install App Pill (when prompt available) + User Login Profile Dropdown */}
                 <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
+                    {!pwaState.isInstalled && pwaState.canInstallPrompt && (
+                        <button
+                            type="button"
+                            onClick={onOpenInstallModal}
+                            className="h-8 sm:h-9 px-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white border border-blue-400/50 text-xs font-black flex items-center gap-1.5 shadow-md shadow-blue-950/40 transition active:scale-95 shrink-0"
+                            title="Install POS Terminal to Home Screen / Desktop"
+                        >
+                            <i className="fas fa-download text-[11px]"></i>
+                            <span className="hidden sm:inline">Install App</span>
+                        </button>
+                    )}
+
                     {/* Cashier Profile & Tools Dropdown Menu */}
                     <div className="relative" ref={userMenuRef}>
                         <button
@@ -5020,32 +5191,29 @@
                                         <i className="fas fa-external-link-alt text-[10px] text-slate-400 shrink-0"></i>
                                     </a>
 
-                                    <div className="border-t border-slate-800 my-1"></div>
-
-                                    {/* Skip Receipt Modal After Completed Sale Toggle */}
-                                    <div className="px-2 py-1.5">
-                                        <div className="flex items-center justify-between gap-2">
-                                            <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
-                                                <i className={`fas fa-receipt text-[10px] ${skipReceiptModal ? 'text-emerald-400' : 'text-slate-500'}`}></i>
-                                                <span>Skip Rec</span>
+                                    {/* Install App / Add to Home Screen (Chrome Desktop & Android) */}
+                                    {!pwaState.isInstalled && (
+                                        <button
+                                            type="button"
+                                            onClick={() => { setShowUserMenu(false); onOpenInstallModal && onOpenInstallModal(); }}
+                                            className={`w-full px-3 py-2 rounded-xl text-xs font-bold flex items-center justify-between gap-2 transition text-left ${
+                                                pwaState.canInstallPrompt
+                                                    ? 'bg-blue-600/20 hover:bg-blue-600 text-blue-300 hover:text-white border border-blue-500/40'
+                                                    : 'hover:bg-slate-800 text-slate-200'
+                                            }`}
+                                            title="Install POS Terminal to Home Screen or Desktop"
+                                        >
+                                            <span className="flex items-center gap-2.5 min-w-0">
+                                                <i className="fas fa-download text-blue-400 w-4 text-center"></i>
+                                                <span className="truncate">Install App / Home Screen</span>
                                             </span>
-                                            <button
-                                                type="button"
-                                                onClick={onToggleSkipReceipt}
-                                                className={`px-2.5 py-0.5 rounded-md text-[10px] font-black border transition ${
-                                                    skipReceiptModal
-                                                        ? 'bg-emerald-600/20 text-emerald-300 border-emerald-500/40 hover:bg-emerald-600 hover:text-white'
-                                                        : 'bg-slate-800 text-slate-400 border-slate-700 hover:text-white'
-                                                }`}
-                                                title={skipReceiptModal ? 'Skip Receipt is ON — goes straight to new sale' : 'Skip Receipt is OFF — shows Receipt modal after checkout'}
-                                            >
-                                                {skipReceiptModal ? 'ON' : 'OFF'}
-                                            </button>
-                                        </div>
-                                        <div className="text-[10px] text-slate-500 mt-0.5">
-                                            {skipReceiptModal ? 'Auto-skip receipt popup to new sale' : 'Show receipt popup after bill'}
-                                        </div>
-                                    </div>
+                                            {pwaState.canInstallPrompt && (
+                                                <span className="px-1.5 py-0.5 rounded bg-blue-500 text-white text-[9px] font-black uppercase shrink-0">
+                                                    Ready
+                                                </span>
+                                            )}
+                                        </button>
+                                    )}
 
                                     <div className="border-t border-slate-800 my-1"></div>
 
