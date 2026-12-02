@@ -2157,6 +2157,18 @@
         BANK_AUTOSUM_REVIEW_ALLOWED_ROLES.includes(String(userProfile?.role || '').trim());
 
     // Shift Ownership & Manager/Admin Override Helpers ("Your login session, your shift, your responsibility")
+    const isAdminUser = (userProfile) =>
+        String(userProfile?.role || '').trim() === 'Admin';
+    const getUserAccessibleShops = (shops = [], userProfile = null) => {
+        const list = Array.isArray(shops) ? shops : [];
+        if (isAdminUser(userProfile)) return list;
+        const assigned = Array.isArray(userProfile?.assignedShops)
+            ? userProfile.assignedShops.map(id => String(id || '').trim()).filter(Boolean)
+            : [];
+        if (assigned.length === 0) return [];
+        const assignedSet = new Set(assigned);
+        return list.filter(s => s?.id && assignedSet.has(String(s.id).trim()));
+    };
     const SHIFT_OVERRIDE_ALLOWED_ROLES = ['Admin', 'Shop Manager'];
     const canForceCloseOtherShift = (userProfile) =>
         SHIFT_OVERRIDE_ALLOWED_ROLES.includes(String(userProfile?.role || '').trim());
@@ -7532,13 +7544,19 @@
     // --- Shift Report Sub-Tab Panel (Opening & Closed Shifts for Cashier / Managers) ---
     const ShiftReportPanel = ({ active = true, shopId, shopName = 'Shop', userProfile, activeShift = null, todaySales = [], onSwitchToShiftTab }) => {
         const { shops } = useData();
-        const canFreelySelectShop = canSelectShiftShop(userProfile);
+        const isAdmin = isAdminUser(userProfile);
         const canViewAllCashiers = canAccessDailySalesSummary(userProfile);
 
         const selectableShops = useMemo(
-            () => [...(shops || [])].sort((a, b) => String(a?.name || '').localeCompare(String(b?.name || ''))),
-            [shops]
+            () => [...getUserAccessibleShops(shops, userProfile)].sort((a, b) => String(a?.name || '').localeCompare(String(b?.name || ''))),
+            [shops, userProfile]
         );
+        const accessibleShopIdsSet = useMemo(
+            () => new Set(selectableShops.map(s => String(s.id).trim()).filter(Boolean)),
+            [selectableShops]
+        );
+        const canFreelySelectShop = isAdmin || (canSelectShiftShop(userProfile) && selectableShops.length > 1);
+
         const shopById = useMemo(() => {
             const map = new Map();
             (shops || []).forEach(s => {
@@ -7547,18 +7565,35 @@
             return map;
         }, [shops]);
 
-        const [selectedShopFilter, setSelectedShopFilter] = useState(() => shopId || (canFreelySelectShop ? 'ALL' : ''));
+        const [selectedShopFilter, setSelectedShopFilter] = useState(() => shopId || (isAdmin ? 'ALL' : (selectableShops[0]?.id || '')));
 
         useEffect(() => {
             if (!canFreelySelectShop) {
-                setSelectedShopFilter(shopId || '');
-            } else if (shopId) {
-                setSelectedShopFilter(prev => (prev === 'ALL' ? prev : shopId));
+                const lockedId = (shopId && accessibleShopIdsSet.has(String(shopId).trim()))
+                    ? shopId
+                    : (selectableShops[0]?.id || '');
+                setSelectedShopFilter(lockedId);
+            } else if (isAdmin) {
+                if (shopId) {
+                    setSelectedShopFilter(prev => (prev === 'ALL' ? prev : shopId));
+                }
+            } else {
+                setSelectedShopFilter(prev => {
+                    if (prev && prev !== 'ALL' && accessibleShopIdsSet.has(String(prev).trim())) return prev;
+                    if (shopId && accessibleShopIdsSet.has(String(shopId).trim())) return shopId;
+                    return selectableShops[0]?.id || '';
+                });
             }
-        }, [shopId, canFreelySelectShop]);
+        }, [shopId, canFreelySelectShop, isAdmin, accessibleShopIdsSet, selectableShops]);
 
-        const effectiveShopFilter = canFreelySelectShop ? (selectedShopFilter || 'ALL') : (shopId || '');
-        const isAllShopsMode = canFreelySelectShop && effectiveShopFilter === 'ALL';
+        const effectiveShopFilter = isAdmin
+            ? (selectedShopFilter || 'ALL')
+            : (canFreelySelectShop
+                ? ((selectedShopFilter && selectedShopFilter !== 'ALL' && accessibleShopIdsSet.has(String(selectedShopFilter).trim()))
+                    ? selectedShopFilter
+                    : ((shopId && accessibleShopIdsSet.has(String(shopId).trim())) ? shopId : (selectableShops[0]?.id || '')))
+                : ((shopId && accessibleShopIdsSet.has(String(shopId).trim())) ? shopId : (selectableShops[0]?.id || '')));
+        const isAllShopsMode = isAdmin && effectiveShopFilter === 'ALL';
         const baseShopObj = useMemo(() => shopById.get(shopId) || null, [shopById, shopId]);
         const activeFilterShopObj = useMemo(
             () => (!isAllShopsMode ? (shopById.get(effectiveShopFilter) || baseShopObj) : null),
@@ -7593,6 +7628,10 @@
 
             const ingest = (raw) => {
                 if (!raw || !raw.id) return;
+                if (!isAdmin) {
+                    const rawShopId = String(raw.shopId || '').trim();
+                    if (!rawShopId || !accessibleShopIdsSet.has(rawShopId)) return;
+                }
                 if (!isAllShopsMode && effectiveShopFilter && raw.shopId && String(raw.shopId) !== String(effectiveShopFilter)) return;
                 const prev = byId.get(raw.id) || {};
                 const merged = { ...prev, ...raw };
@@ -7644,7 +7683,7 @@
             });
 
             return list;
-        }, [isAllShopsMode, effectiveShopFilter, activeShift]);
+        }, [isAdmin, accessibleShopIdsSet, isAllShopsMode, effectiveShopFilter, activeShift]);
 
         useEffect(() => {
             if (!active) return;
@@ -8054,7 +8093,7 @@
                             </div>
 
                             <div className="flex flex-wrap items-center gap-2">
-                                {/* Role-Based Shop Name Filter: Dropdown for Admin/Shop Manager, Locked Badge for Supervisor/Staff */}
+                                {/* Role-Based Shop Name Filter: Dropdown for Admin / Multi-Shop Manager, Locked Badge for Single-Shop Manager / Supervisor / Staff */}
                                 {canFreelySelectShop ? (
                                     <div className="relative">
                                         <i className="fas fa-store text-orange-400 text-[11px] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"></i>
@@ -8072,7 +8111,9 @@
                                             className="h-8 bg-slate-950/80 text-white font-bold pl-7 pr-7 rounded-xl border border-slate-700 hover:border-blue-500 focus:border-blue-500 outline-none text-[11px] cursor-pointer appearance-none max-w-[190px] truncate transition"
                                             title="Select Shop Name to filter Shift Report"
                                         >
-                                            <option value="ALL">All Shops ({selectableShops.length})</option>
+                                            {isAdmin && (
+                                                <option value="ALL">All Shops ({selectableShops.length})</option>
+                                            )}
                                             {selectableShops.map(s => (
                                                 <option key={s.id} value={s.id}>{s.name}</option>
                                             ))}
@@ -8442,11 +8483,11 @@
 
         const isOwnOpenShift = isShiftOwnedByUser(currentShift, userProfile);
         const canOverrideOtherShift = canForceCloseOtherShift(userProfile);
-        const canFreelySelectShop = canSelectShiftShop(userProfile);
         const selectableShops = useMemo(
-            () => [...(shops || [])].sort((a, b) => String(a?.name || '').localeCompare(String(b?.name || ''))),
-            [shops]
+            () => [...getUserAccessibleShops(shops, userProfile)].sort((a, b) => String(a?.name || '').localeCompare(String(b?.name || ''))),
+            [shops, userProfile]
         );
+        const canFreelySelectShop = isAdminUser(userProfile) || (canSelectShiftShop(userProfile) && selectableShops.length > 1);
 
         // Lock modal mode on mount so opening a shift NEVER flashes Close Shift for 1ms before unmount
         const [modalMode, setModalMode] = useState(() => (isOwnOpenShift ? 'close' : 'open'));
@@ -9721,9 +9762,9 @@
     // --- Bank AutoSum Modal (Live Shift ABA PayWay Feed + Date Range Review Mode) ---
     const BankAutoSumModal = ({ show, onClose, currentShift, shop, userProfile = null }) => {
         const { shops } = useData();
+        const isAdmin = isAdminUser(userProfile);
         const isOwnedShift = isShiftOwnedByUser(currentShift, userProfile);
         const canReviewAll = canReviewBankAutoSumWithoutShift(userProfile);
-        const canFreelySelectShop = canSelectShiftShop(userProfile);
         const canAccess = isOwnedShift || canReviewAll;
 
         const toLocalDateStr = (d) => {
@@ -9749,15 +9790,14 @@
             return isNaN(dt.getTime()) ? 0 : dt.getTime();
         };
 
-        const selectableShops = useMemo(() => {
-            if (canFreelySelectShop) {
-                return [...(shops || [])].sort((a, b) => String(a?.name || '').localeCompare(String(b?.name || '')));
-            }
-            const assigned = userProfile?.assignedShops || [];
-            return (shops || [])
-                .filter(s => assigned.includes(s.id) || (shop?.id && s.id === shop.id))
-                .sort((a, b) => String(a?.name || '').localeCompare(String(b?.name || '')));
-        }, [shops, canFreelySelectShop, userProfile?.assignedShops, shop?.id]);
+        const selectableShops = useMemo(
+            () => [...getUserAccessibleShops(shops, userProfile)].sort((a, b) => String(a?.name || '').localeCompare(String(b?.name || ''))),
+            [shops, userProfile]
+        );
+        const accessibleShopIdsSet = useMemo(
+            () => new Set(selectableShops.map(s => String(s.id).trim()).filter(Boolean)),
+            [selectableShops]
+        );
 
         const [payments, setPayments] = useState([]);
         const [loading, setLoading] = useState(false);
@@ -9767,26 +9807,35 @@
         const [datePreset, setDatePreset] = useState(() => (canReviewAll ? 'TODAY' : 'SHIFT')); // 'TODAY' | 'YESTERDAY' | 'WEEK' | 'CUSTOM' | 'SHIFT'
         const [customStartDate, setCustomStartDate] = useState(() => toLocalDateStr(new Date()));
         const [customEndDate, setCustomEndDate] = useState(() => toLocalDateStr(new Date()));
-        const [selectedShopFilter, setSelectedShopFilter] = useState(() => shop?.id || (canFreelySelectShop ? 'ALL' : ''));
+        const [selectedShopFilter, setSelectedShopFilter] = useState(() => {
+            if (shop?.id && (isAdmin || accessibleShopIdsSet.has(String(shop.id).trim()))) return shop.id;
+            return isAdmin ? 'ALL' : (selectableShops[0]?.id || '');
+        });
 
         // Reset/sync defaults cleanly when modal opens or user/shop context changes
         useEffect(() => {
             if (!show) return;
+            const validShopId = (shop?.id && (isAdmin || accessibleShopIdsSet.has(String(shop.id).trim())))
+                ? shop.id
+                : (selectableShops[0]?.id || '');
             if (!canReviewAll) {
                 setDatePreset('SHIFT');
-                setSelectedShopFilter(shop?.id || '');
+                setSelectedShopFilter(validShopId);
             } else {
                 setDatePreset(prev => {
                     if (prev === 'SHIFT' && !isOwnedShift) return 'TODAY';
                     return prev || 'TODAY';
                 });
-                if (!canFreelySelectShop) {
-                    setSelectedShopFilter(shop?.id || selectableShops[0]?.id || '');
-                } else if (shop?.id) {
-                    setSelectedShopFilter(prev => (prev === 'ALL' ? prev : shop.id));
+                if (!isAdmin) {
+                    setSelectedShopFilter(prev => {
+                        if (prev && prev !== 'ALL' && accessibleShopIdsSet.has(String(prev).trim())) return prev;
+                        return validShopId;
+                    });
+                } else if (validShopId) {
+                    setSelectedShopFilter(prev => (prev === 'ALL' ? prev : validShopId));
                 }
             }
-        }, [show, canReviewAll, canFreelySelectShop, isOwnedShift, shop?.id, selectableShops]);
+        }, [show, canReviewAll, isAdmin, accessibleShopIdsSet, isOwnedShift, shop?.id, selectableShops]);
 
         const effectivePreset = canReviewAll
             ? (datePreset === 'SHIFT' && !isOwnedShift ? 'TODAY' : datePreset)
@@ -9876,18 +9925,21 @@
             };
         }, [effectivePreset, isOwnedShift, currentShift, customStartDate, customEndDate]);
 
-        const effectiveShopId = canFreelySelectShop
+        const effectiveShopId = isAdmin
             ? (selectedShopFilter || shop?.id || 'ALL')
-            : (selectedShopFilter || shop?.id || selectableShops[0]?.id || '');
-        const isAllShopsMode = canFreelySelectShop && effectiveShopId === 'ALL';
+            : ((selectedShopFilter && selectedShopFilter !== 'ALL' && accessibleShopIdsSet.has(String(selectedShopFilter).trim()))
+                ? selectedShopFilter
+                : ((shop?.id && accessibleShopIdsSet.has(String(shop.id).trim())) ? shop.id : (selectableShops[0]?.id || '')));
+        const isAllShopsMode = isAdmin && effectiveShopId === 'ALL';
         const activeTargetShop = useMemo(
-            () => (isAllShopsMode ? null : (selectableShops.find(s => s.id === effectiveShopId) || shop || null)),
-            [isAllShopsMode, selectableShops, effectiveShopId, shop]
+            () => (isAllShopsMode ? null : (selectableShops.find(s => s.id === effectiveShopId) || null)),
+            [isAllShopsMode, selectableShops, effectiveShopId]
         );
 
         const chatIdToShopNameMap = useMemo(() => {
             const map = new Map();
-            (shops || []).forEach(s => {
+            const scopedShops = isAdmin ? (shops || []) : selectableShops;
+            scopedShops.forEach(s => {
                 const rawChat = String(s?.khqrConfig?.paywayChatId || '').trim();
                 if (!rawChat) return;
                 rawChat.split(/[\s,|;]+/)
@@ -9898,7 +9950,7 @@
                     });
             });
             return map;
-        }, [shops]);
+        }, [isAdmin, shops, selectableShops]);
 
         const shopScopeMeta = useMemo(() => {
             if (isAllShopsMode) {
@@ -10100,7 +10152,7 @@
                                     </div>
 
                                     <div className="flex items-center gap-2">
-                                        {canFreelySelectShop ? (
+                                        {isAdmin ? (
                                             <div className="relative">
                                                 <i className="fas fa-store text-orange-400 text-[11px] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"></i>
                                                 <select
@@ -10132,9 +10184,13 @@
                                                 <i className="fas fa-chevron-down text-[9px] text-slate-400 absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none"></i>
                                             </div>
                                         ) : (
-                                            <span className="h-8 px-2.5 rounded-xl bg-slate-950/70 text-slate-200 border border-slate-700 text-[11px] font-bold inline-flex items-center gap-1.5 select-none">
+                                            <span
+                                                className="h-8 px-2.5 rounded-xl bg-slate-950/70 text-slate-200 border border-slate-700 text-[11px] font-bold inline-flex items-center gap-1.5 select-none"
+                                                title="Shop filter is locked to your assigned branch"
+                                            >
                                                 <i className="fas fa-store text-orange-400 text-[10px]"></i>
                                                 <span className="truncate max-w-[160px]">{headerTitleShop}</span>
+                                                <i className="fas fa-lock text-slate-500 text-[9px]"></i>
                                             </span>
                                         )}
                                     </div>
@@ -13832,11 +13888,10 @@
 
         useEffect(() => () => cancelPendingRefocus(), [cancelPendingRefocus]);
 
-        const availableShops = useMemo(() => {
-            if (canSelectShiftShop(userProfile)) return shops;
-            const assigned = userProfile?.assignedShops || [];
-            return shops.filter(s => assigned.includes(s.id));
-        }, [shops, userProfile]);
+        const availableShops = useMemo(
+            () => getUserAccessibleShops(shops, userProfile),
+            [shops, userProfile]
+        );
 
         const activeShop = useMemo(() => availableShops.find(s => s.id === activeShopId) || availableShops[0] || null, [availableShops, activeShopId]);
         const currentDevice = useMemo(() => devices.find(d => d.id === currentDeviceId) || null, [devices, currentDeviceId]);
@@ -14957,7 +15012,7 @@
                     <AddCustomerModal
                         onClose={() => setShowAddCustomerModal(false)}
                         onSave={handleNewCustomerSaved}
-                        shops={shops}
+                        shops={availableShops}
                         defaultShopId={activeShop?.id || ''}
                         initialSearchTerm={customerSearchTerm}
                     />
@@ -15934,14 +15989,18 @@
             });
         }, []);
 
-        const availableShops = useMemo(() => {
-            if (canSelectShiftShop(userProfile)) return shops;
-            const assigned = userProfile?.assignedShops || [];
-            return shops.filter(s => assigned.includes(s.id));
-        }, [shops, userProfile]);
+        const availableShops = useMemo(
+            () => getUserAccessibleShops(shops, userProfile),
+            [shops, userProfile]
+        );
 
         useEffect(() => {
-            if (!activeShopId && availableShops.length > 0) {
+            if (availableShops.length === 0) {
+                if (activeShopId) setActiveShopId('');
+                return;
+            }
+            const hasCurrent = activeShopId && availableShops.some(s => s.id === activeShopId);
+            if (!hasCurrent) {
                 const assigned = userProfile?.assignedShops || [];
                 const preferredShop = availableShops.find(s => assigned.includes(s.id)) || availableShops[0];
                 setActiveShopId(preferredShop.id);
