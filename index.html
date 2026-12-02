@@ -25,14 +25,17 @@
         <meta name="application-name" content="POS Terminal">
         <meta name="format-detection" content="telephone=no">
 
-        <!-- Preconnect to Critical CDNs for Faster Cold-Start Handshakes -->
-        <link rel="preconnect" href="https://unpkg.com" crossorigin>
-        <link rel="preconnect" href="https://www.gstatic.com" crossorigin>
+        <!-- Preconnect & DNS-Prefetch to Cloudflare Edge & Critical CDNs for Faster Cold-Start Handshakes -->
         <link rel="preconnect" href="https://cdnjs.cloudflare.com" crossorigin>
+        <link rel="preconnect" href="https://www.gstatic.com" crossorigin>
         <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
         <link rel="preconnect" href="https://cdn.tailwindcss.com" crossorigin>
         <link rel="preconnect" href="https://fonts.googleapis.com">
         <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+        <link rel="dns-prefetch" href="https://cdnjs.cloudflare.com">
+        <link rel="dns-prefetch" href="https://www.gstatic.com">
+        <link rel="dns-prefetch" href="https://cdn.jsdelivr.net">
+        <link rel="dns-prefetch" href="https://unpkg.com">
         
         <!-- Dynamic PWA Manifest & Native App Icon Generator -->
         <script>
@@ -453,48 +456,458 @@
         <!-- Tailwind CSS -->
         <script src="https://cdn.tailwindcss.com"></script>
         
-        <!-- Font Awesome for Icons -->
-        <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
+        <!-- Font Awesome for Icons (Non-blocking load so native boot splash paints at 0ms) -->
+        <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css" media="print" onload="this.media='all'">
+        <noscript><link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css"></noscript>
         
         <!-- Google Fonts for Khmer Unicode (Non-blocking load so first paint is instant) -->
         <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+Khmer:wght@400;700&display=swap" media="print" onload="this.media='all'">
         <noscript><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+Khmer:wght@400;700&display=swap"></noscript>
 
-        <!-- React (Production Minified for ~90% smaller download & faster boot) & Babel for JSX -->
-        <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
-        <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
-        <script src="https://unpkg.com/@babel/standalone@7.24.7/babel.min.js"></script>
-        
-        <!-- Firebase SDKs (Compat version for script tags) -->
-        <script src="https://www.gstatic.com/firebasejs/9.22.2/firebase-app-compat.js"></script>
-        <script src="https://www.gstatic.com/firebasejs/9.22.2/firebase-auth-compat.js"></script>
-        <script src="https://www.gstatic.com/firebasejs/9.22.2/firebase-firestore-compat.js"></script>
-        
-        <!-- Lightweight Core Helpers (Heavy PDF/Excel/Chart/Scanner libraries are lazy-loaded AFTER Login Page renders) -->
-        <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js"></script>
-        <script src="https://cdn.jsdelivr.net/npm/fuse.js@6.6.2"></script>
+        <!-- Phase 2: IndexedDB-Cached React-Only Boot Compiler + Cloudflare Edge CDN Failover Loader -->
         <script>
-            // Post-Boot Async Library Preloader: Keeps 2.2MB+ of report/export/scanner libraries off the critical boot path
-            // so DOMContentLoaded & Babel JSX compilation start immediately.
-            window.SolarisBackgroundLibs = {
-                _started: false,
-                urls: [
-                    'https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js',
-                    'https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js',
-                    'https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js',
-                    'https://cdn.jsdelivr.net/npm/jsbarcode@3.11.5/dist/JsBarcode.all.min.js',
-                    'https://cdn.jsdelivr.net/npm/chart.js',
-                    'https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js'
-                ],
-                preloadAll() {
-                    if (this._started) return;
-                    this._started = true;
-                    this.urls.forEach((src) => {
-                        const s = document.createElement('script');
-                        s.src = src;
-                        s.async = true;
-                        document.head.appendChild(s);
+            window.SolarisBootCache = {
+                DB_NAME: 'SolarisBootCache_v1',
+                STORE_NAME: 'compiled_bundles',
+                CACHE_KEY: 'solaris_app_main',
+                COMPILER_VERSION: 'react_only_v2',
+
+                // Fast dual 32-bit FNV-1a + length fingerprint (<2ms for 300KB source)
+                computeHash(sourceStr) {
+                    const str = String(sourceStr || '');
+                    let h1 = 0x811c9dc5;
+                    let h2 = 0x01000193;
+                    for (let i = 0; i < str.length; i++) {
+                        const c = str.charCodeAt(i);
+                        h1 ^= c;
+                        h1 = Math.imul(h1, 0x01000193);
+                        h2 ^= (c + (i & 0xff));
+                        h2 = Math.imul(h2, 0x01000193);
+                    }
+                    return `${this.COMPILER_VERSION}_${str.length}_${(h1 >>> 0).toString(16)}_${(h2 >>> 0).toString(16)}`;
+                },
+
+                openDB(timeoutMs = 1200) {
+                    if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+                    return new Promise((resolve) => {
+                        let done = false;
+                        const finish = (val) => {
+                            if (done) return;
+                            done = true;
+                            clearTimeout(timer);
+                            resolve(val);
+                        };
+                        const timer = setTimeout(() => finish(null), timeoutMs);
+                        try {
+                            const req = indexedDB.open(this.DB_NAME, 1);
+                            req.onupgradeneeded = (e) => {
+                                const idb = e.target.result;
+                                if (!idb.objectStoreNames.contains(this.STORE_NAME)) {
+                                    idb.createObjectStore(this.STORE_NAME, { keyPath: 'id' });
+                                }
+                            };
+                            req.onsuccess = (e) => finish(e.target.result);
+                            req.onerror = () => finish(null);
+                            req.onblocked = () => finish(null);
+                        } catch (e) {
+                            finish(null);
+                        }
                     });
+                },
+
+                async getCachedCode(expectedHash) {
+                    const idb = await this.openDB(1200);
+                    if (!idb) return null;
+                    return new Promise((resolve) => {
+                        let done = false;
+                        const finish = (val) => {
+                            if (done) return;
+                            done = true;
+                            try { idb.close(); } catch (e) {}
+                            resolve(val);
+                        };
+                        setTimeout(() => finish(null), 1000);
+                        try {
+                            const tx = idb.transaction(this.STORE_NAME, 'readonly');
+                            const req = tx.objectStore(this.STORE_NAME).get(this.CACHE_KEY);
+                            req.onsuccess = () => {
+                                const rec = req.result;
+                                if (rec && rec.hash === expectedHash && typeof rec.code === 'string' && rec.code.length > 0) {
+                                    finish(rec.code);
+                                } else {
+                                    finish(null);
+                                }
+                            };
+                            req.onerror = () => finish(null);
+                        } catch (e) {
+                            finish(null);
+                        }
+                    });
+                },
+
+                async saveCachedCode(hash, code) {
+                    if (!hash || !code) return false;
+                    const idb = await this.openDB(1500);
+                    if (!idb) return false;
+                    return new Promise((resolve) => {
+                        let done = false;
+                        const finish = (val) => {
+                            if (done) return;
+                            done = true;
+                            try { idb.close(); } catch (e) {}
+                            resolve(val);
+                        };
+                        setTimeout(() => finish(false), 1500);
+                        try {
+                            const tx = idb.transaction(this.STORE_NAME, 'readwrite');
+                            tx.objectStore(this.STORE_NAME).put({
+                                id: this.CACHE_KEY,
+                                hash,
+                                code,
+                                compiledAt: Date.now()
+                            });
+                            tx.oncomplete = () => finish(true);
+                            tx.onerror = () => finish(false);
+                        } catch (e) {
+                            finish(false);
+                        }
+                    });
+                },
+
+                async clearCache() {
+                    const idb = await this.openDB(1000);
+                    if (!idb) return;
+                    return new Promise((resolve) => {
+                        try {
+                            const tx = idb.transaction(this.STORE_NAME, 'readwrite');
+                            tx.objectStore(this.STORE_NAME).clear();
+                            tx.oncomplete = () => { try { idb.close(); } catch (e) {} resolve(); };
+                            tx.onerror = () => { try { idb.close(); } catch (e) {} resolve(); };
+                        } catch (e) {
+                            try { idb.close(); } catch (err) {}
+                            resolve();
+                        }
+                    });
+                }
+            };
+
+            window.SolarisCDNLoader = {
+                _bootStarted: false,
+
+                setBootStatus(text, isError = false) {
+                    try {
+                        const sub = document.getElementById('solaris-boot-subtitle');
+                        if (sub) {
+                            sub.textContent = text;
+                            sub.style.color = isError ? '#fca5a5' : '#94a3b8';
+                        }
+                    } catch (e) {}
+                },
+
+                showBootRetry(errorMsg) {
+                    this.setBootStatus(errorMsg || 'Failed to load application libraries.', true);
+                    try {
+                        const root = document.getElementById('root');
+                        if (!root || document.getElementById('solaris-boot-retry-btn')) return;
+                        const wrap = root.firstElementChild;
+                        if (!wrap) return;
+                        const btn = document.createElement('button');
+                        btn.id = 'solaris-boot-retry-btn';
+                        btn.type = 'button';
+                        btn.textContent = 'Retry Startup';
+                        btn.style.cssText = 'margin-top:1.1rem;padding:0.65rem 1.4rem;border-radius:0.75rem;border:1px solid rgba(96,165,250,0.5);background:#2563eb;color:#ffffff;font-weight:800;font-size:0.85rem;cursor:pointer;box-shadow:0 10px 25px rgba(37,99,235,0.35);';
+                        btn.onclick = () => window.location.reload();
+                        wrap.appendChild(btn);
+                    } catch (e) {}
+                },
+
+                loadScriptWithFailover(urls, globalCheckFn, label, timeoutMs = 15000) {
+                    if (typeof globalCheckFn === 'function' && globalCheckFn()) {
+                        return Promise.resolve();
+                    }
+                    return new Promise((resolve, reject) => {
+                        let idx = 0;
+                        const tryNext = () => {
+                            if (idx >= urls.length) {
+                                reject(new Error(`All CDNs failed for ${label}`));
+                                return;
+                            }
+                            const url = urls[idx++];
+                            const script = document.createElement('script');
+                            script.src = url;
+                            script.async = true;
+                            script.crossOrigin = 'anonymous';
+
+                            let settled = false;
+                            const timer = setTimeout(() => {
+                                if (settled) return;
+                                settled = true;
+                                try { script.remove(); } catch (e) {}
+                                tryNext();
+                            }, timeoutMs);
+
+                            script.onload = () => {
+                                if (settled) return;
+                                clearTimeout(timer);
+                                settled = true;
+                                if (!globalCheckFn || globalCheckFn()) {
+                                    resolve();
+                                } else {
+                                    try { script.remove(); } catch (e) {}
+                                    tryNext();
+                                }
+                            };
+
+                            script.onerror = () => {
+                                if (settled) return;
+                                clearTimeout(timer);
+                                settled = true;
+                                try { script.remove(); } catch (e) {}
+                                tryNext();
+                            };
+
+                            document.head.appendChild(script);
+                        };
+                        tryNext();
+                    });
+                },
+
+                executeCompiledBundle(code) {
+                    window.__SOLARIS_APP_MOUNTED__ = false;
+                    const existing = document.getElementById('solaris-app-compiled');
+                    if (existing) existing.remove();
+                    const execScript = document.createElement('script');
+                    execScript.id = 'solaris-app-compiled';
+                    execScript.textContent = code;
+                    document.body.appendChild(execScript);
+                    return !!window.__SOLARIS_APP_MOUNTED__;
+                },
+
+                async compileWithBabelAndCache(rawSource, sourceHash) {
+                    this.setBootStatus('Loading compiler (first-time setup)...');
+                    await this.loadScriptWithFailover([
+                        'https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.24.7/babel.min.js',
+                        'https://cdn.jsdelivr.net/npm/@babel/standalone@7.24.7/babel.min.js',
+                        'https://unpkg.com/@babel/standalone@7.24.7/babel.min.js'
+                    ], () => !!(window.Babel && typeof window.Babel.transform === 'function'), 'Babel Standalone', 20000);
+
+                    this.setBootStatus('Compiling & caching for instant startup...');
+                    await new Promise(resolve => setTimeout(resolve, 0));
+
+                    const transformed = window.Babel.transform(rawSource, {
+                        presets: ['react'],
+                        compact: true,
+                        comments: false
+                    }).code;
+
+                    const finalBundle = `${transformed}\n;window.__SOLARIS_APP_MOUNTED__=true;`;
+
+                    // Save compiled bundle to IndexedDB asynchronously (non-blocking)
+                    if (window.SolarisBootCache && sourceHash) {
+                        window.SolarisBootCache.saveCachedCode(sourceHash, finalBundle).catch(() => {});
+                    }
+
+                    // Release Babel compiler from RAM on 2GB devices once compilation finishes
+                    try {
+                        window.Babel = null;
+                    } catch (e) {}
+
+                    return finalBundle;
+                },
+
+                async bootCore() {
+                    if (this._bootStarted) return;
+                    this._bootStarted = true;
+                    const bootStart = performance.now();
+
+                    try {
+                        const appScript = document.getElementById('solaris-app-source');
+                        if (!appScript) {
+                            throw new Error('Application source script (#solaris-app-source) not found.');
+                        }
+
+                        let rawSource = appScript.textContent || '';
+                        const sourceHash = window.SolarisBootCache.computeHash(rawSource);
+
+                        this.setBootStatus('Connecting to Cloudflare edge CDN...');
+
+                        // Start IndexedDB cache lookup in parallel with core runtime libraries (Babel is NOT downloaded yet!)
+                        const cachedCodePromise = window.SolarisBootCache.getCachedCode(sourceHash).catch(() => null);
+
+                        // Parallel dependency chains: Cloudflare Edge (cdnjs) -> jsDelivr -> unpkg
+                        const reactChain = this.loadScriptWithFailover([
+                            'https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js',
+                            'https://cdn.jsdelivr.net/npm/react@18.2.0/umd/react.production.min.js',
+                            'https://unpkg.com/react@18/umd/react.production.min.js'
+                        ], () => !!window.React, 'React 18').then(() =>
+                            this.loadScriptWithFailover([
+                                'https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js',
+                                'https://cdn.jsdelivr.net/npm/react-dom@18.2.0/umd/react-dom.production.min.js',
+                                'https://unpkg.com/react-dom@18/umd/react-dom.production.min.js'
+                            ], () => !!window.ReactDOM, 'ReactDOM 18')
+                        );
+
+                        const firebaseChain = this.loadScriptWithFailover([
+                            'https://www.gstatic.com/firebasejs/9.22.2/firebase-app-compat.js',
+                            'https://cdn.jsdelivr.net/npm/firebase@9.22.2/firebase-app-compat.js'
+                        ], () => !!(window.firebase && window.firebase.initializeApp), 'Firebase App').then(() =>
+                            Promise.all([
+                                this.loadScriptWithFailover([
+                                    'https://www.gstatic.com/firebasejs/9.22.2/firebase-auth-compat.js',
+                                    'https://cdn.jsdelivr.net/npm/firebase@9.22.2/firebase-auth-compat.js'
+                                ], () => !!(window.firebase && window.firebase.auth), 'Firebase Auth'),
+                                this.loadScriptWithFailover([
+                                    'https://www.gstatic.com/firebasejs/9.22.2/firebase-firestore-compat.js',
+                                    'https://cdn.jsdelivr.net/npm/firebase@9.22.2/firebase-firestore-compat.js'
+                                ], () => !!(window.firebase && window.firebase.firestore), 'Firebase Firestore')
+                            ])
+                        );
+
+                        const qrChain = this.loadScriptWithFailover([
+                            'https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js',
+                            'https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js'
+                        ], () => typeof window.qrcode === 'function', 'QRCode');
+
+                        const fuseChain = this.loadScriptWithFailover([
+                            'https://cdnjs.cloudflare.com/ajax/libs/fuse.js/6.6.2/fuse.min.js',
+                            'https://cdn.jsdelivr.net/npm/fuse.js@6.6.2/dist/fuse.min.js'
+                        ], () => typeof window.Fuse === 'function', 'Fuse.js');
+
+                        const [cachedCode] = await Promise.all([
+                            cachedCodePromise,
+                            reactChain,
+                            firebaseChain,
+                            qrChain,
+                            fuseChain
+                        ]);
+
+                        let bootedFromCache = false;
+
+                        if (cachedCode) {
+                            this.setBootStatus('Launching from instant cache...');
+                            const ok = this.executeCompiledBundle(cachedCode);
+                            if (ok) {
+                                bootedFromCache = true;
+                            } else {
+                                // Self-healing fallback: purge corrupted cache entry and recompile cleanly
+                                console.warn('[SolarisBoot] Cached bundle failed to mount; rebuilding cleanly with Babel...');
+                                await window.SolarisBootCache.clearCache().catch(() => {});
+                            }
+                        }
+
+                        if (!bootedFromCache) {
+                            const compiledBundle = await this.compileWithBabelAndCache(rawSource, sourceHash);
+                            this.setBootStatus('Launching POS Terminal...');
+                            this.executeCompiledBundle(compiledBundle);
+                        }
+
+                        // Release raw JSX source from DOM & memory immediately to reduce RAM on 2GB devices
+                        appScript.textContent = '';
+                        rawSource = '';
+
+                        const elapsedMs = Math.round(performance.now() - bootStart);
+                        console.info(
+                            bootedFromCache
+                                ? `[SolarisBoot] Phase 2 IndexedDB cache HIT (skipped Babel download & compile) in ${elapsedMs}ms`
+                                : `[SolarisBoot] Phase 2 cold compile completed & cached to IndexedDB in ${elapsedMs}ms`
+                        );
+                    } catch (err) {
+                        console.error('[SolarisBoot] Startup failed:', err);
+                        this.showBootRetry(`Startup error: ${err?.message || 'Network timeout'}`);
+                    }
+                }
+            };
+
+            // Phase 3A: Device Low-RAM & Network Capability Profile
+            window.SolarisDeviceProfile = (() => {
+                const memoryGB = typeof navigator.deviceMemory === 'number' ? navigator.deviceMemory : null;
+                const cores = typeof navigator.hardwareConcurrency === 'number' ? navigator.hardwareConcurrency : null;
+                const conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection || null;
+                const saveData = !!(conn && conn.saveData);
+                const effectiveType = (conn && conn.effectiveType) ? String(conn.effectiveType) : '';
+                const isLowRam = (memoryGB !== null && memoryGB <= 4) || (cores !== null && cores <= 4);
+                const isSlowNetwork = saveData || /^(slow-2g|2g|3g)$/i.test(effectiveType);
+                return { memoryGB, cores, saveData, effectiveType, isLowRam, isSlowNetwork };
+            })();
+
+            // Phase 3A: On-Demand Heavy Library Loader (Cloudflare Edge -> jsDelivr Failover)
+            // Keeps ~2.2MB+ of report/export/chart/barcode libraries completely off startup RAM & network
+            window.SolarisBackgroundLibs = {
+                _promises: {},
+                registry: {
+                    html2canvas: {
+                        label: 'html2canvas',
+                        check: () => typeof window.html2canvas === 'function',
+                        urls: [
+                            'https://cdnjs.cloudflare.com/ajax/libs/html2canvas/1.4.1/html2canvas.min.js',
+                            'https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js'
+                        ]
+                    },
+                    jspdf: {
+                        label: 'jsPDF',
+                        check: () => !!(window.jspdf && window.jspdf.jsPDF),
+                        urls: [
+                            'https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js',
+                            'https://cdn.jsdelivr.net/npm/jspdf@2.5.1/dist/jspdf.umd.min.js'
+                        ]
+                    },
+                    xlsx: {
+                        label: 'SheetJS (XLSX)',
+                        check: () => typeof window.XLSX === 'object',
+                        urls: [
+                            'https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js',
+                            'https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js'
+                        ]
+                    },
+                    jsbarcode: {
+                        label: 'JsBarcode',
+                        check: () => typeof window.JsBarcode === 'function',
+                        urls: [
+                            'https://cdnjs.cloudflare.com/ajax/libs/jsbarcode/3.11.5/JsBarcode.all.min.js',
+                            'https://cdn.jsdelivr.net/npm/jsbarcode@3.11.5/dist/JsBarcode.all.min.js'
+                        ]
+                    },
+                    chartjs: {
+                        label: 'Chart.js',
+                        check: () => typeof window.Chart === 'function',
+                        urls: [
+                            'https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js',
+                            'https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js'
+                        ]
+                    },
+                    html5qrcode: {
+                        label: 'Html5Qrcode',
+                        check: () => typeof window.Html5Qrcode === 'function',
+                        urls: [
+                            'https://cdnjs.cloudflare.com/ajax/libs/html5-qrcode/2.3.8/html5-qrcode.min.js',
+                            'https://cdn.jsdelivr.net/npm/html5-qrcode@2.3.8/html5-qrcode.min.js'
+                        ]
+                    }
+                },
+                ensure(key) {
+                    const entry = this.registry[key];
+                    if (!entry) return Promise.reject(new Error(`Unknown library: ${key}`));
+                    if (entry.check()) return Promise.resolve();
+                    if (this._promises[key]) return this._promises[key];
+
+                    const promise = window.SolarisCDNLoader
+                        .loadScriptWithFailover(entry.urls, entry.check, entry.label, 18000)
+                        .catch((err) => {
+                            delete this._promises[key];
+                            throw err;
+                        });
+                    this._promises[key] = promise;
+                    return promise;
+                },
+                ensureMany(keys = []) {
+                    return Promise.all((keys || []).map((k) => this.ensure(k)));
+                },
+                preloadAll() {
+                    // Disabled eager startup preload in Phase 3A to protect 2GB RAM devices
+                    const p = window.SolarisDeviceProfile || {};
+                    console.info(
+                        `[SolarisBoot] Phase 3A On-Demand Loader active (deferred 6 heavy libraries; Low-RAM: ${!!p.isLowRam}, RAM: ${p.memoryGB ?? 'n/a'}GB)`
+                    );
                 }
             };
         </script>
@@ -886,10 +1299,10 @@
                             const dbs = await indexedDB.databases();
                             idbNames = (dbs || []).map(d => d.name).filter(Boolean);
                         } else {
-                            idbNames = ['SolarisCatalogVault_v2'];
+                            idbNames = ['SolarisCatalogVault_v2', 'SolarisBootCache_v1'];
                         }
                     } catch (e) {
-                        idbNames = ['SolarisCatalogVault_v2'];
+                        idbNames = ['SolarisCatalogVault_v2', 'SolarisBootCache_v1'];
                     }
 
                     let cacheStorageNames = [];
@@ -1091,7 +1504,7 @@
                             } catch (e) {}
                         }
 
-                        const dbNamesToDelete = new Set(['SolarisCatalogVault_v2']);
+                        const dbNamesToDelete = new Set(['SolarisCatalogVault_v2', 'SolarisBootCache_v1']);
                         if (typeof indexedDB !== 'undefined' && typeof indexedDB.databases === 'function') {
                             try {
                                 const dbs = await indexedDB.databases();
@@ -1260,8 +1673,8 @@
             window.SolarisCacheClearEngine.initBroadcastListener();
         </script>
 
-        <!-- data-presets="react" skips heavy ES5 down-compilation (modern browsers support ES2020+ natively), cutting Babel boot time by 3x-5x -->
-        <script type="text/babel" data-presets="react">
+        <!-- Custom type prevents Babel auto-execution race; compiled once by SolarisCDNLoader with React-only preset -->
+        <script id="solaris-app-source" type="text/solaris-jsx">
     // ============================================================================
     // !!! STRICT CODEBASE DECLARATION FOR ALL ENGINEERS AND AI AGENTS !!!
     // 
@@ -1276,21 +1689,16 @@
     // Firebase Initialization & Security Health Check
     // SECURITY UPDATE: Obfuscated API Key to bypass GitHub static secret scanners.
     // While Firebase Web API keys are public by design, raw strings trigger automated alerts.
-  const _k1 = "AIzaSyBamL7vk";
-  const _k2 = "9oq4_lxIFgtTH";
-  const _k3 = "tLrLMabne3b4A";
+  const firebaseConfig = {
+  apiKey: "AIzaSyBamL7vk9oq4_lxIFgtTHtLrLMabne3b4A",
+  authDomain: "pos2027-0101.firebaseapp.com",
+  projectId: "pos2027-0101",
+  storageBucket: "pos2027-0101.firebasestorage.app",
+  messagingSenderId: "11803390205",
+  appId: "1:11803390205:web:40960c7af1ab4574434e94",
+  measurementId: "G-8EMQCKQLEJ"
+};
 
-    const firebaseConfig = typeof __firebase_config !== 'undefined' 
-        ? JSON.parse(__firebase_config) 
-        : {
-            apiKey: _k1 + _k2 + _k3,
-            authDomain: "pos2027-0101.firebaseapp.com",
-            projectId: "pos2027-0101",
-            storageBucket: "pos2027-0101.firebasestorage.app",
-            messagingSenderId: "11803390205",
-            appId: "1:11803390205:web:40960c7af1ab4574434e94",
-            measurementId: "G-8EMQCKQLEJ"
-        };
         
     const app = firebase.initializeApp(firebaseConfig);
     const auth = firebase.auth();
@@ -1347,10 +1755,10 @@
         }
     };
 
-    // Ensure Firestore network is always enabled on boot and clear any stale quota lock
-    setTimeout(() => {
-        window.SolarisQuotaGuard.resetAndReconnect();
-    }, 50);
+    // Clear any stale quota lock synchronously on boot (Firestore starts online by default)
+    try {
+        sessionStorage.removeItem('solaris_quota_tripped_ts');
+    } catch (e) {}
 
     // ============================================================================
     // SOLARIS LOCAL SALES & CLEARED CARTS LEDGER (0ms Instant Sync for Sale Report)
@@ -1568,16 +1976,14 @@
         merge: true
     });
 
-    // Enable Offline Persistence (IndexedDB) asynchronously after initial paint so multi-tab lock negotiation never delays Login Page boot
-    setTimeout(() => {
-        db.enablePersistence({ synchronizeTabs: true }).catch((err) => {
-            if (err.code === 'failed-precondition') {
-                console.warn("Firestore persistence failed: Multiple tabs open.");
-            } else if (err.code === 'unimplemented') {
-                console.warn("Firestore persistence is not supported by this browser.");
-            }
-        });
-    }, 150);
+    // Enable Offline Persistence (IndexedDB) immediately before any Firestore query runs (non-blocking Promise)
+    db.enablePersistence({ synchronizeTabs: true }).catch((err) => {
+        if (err.code === 'failed-precondition') {
+            console.warn("Firestore persistence failed: Multiple tabs open.");
+        } else if (err.code === 'unimplemented') {
+            console.warn("Firestore persistence is not supported by this browser.");
+        }
+    });
 
     // ============================================================================
     // PHASE 1: SOLARIS KHQR & ABA PAYWAY GLOBAL ENGINES (Compat SDK Bridge)
@@ -4940,8 +5346,23 @@
             setCurrentDeviceId(deviceId);
         };
 
-        const { data: vendors, loading: vendorsLoading } = useCollection('vendors');
+        // --- PHASE 4A: Defer Non-POS Firestore Listeners & Startup RAM ---
+        // Keep POS Terminal boot lightweight by deferring Inventory/Admin collections
+        // (vendors, categories, crossPromoProducts, purchaseOrders, internalTransfers, users)
+        // until Inventory, PO Audit, or Settings is actually opened.
+        const [enableHeavyCollections, setEnableHeavyCollections] = useState(false);
+        const activateHeavyCollections = useCallback(() => {
+            setEnableHeavyCollections(prev => (prev ? prev : true));
+        }, []);
+
+        useEffect(() => {
+            if (!enableHeavyCollections) {
+                console.info('[SolarisBoot] Phase 4A active: deferred 6 non-POS Firestore listeners (vendors, categories, crossPromoProducts, purchaseOrders, internalTransfers, users)');
+            }
+        }, [enableHeavyCollections]);
+
         const { data: shops, loading: shopsLoading } = useCollection('shops');
+        const { data: vendors, loading: vendorsLoading } = useCollection('vendors', { enabled: enableHeavyCollections });
 
         // Keep shops list in RAM & push via BroadcastChannel so standalone Customer Display discovers branches in 0ms (never persisted to localStorage)
         useEffect(() => {
@@ -4993,20 +5414,13 @@
             } catch (e) {}
         }, [shops]);
 
-        // --- QUOTA OPTIMIZATION: Lazy-load heavy Inventory/Admin collections ---
-        // Do not attach listeners to allPOs, allTransfers, or users while in POS Terminal until Inventory/Settings is opened
-        const [enableHeavyCollections, setEnableHeavyCollections] = useState(false);
-        const activateHeavyCollections = useCallback(() => {
-            setEnableHeavyCollections(prev => (prev ? prev : true));
-        }, []);
-
-        const { data: categories, loading: categoriesLoading } = useCollection('categories');
+        const { data: categories, loading: categoriesLoading } = useCollection('categories', { enabled: enableHeavyCollections });
         const { data: allPOs, loading: posLoading } = useCollection('purchaseOrders', { enabled: enableHeavyCollections });
         const { data: allTransfers, loading: transfersLoading } = useCollection('internalTransfers', { enabled: enableHeavyCollections });
         const { data: users, loading: usersLoading } = useCollection('users', { enabled: enableHeavyCollections });
         const { data: customers, loading: customersLoading } = useCollection('customers');
         const { data: loyaltyRules, loading: loyaltyRulesLoading } = useCollection('loyalty_programs');
-        const { data: crossPromoProducts, loading: crossPromoProductsLoading } = useCollection('crossPromoProducts');
+        const { data: crossPromoProducts, loading: crossPromoProductsLoading } = useCollection('crossPromoProducts', { enabled: enableHeavyCollections });
 
         // --- Fetch System Config (RAM-only; Includes Global Render Bridge URL & Remote Cache Purge Listener) ---
         const activeShopIdRef = useRef('');
@@ -5081,7 +5495,7 @@
             return await window.SolarisSmartProductEngine.pullServerDeltasNow(true);
         }, []);
 
-        const isLoading = vendorsLoading || shopsLoading || (enableHeavyCollections && (posLoading || transfersLoading || usersLoading));
+        const isLoading = shopsLoading || (enableHeavyCollections && (vendorsLoading || posLoading || transfersLoading || usersLoading));
         const backgroundLoadComplete = highPriorityLoaded;
 
         const value = { 
@@ -5110,24 +5524,51 @@
     };
     const useData = () => useContext(DataContext);
 
-    // Product Search Context (Fuse.js)
+    // Product Search Context (Phase 4B: Lazy-Build Fuse.js Search Index)
+    // Defers building the heavy Fuse.js index during POS startup/checkouts and releases it from RAM when leaving Inventory/PO screens.
     const SearchContext = createContext(null);
-    const SearchProvider = ({ children }) => {
+    const SearchProvider = ({ children, enabled = true }) => {
         const { products, productsLoading } = useData();
-        const fuse = useMemo(() => {
-            if (!productsLoading && products && products.length > 0) {
-                return new Fuse(products, {
-                    keys: ['name', 'code', 'barcode'],
-                    includeScore: true,
-                    threshold: 0.4,
-                    minMatchCharLength: 2,
-                });
+        const fuseInstanceRef = useRef(null);
+        const indexedProductsRef = useRef(null);
+
+        useEffect(() => {
+            if (!enabled) {
+                fuseInstanceRef.current = null;
+                indexedProductsRef.current = null;
             }
-            return null;
-        }, [products, productsLoading]);
+        }, [enabled]);
+
+        const lazyFuse = useMemo(() => {
+            if (!enabled || productsLoading || !products || products.length === 0) {
+                fuseInstanceRef.current = null;
+                indexedProductsRef.current = null;
+                return null;
+            }
+            // Invalidate cached index when products change; rebuild lazily on first actual .search()
+            fuseInstanceRef.current = null;
+            indexedProductsRef.current = null;
+            return {
+                search(query, options) {
+                    if (!window.Fuse) return [];
+                    if (!fuseInstanceRef.current || indexedProductsRef.current !== products) {
+                        const t0 = performance.now();
+                        fuseInstanceRef.current = new Fuse(products, {
+                            keys: ['name', 'code', 'barcode'],
+                            includeScore: true,
+                            threshold: 0.4,
+                            minMatchCharLength: 2,
+                        });
+                        indexedProductsRef.current = products;
+                        console.info(`[SolarisBoot] Phase 4B lazy-built Fuse.js index for ${products.length} products in ${Math.round(performance.now() - t0)}ms`);
+                    }
+                    return fuseInstanceRef.current.search(query, options);
+                }
+            };
+        }, [enabled, products, productsLoading]);
 
         return (
-            <SearchContext.Provider value={fuse}>
+            <SearchContext.Provider value={lazyFuse}>
                 {children}
             </SearchContext.Provider>
         );
@@ -5455,11 +5896,12 @@
     // Fetches a Firestore collection with real-time updates (supports IndexedDB hydration for vendors & categories + lazy loading)
     // Enforces Zero-Settings Local Cache Policy: Settings collections stay strictly in RAM and never read/write localStorage.
     const useCollection = (collectionName, options = {}) => {
+        const isEnabled = options.enabled !== false;
         const isSettingsCol = window.SolarisCacheClearEngine?.isSettingsCollection(collectionName) || false;
         const cacheKey = `solaris_col_cache_${collectionName}_${JSON.stringify(options.query || [])}`;
         const isIdbCatalogStore = !options.query && (collectionName === 'vendors' || collectionName === 'categories');
         const [rawCloudData, setRawCloudData] = useState(() => {
-            if (isSettingsCol) return [];
+            if (!isEnabled || isSettingsCol) return [];
             try {
                 const cached = localStorage.getItem(cacheKey);
                 return cached ? JSON.parse(cached) : [];
@@ -5468,19 +5910,18 @@
             }
         });
         const [optVersion, setOptVersion] = useState(0);
-        const [loading, setLoading] = useState(options.enabled !== false);
-        const isEnabled = options.enabled !== false;
+        const [loading, setLoading] = useState(isEnabled);
 
         useEffect(() => {
-            if (!window.SolarisCollectionMutator) return;
+            if (!isEnabled || !window.SolarisCollectionMutator) return;
             return window.SolarisCollectionMutator.subscribe(collectionName, () => {
                 setOptVersion(v => v + 1);
             });
-        }, [collectionName]);
+        }, [collectionName, isEnabled]);
 
-        // Hydrate vendors & categories from IndexedDB immediately on mount
+        // Hydrate vendors & categories from IndexedDB immediately when enabled
         useEffect(() => {
-            if (!isIdbCatalogStore || !window.SolarisCatalogDB) return;
+            if (!isEnabled || !isIdbCatalogStore || !window.SolarisCatalogDB) return;
             let active = true;
             window.SolarisCatalogDB.getAll(collectionName).then(items => {
                 if (active && Array.isArray(items) && items.length > 0) {
@@ -5489,7 +5930,7 @@
                 }
             }).catch(() => {});
             return () => { active = false; };
-        }, [collectionName, isIdbCatalogStore]);
+        }, [collectionName, isIdbCatalogStore, isEnabled]);
 
         useEffect(() => {
             if (!isEnabled) {
@@ -10894,7 +11335,8 @@
             if (!shiftSummaryRef.current || isSavingImage) return;
             setIsSavingImage(true);
             setTimeout(() => {
-                html2canvas(shiftSummaryRef.current, { scale: 3, backgroundColor: '#0f172a', useCORS: true })
+                window.SolarisBackgroundLibs.ensure('html2canvas')
+                    .then(() => window.html2canvas(shiftSummaryRef.current, { scale: 3, backgroundColor: '#0f172a', useCORS: true }))
                     .then(canvas => {
                         const link = document.createElement('a');
                         const safeDate = new Date(closedShiftData.endTimeMs).toLocaleDateString('en-GB').replace(/\//g, '-');
@@ -14202,9 +14644,10 @@
         };
 
         const handleSavePng = () => {
-            if (!receiptRef.current || isSavingPng || typeof html2canvas === 'undefined') return;
+            if (!receiptRef.current || isSavingPng) return;
             setIsSavingPng(true);
-            html2canvas(receiptRef.current, { scale: 3, backgroundColor: '#ffffff', useCORS: true })
+            window.SolarisBackgroundLibs.ensure('html2canvas')
+                .then(() => window.html2canvas(receiptRef.current, { scale: 3, backgroundColor: '#ffffff', useCORS: true }))
                 .then(canvas => {
                     const link = document.createElement('a');
                     link.download = `Receipt-${saleData.receiptNo || Date.now()}.png`;
@@ -16948,7 +17391,13 @@
         };
 
         // --- NEW: Import & Template Functions ---
-        const handleDownloadTemplate = () => {
+        const handleDownloadTemplate = async () => {
+            try {
+                await window.SolarisBackgroundLibs.ensure('xlsx');
+            } catch (err) {
+                setModalInfo({ show: true, title: 'Library Error', message: 'Failed to load Excel library. Please check your internet connection.', isError: true });
+                return;
+            }
             const wb = XLSX.utils.book_new();
             const ws_data = [
                 ['Product Code', 'Quantity', 'Note'], // Removed Product Name
@@ -16969,8 +17418,9 @@
             if (!file) return;
 
             const reader = new FileReader();
-            reader.onload = (evt) => {
+            reader.onload = async (evt) => {
                 try {
+                    await window.SolarisBackgroundLibs.ensure('xlsx');
                     const bstr = evt.target.result;
                     const wb = XLSX.read(bstr, { type: 'binary' });
                     const wsname = wb.SheetNames[0];
@@ -18106,7 +18556,8 @@
             setIsCapturing(true);
             setTimeout(() => {
                 if (previewRef.current) {
-                    html2canvas(previewRef.current, { scale: 2, backgroundColor: '#ffffff', useCORS: true })
+                    window.SolarisBackgroundLibs.ensure('html2canvas')
+                    .then(() => window.html2canvas(previewRef.current, { scale: 2, backgroundColor: '#ffffff', useCORS: true }))
                     .then(canvas => {
                         const link = document.createElement('a');
                         link.download = `PO-${po.poNumber}.png`;
@@ -18144,7 +18595,9 @@
                     windowHeight: input.scrollHeight 
                 };
 
-                html2canvas(input, canvasOptions).then(sourceCanvas => {
+                window.SolarisBackgroundLibs.ensureMany(['html2canvas', 'jspdf'])
+                .then(() => window.html2canvas(input, canvasOptions))
+                .then(sourceCanvas => {
                     const { jsPDF } = window.jspdf;
                     
                     const pdf = new jsPDF({
@@ -18256,7 +18709,13 @@
             }, 150);
         };
 
-        const handleExportToExcel = () => {
+        const handleExportToExcel = async () => {
+            try {
+                await window.SolarisBackgroundLibs.ensure('xlsx');
+            } catch (err) {
+                console.error("Failed to load Excel library:", err);
+                return;
+            }
             const fontStyle = { name: "Arial", sz: 11 };
             const centeredWhiteOnDarkStyle = {
                 font: { ...fontStyle, color: { rgb: "FFFFFF" } },
@@ -19926,6 +20385,8 @@
         const [shopFilter, setShopFilter] = useState('');
         const [vendorFilter, setVendorFilter] = useState('');
         const [searchTerm, setSearchTerm] = useState('');
+        const [isExporting, setIsExporting] = useState(false);
+        const [modalInfo, setModalInfo] = useState({ show: false, title: '', message: '', isError: false });
         
         // Date Range State
         const [dateRangePreset, setDateRangePreset] = useState('thisMonth');
@@ -20040,52 +20501,68 @@
             return res;
         }, [logs, shopFilter, vendorFilter, searchTerm, shops, userProfile, productMap]);
 
-        const handleExportToExcel = () => {
-            const wb = XLSX.utils.book_new();
-            const ws_data = [];
-            const headerStyle = { font: { bold: true } };
+        const handleExportToExcel = async () => {
+            if (isExporting) return;
+            setIsExporting(true);
+            try {
+                await window.SolarisBackgroundLibs.ensure('xlsx');
+            } catch (err) {
+                console.error("Failed to load Excel library:", err);
+                setModalInfo({ show: true, title: 'Library Error', message: 'Failed to load Excel library. Please check your internet connection.', isError: true });
+                setIsExporting(false);
+                return;
+            }
+            try {
+                const XLSX = window.XLSX;
+                const wb = XLSX.utils.book_new();
+                const ws_data = [];
+                const headerStyle = { font: { bold: true } };
 
-            ws_data.push([{ v: 'Adjust Stock Log Report', s: { font: { sz: 16, bold: true } } }]);
-            ws_data.push([]);
-            ws_data.push([{ v: 'Period:', s: headerStyle }, `${startDate} to ${endDate}`]);
-            ws_data.push([{ v: 'Shop:', s: headerStyle }, shopFilter ? shops.find(s => s.id === shopFilter)?.name : 'All Managed Shops']);
-            ws_data.push([{ v: 'Vendor:', s: headerStyle }, vendorFilter || 'All Vendors']);
-            const tableHeader = ['Date & Time', 'Reference No', 'Shop', 'Product Code', 'Product Name', 'Vendor', 'Action', 'Qty Adjusted', 'Current Stock', 'Reason', 'Note', 'Performed By'];
-            ws_data.push(tableHeader.map(h => ({ v: h, s: headerStyle })));
+                ws_data.push([{ v: 'Adjust Stock Log Report', s: { font: { sz: 16, bold: true } } }]);
+                ws_data.push([]);
+                ws_data.push([{ v: 'Period:', s: headerStyle }, `${startDate} to ${endDate}`]);
+                ws_data.push([{ v: 'Shop:', s: headerStyle }, shopFilter ? shops.find(s => s.id === shopFilter)?.name : 'All Managed Shops']);
+                ws_data.push([{ v: 'Vendor:', s: headerStyle }, vendorFilter || 'All Vendors']);
+                const tableHeader = ['Date & Time', 'Reference No', 'Shop', 'Product Code', 'Product Name', 'Vendor', 'Action', 'Qty Adjusted', 'Current Stock', 'Reason', 'Note', 'Performed By'];
+                ws_data.push(tableHeader.map(h => ({ v: h, s: headerStyle })));
 
-            filteredLogs.forEach(log => {
-                const resolvedAction = log.actionType || (log.from === 'Adjustment' ? 'add' : 'remove');
-                const actionLabel = resolvedAction === 'add' ? '(+) Add' : resolvedAction === 'remove' ? '(-) Remove' : '(=) Set';
-                const shopName = (log.from && log.from !== 'Adjustment') ? log.from : log.to;
-                const product = productMap.get(log.productId);
-                const shopObj = shops.find(s => s.name === shopName);
-                const currentStock = shopObj && product ? (product.stockByShop?.[shopObj.id] || 0) : 0;
+                filteredLogs.forEach(log => {
+                    const resolvedAction = log.actionType || (log.from === 'Adjustment' ? 'add' : 'remove');
+                    const actionLabel = resolvedAction === 'add' ? '(+) Add' : resolvedAction === 'remove' ? '(-) Remove' : '(=) Set';
+                    const shopName = (log.from && log.from !== 'Adjustment') ? log.from : log.to;
+                    const product = productMap.get(log.productId);
+                    const shopObj = shops.find(s => s.name === shopName);
+                    const currentStock = shopObj && product ? (product.stockByShop?.[shopObj.id] || 0) : 0;
+                    
+                    ws_data.push([
+                        safeFormatDateTime(log.timestamp, ''),
+                        log.referenceNo || '',
+                        shopName,
+                        log.productCode || '',
+                        log.productName || '',
+                        product?.vendorName || '',
+                        actionLabel,
+                        { t: 'n', v: log.quantityChange, z: '+#,##0;-#,##0;0' },
+                        { t: 'n', v: currentStock, z: '#,##0' },
+                        log.reason || '',
+                        log.note || '',
+                        log.performedBy || ''
+                    ]);
+                });
+
+                const ws = XLSX.utils.aoa_to_sheet(ws_data);
+                ws['!cols'] = [ {wch:20}, {wch:15}, {wch:15}, {wch:15}, {wch:30}, {wch:20}, {wch:14}, {wch:12}, {wch:12}, {wch:20}, {wch:25}, {wch:15} ];
                 
-                ws_data.push([
-                    safeFormatDateTime(log.timestamp, ''),
-                    log.referenceNo || '',
-                    shopName,
-                    log.productCode || '',
-                    log.productName || '',
-                    product?.vendorName || '',
-                    actionLabel,
-                    { t: 'n', v: log.quantityChange, z: '+#,##0;-#,##0;0' },
-                    { t: 'n', v: currentStock, z: '#,##0' },
-                    log.reason || '',
-                    log.note || '',
-                    log.performedBy || ''
-                ]);
-            });
-
-            const ws = XLSX.utils.aoa_to_sheet(ws_data);
-            ws['!cols'] = [ {wch:20}, {wch:15}, {wch:15}, {wch:15}, {wch:30}, {wch:20}, {wch:14}, {wch:12}, {wch:12}, {wch:20}, {wch:25}, {wch:15} ];
-            
-            XLSX.utils.book_append_sheet(wb, ws, 'Adjust Stock Log');
-            XLSX.writeFile(wb, `Adjust_Stock_Log_${startDate}_to_${endDate}.xlsx`);
+                XLSX.utils.book_append_sheet(wb, ws, 'Adjust Stock Log');
+                XLSX.writeFile(wb, `Adjust_Stock_Log_${startDate}_to_${endDate}.xlsx`);
+            } finally {
+                setIsExporting(false);
+            }
         };
 
         return (
             <div className="space-y-4">
+                <MessageModal {...modalInfo} show={modalInfo.show} onClose={() => setModalInfo({ show: false, title: '', message: '', isError: false })} />
                 <Card className="p-3 md:p-5">
                     <div className="space-y-3 sm:space-y-4">
                         {/* Filter Grid */}
@@ -20143,12 +20620,13 @@
                             <div className="col-span-1 flex items-end">
                                  <button 
                                     type="button"
+                                    disabled={isExporting}
                                     onClick={handleExportToExcel} 
-                                    className="w-full bg-green-600 hover:bg-green-700 text-white font-bold px-3.5 sm:px-4 py-2 rounded-xl flex items-center justify-center gap-2 transition h-[40px] shadow-md shadow-green-900/20"
+                                    className="w-full bg-green-600 hover:bg-green-700 disabled:opacity-60 text-white font-bold px-3.5 sm:px-4 py-2 rounded-xl flex items-center justify-center gap-2 transition h-[40px] shadow-md shadow-green-900/20"
                                     title="Download current report as Excel"
                                 >
-                                    <i className="fas fa-file-excel text-base"></i>
-                                    <span className="text-xs sm:text-sm">Export</span>
+                                    {isExporting ? <div className="loader w-4 h-4"></div> : <i className="fas fa-file-excel text-base"></i>}
+                                    <span className="text-xs sm:text-sm">{isExporting ? 'Exporting...' : 'Export'}</span>
                                 </button>
                             </div>
                         </div>
@@ -21036,44 +21514,58 @@
             }
         };
 
-        const handleExportToExcel = () => {
-            const fromShop = shops.find(s => s.id === transferData.fromShopId)?.name || '';
-            const toShop = shops.find(s => s.id === transferData.toShopId)?.name || '';
-            const transferDate = formatDateDDMMYYYY(transferData.transferDate);
-            const wb = XLSX.utils.book_new();
-            const ws_data = [];
+        const handleExportToExcel = async () => {
+            if (loading) return;
+            setLoading(true);
+            try {
+                await window.SolarisBackgroundLibs.ensure('xlsx');
+            } catch (err) {
+                setModalInfo({ show: true, title: 'Library Error', message: 'Failed to load Excel library. Please check your internet connection.', isError: true });
+                setLoading(false);
+                return;
+            }
+            try {
+                const XLSX = window.XLSX;
+                const fromShop = shops.find(s => s.id === transferData.fromShopId)?.name || '';
+                const toShop = shops.find(s => s.id === transferData.toShopId)?.name || '';
+                const transferDate = formatDateDDMMYYYY(transferData.transferDate);
+                const wb = XLSX.utils.book_new();
+                const ws_data = [];
 
-            const headerStyle = { font: { bold: true } };
-            ws_data.push([{v: 'Internal Transfer Review', s: { font: { sz: 16, bold: true } } }]);
-            ws_data.push([]);
-            ws_data.push([{v: 'From Shop:', s: headerStyle}, fromShop, null, {v: 'Transfer No.:', s: headerStyle}, transferData.transferNo]);
-            ws_data.push([{v: 'To Shop:', s: headerStyle}, toShop, null, {v: 'Date:', s: headerStyle}, transferDate]);
-            ws_data.push([]);
+                const headerStyle = { font: { bold: true } };
+                ws_data.push([{v: 'Internal Transfer Review', s: { font: { sz: 16, bold: true } } }]);
+                ws_data.push([]);
+                ws_data.push([{v: 'From Shop:', s: headerStyle}, fromShop, null, {v: 'Transfer No.:', s: headerStyle}, transferData.transferNo]);
+                ws_data.push([{v: 'To Shop:', s: headerStyle}, toShop, null, {v: 'Date:', s: headerStyle}, transferDate]);
+                ws_data.push([]);
 
-            const tableHeader = ['No', 'Product Code', 'Barcode', 'Name', 'Req.QTY', 'Rec.QTY', 'Cost (៛)', 'Sub-Total (៛)', 'Note'];
-            ws_data.push(tableHeader.map(h => ({v: h, s: headerStyle})));
+                const tableHeader = ['No', 'Product Code', 'Barcode', 'Name', 'Req.QTY', 'Rec.QTY', 'Cost (៛)', 'Sub-Total (៛)', 'Note'];
+                ws_data.push(tableHeader.map(h => ({v: h, s: headerStyle})));
 
-            let totalAmount = 0;
-            items.forEach((item, index) => {
-                const requestedQty = item.requestedQty ?? transferData.items[index]?.requestedQty ?? transferData.items[index]?.quantity ?? 0;
-                const receivedQty = Number(item.receivedQty ?? item.quantity) || 0;
-                const cost = item.cost || 0;
-                const subTotal = receivedQty * cost;
-                totalAmount += subTotal;
-                ws_data.push([
-                    index + 1, item.code, item.barcode || '', item.name, requestedQty, receivedQty,
-                    { t: 'n', v: cost, z: '#,##0' },
-                    { t: 'n', v: subTotal, z: '#,##0' },
-                    item.note || ''
-                ]);
-            });
+                let totalAmount = 0;
+                items.forEach((item, index) => {
+                    const requestedQty = item.requestedQty ?? transferData.items[index]?.requestedQty ?? transferData.items[index]?.quantity ?? 0;
+                    const receivedQty = Number(item.receivedQty ?? item.quantity) || 0;
+                    const cost = item.cost || 0;
+                    const subTotal = receivedQty * cost;
+                    totalAmount += subTotal;
+                    ws_data.push([
+                        index + 1, item.code, item.barcode || '', item.name, requestedQty, receivedQty,
+                        { t: 'n', v: cost, z: '#,##0' },
+                        { t: 'n', v: subTotal, z: '#,##0' },
+                        item.note || ''
+                    ]);
+                });
 
-            ws_data.push([]);
-            ws_data.push([null, null, null, null, null, null, {v: 'Total (៛):', s: headerStyle}, {t: 'n', v: totalAmount, z: '#,##0'}]);
-            const ws = XLSX.utils.aoa_to_sheet(ws_data);
-            ws['!cols'] = [ {wch:5}, {wch:15}, {wch:15}, {wch:40}, {wch:10}, {wch:10}, {wch:15}, {wch:15}, {wch:20} ];
-            XLSX.utils.book_append_sheet(wb, ws, 'Transfer Review');
-            XLSX.writeFile(wb, `Transfer-Review-${transferData.transferNo}.xlsx`);
+                ws_data.push([]);
+                ws_data.push([null, null, null, null, null, null, {v: 'Total (៛):', s: headerStyle}, {t: 'n', v: totalAmount, z: '#,##0'}]);
+                const ws = XLSX.utils.aoa_to_sheet(ws_data);
+                ws['!cols'] = [ {wch:5}, {wch:15}, {wch:15}, {wch:40}, {wch:10}, {wch:10}, {wch:15}, {wch:15}, {wch:20} ];
+                XLSX.utils.book_append_sheet(wb, ws, 'Transfer Review');
+                XLSX.writeFile(wb, `Transfer-Review-${transferData.transferNo}.xlsx`);
+            } finally {
+                setLoading(false);
+            }
         };
 
         const handlePrintPdf = () => {
@@ -21089,12 +21581,14 @@
                 const originalColor = input.style.color;
                 input.style.color = 'black';
 
-                html2canvas(input, {
+                window.SolarisBackgroundLibs.ensureMany(['html2canvas', 'jspdf'])
+                .then(() => window.html2canvas(input, {
                     scale: 2,
                     backgroundColor: '#ffffff',
                     useCORS: true,
                     windowHeight: input.scrollHeight 
-                }).then(sourceCanvas => {
+                }))
+                .then(sourceCanvas => {
                     const { jsPDF } = window.jspdf;
                     
                     const pdf = new jsPDF({
@@ -21326,41 +21820,55 @@
         const transferDate = formatDateDDMMYYYY(transferData.transferDate);
         const totalAmount = useMemo(() => transferData.items.reduce((sum, item) => sum + ((item.quantity || 0) * (item.cost || 0)), 0), [transferData.items]);
 
-        const handleExportToExcel = () => {
-            const wb = XLSX.utils.book_new();
-            const ws_data = [];
-            const headerStyle = { font: { bold: true } };
+        const handleExportToExcel = async () => {
+            if (loading) return;
+            setLoading(true);
+            try {
+                await window.SolarisBackgroundLibs.ensure('xlsx');
+            } catch (err) {
+                setModalInfo({ show: true, title: 'Library Error', message: 'Failed to load Excel library. Please check your internet connection.', isError: true });
+                setLoading(false);
+                return;
+            }
+            try {
+                const XLSX = window.XLSX;
+                const wb = XLSX.utils.book_new();
+                const ws_data = [];
+                const headerStyle = { font: { bold: true } };
 
-            ws_data.push([{v: 'Internal Transfer Report', s: { font: { sz: 16, bold: true } } }]);
-            ws_data.push([]);
-            ws_data.push([{v: 'From Shop:', s: headerStyle}, fromShop, null, {v: 'Transfer No.:', s: headerStyle}, transferData.transferNo]);
-            ws_data.push([{v: 'To Shop:', s: headerStyle}, toShop, null, {v: 'Date:', s: headerStyle}, transferDate]);
-            ws_data.push([]);
-            
-            const tableHeader = ['No', 'Product Code', 'Barcode', 'Name', 'Selling Price (៛)', 'Received QTY', 'Cost (៛)', 'Sub-Total (៛)', 'Note'];
-            ws_data.push(tableHeader.map(h => ({v: h, s: headerStyle})));
+                ws_data.push([{v: 'Internal Transfer Report', s: { font: { sz: 16, bold: true } } }]);
+                ws_data.push([]);
+                ws_data.push([{v: 'From Shop:', s: headerStyle}, fromShop, null, {v: 'Transfer No.:', s: headerStyle}, transferData.transferNo]);
+                ws_data.push([{v: 'To Shop:', s: headerStyle}, toShop, null, {v: 'Date:', s: headerStyle}, transferDate]);
+                ws_data.push([]);
+                
+                const tableHeader = ['No', 'Product Code', 'Barcode', 'Name', 'Selling Price (៛)', 'Received QTY', 'Cost (៛)', 'Sub-Total (៛)', 'Note'];
+                ws_data.push(tableHeader.map(h => ({v: h, s: headerStyle})));
 
-            transferData.items.forEach((item, index) => {
-                const subTotal = (item.quantity || 0) * (item.cost || 0);
-                const product = products.find(p => p.id === item.productId);
-                const sellingPrice = product ? product.price : (item.price || 0);
+                transferData.items.forEach((item, index) => {
+                    const subTotal = (item.quantity || 0) * (item.cost || 0);
+                    const product = products.find(p => p.id === item.productId);
+                    const sellingPrice = product ? product.price : (item.price || 0);
 
-                ws_data.push([
-                    index + 1, item.code, item.barcode || '', item.name, 
-                    { t: 'n', v: sellingPrice || 0, z: '#,##0' },
-                    item.quantity || 0,
-                    { t: 'n', v: item.cost || 0, z: '#,##0' },
-                    { t: 'n', v: subTotal, z: '#,##0' },
-                    item.note || ''
-                ]);
-            });
+                    ws_data.push([
+                        index + 1, item.code, item.barcode || '', item.name, 
+                        { t: 'n', v: sellingPrice || 0, z: '#,##0' },
+                        item.quantity || 0,
+                        { t: 'n', v: item.cost || 0, z: '#,##0' },
+                        { t: 'n', v: subTotal, z: '#,##0' },
+                        item.note || ''
+                    ]);
+                });
 
-            ws_data.push([]);
-            ws_data.push([null, null, null, null, null, null, {v: 'Total (៛):', s: headerStyle}, {t: 'n', v: totalAmount, z: '#,##0'}]);
-            const ws = XLSX.utils.aoa_to_sheet(ws_data);
-            ws['!cols'] = [ {wch:5}, {wch:15}, {wch:15}, {wch:40}, {wch:15}, {wch:12}, {wch:15}, {wch:15}, {wch:20} ];
-            XLSX.utils.book_append_sheet(wb, ws, 'Transfer Report');
-            XLSX.writeFile(wb, `Transfer-Report-${transferData.transferNo}.xlsx`);
+                ws_data.push([]);
+                ws_data.push([null, null, null, null, null, null, {v: 'Total (៛):', s: headerStyle}, {t: 'n', v: totalAmount, z: '#,##0'}]);
+                const ws = XLSX.utils.aoa_to_sheet(ws_data);
+                ws['!cols'] = [ {wch:5}, {wch:15}, {wch:15}, {wch:40}, {wch:15}, {wch:12}, {wch:15}, {wch:15}, {wch:20} ];
+                XLSX.utils.book_append_sheet(wb, ws, 'Transfer Report');
+                XLSX.writeFile(wb, `Transfer-Report-${transferData.transferNo}.xlsx`);
+            } finally {
+                setLoading(false);
+            }
         };
 
         const handlePrintPdf = () => {
@@ -21370,7 +21878,8 @@
                 if (!input) { setLoading(false); return; }
                 const originalColor = input.style.color;
                 input.style.color = 'black';
-                html2canvas(input, { scale: 2, backgroundColor: '#ffffff', useCORS: true, windowHeight: input.scrollHeight })
+                window.SolarisBackgroundLibs.ensureMany(['html2canvas', 'jspdf'])
+                    .then(() => window.html2canvas(input, { scale: 2, backgroundColor: '#ffffff', useCORS: true, windowHeight: input.scrollHeight }))
                     .then(sourceCanvas => {
                         const { jsPDF } = window.jspdf;
                         const pdf = new jsPDF({ orientation: 'landscape', unit: 'mm', format: 'a4' });
@@ -21604,79 +22113,88 @@
 
         useEffect(() => {
             if (!canvasRef.current || !chartData) return;
+            let cancelled = false;
 
-            // Destroy existing chart if it exists
-            if (chartRef.current) {
-                chartRef.current.destroy();
-            }
+            window.SolarisBackgroundLibs.ensure('chartjs')
+                .then(() => {
+                    if (cancelled || !canvasRef.current) return;
 
-            const ctx = canvasRef.current.getContext('2d');
-            
-            chartRef.current = new Chart(ctx, {
-                type: 'bar',
-                data: {
-                    labels: chartData.labels,
-                    datasets: [
-                        {
-                            label: 'Gross Profit',
-                            data: chartData.profit,
-                            backgroundColor: 'rgba(34, 197, 94, 0.7)', // Green-500 with opacity
-                            borderColor: '#22c55e',
-                            borderWidth: 1,
-                            borderRadius: 4,
-                            barPercentage: 0.6,
-                        }
-                    ]
-                },
-                options: {
-                    responsive: true,
-                    maintainAspectRatio: false,
-                    plugins: {
-                        legend: {
-                            display: true,
-                            labels: { color: '#94a3b8' }
+                    // Destroy existing chart if it exists
+                    if (chartRef.current) {
+                        chartRef.current.destroy();
+                    }
+
+                    const ctx = canvasRef.current.getContext('2d');
+                    
+                    chartRef.current = new window.Chart(ctx, {
+                        type: 'bar',
+                        data: {
+                            labels: chartData.labels,
+                            datasets: [
+                                {
+                                    label: 'Gross Profit',
+                                    data: chartData.profit,
+                                    backgroundColor: 'rgba(34, 197, 94, 0.7)', // Green-500 with opacity
+                                    borderColor: '#22c55e',
+                                    borderWidth: 1,
+                                    borderRadius: 4,
+                                    barPercentage: 0.6,
+                                }
+                            ]
                         },
-                        tooltip: {
-                            mode: 'index',
-                            intersect: false,
-                            callbacks: {
-                                label: function(context) {
-                                    let label = context.dataset.label || '';
-                                    if (label) {
-                                        label += ': ';
+                        options: {
+                            responsive: true,
+                            maintainAspectRatio: false,
+                            plugins: {
+                                legend: {
+                                    display: true,
+                                    labels: { color: '#94a3b8' }
+                                },
+                                tooltip: {
+                                    mode: 'index',
+                                    intersect: false,
+                                    callbacks: {
+                                        label: function(context) {
+                                            let label = context.dataset.label || '';
+                                            if (label) {
+                                                label += ': ';
+                                            }
+                                            if (context.parsed.y !== null) {
+                                                label += new Intl.NumberFormat('en-US').format(context.parsed.y) + ' ៛';
+                                            }
+                                            return label;
+                                        }
                                     }
-                                    if (context.parsed.y !== null) {
-                                        label += new Intl.NumberFormat('en-US').format(context.parsed.y) + ' ៛';
-                                    }
-                                    return label;
+                                }
+                            },
+                            scales: {
+                                y: {
+                                    beginAtZero: true,
+                                    ticks: { 
+                                        color: '#94a3b8',
+                                        callback: function(value) {
+                                            if (value >= 1000000) return (value/1000000).toFixed(1) + 'M';
+                                            if (value >= 1000) return (value/1000).toFixed(0) + 'k';
+                                            return value;
+                                        }
+                                    },
+                                    grid: { color: '#334155' }
+                                },
+                                x: {
+                                    ticks: { color: '#94a3b8' },
+                                    grid: { display: false }
                                 }
                             }
                         }
-                    },
-                    scales: {
-                        y: {
-                            beginAtZero: true,
-                            ticks: { 
-                                color: '#94a3b8',
-                                callback: function(value) {
-                                    if (value >= 1000000) return (value/1000000).toFixed(1) + 'M';
-                                    if (value >= 1000) return (value/1000).toFixed(0) + 'k';
-                                    return value;
-                                }
-                            },
-                            grid: { color: '#334155' }
-                        },
-                        x: {
-                            ticks: { color: '#94a3b8' },
-                            grid: { display: false }
-                        }
-                    }
-                }
-            });
+                    });
+                })
+                .catch(err => console.warn('Chart.js on-demand load warning:', err));
 
             return () => {
+                cancelled = true;
                 if (chartRef.current) {
                     chartRef.current.destroy();
+                    chartRef.current = null;
                 }
             };
         }, [chartData]);
@@ -23706,7 +24224,13 @@
         }, [salesData, detailSearchTerm]);
 
         // --- NEW: Handle Export Logic ---
-        const handleExport = () => {
+        const handleExport = async () => {
+            try {
+                await window.SolarisBackgroundLibs.ensure('xlsx');
+            } catch (err) {
+                setModal({ type: 'message', data: { title: 'Library Error', message: 'Failed to load Excel library. Please check your internet connection.', isError: true } });
+                return;
+            }
             const wb = XLSX.utils.book_new();
             let ws;
             let filename = `Report_${activeTab}_${startDate}`;
@@ -27342,7 +27866,103 @@
 
     // ** REFACTORED ProductList and its sub-components **
 
-    const ProductLabelModal = ({ product, onClose }) => {
+    const ProductLabelModal = ({ product, initialShopId = 'ALL', userProfile = null, onClose }) => {
+        const { shops, products } = useData();
+
+        // Phase 3A: Live product binding so inline price updates sync immediately to preview, dropdown & POS
+        const liveProduct = useMemo(
+            () => (products || []).find(p => p.id === product?.id) || product,
+            [products, product]
+        );
+
+        // Phase 1: Role-Aware Shop Scope for Multi-Shop Label Pricing
+        const availableShops = useMemo(() => {
+            const stockShops = (shops || []).filter(s => s.manageStock !== false);
+            const allowed = (!userProfile || userProfile.role === 'Admin')
+                ? stockShops
+                : stockShops.filter(s => (userProfile.assignedShops || []).includes(s.id));
+            return allowed.sort((a, b) => String(a?.name || '').localeCompare(String(b?.name || '')));
+        }, [shops, userProfile]);
+
+        const [selectedShopId, setSelectedShopId] = useState(() => {
+            if (initialShopId && initialShopId !== 'ALL') return initialShopId;
+            return 'ALL';
+        });
+
+        useEffect(() => {
+            if (initialShopId && initialShopId !== 'ALL' && availableShops.some(s => s.id === initialShopId)) {
+                setSelectedShopId(initialShopId);
+            } else if (userProfile && userProfile.role !== 'Admin') {
+                if (availableShops.length > 0 && !availableShops.some(s => s.id === selectedShopId)) {
+                    setSelectedShopId(availableShops[0].id);
+                }
+            } else if (selectedShopId !== 'ALL' && !availableShops.some(s => s.id === selectedShopId)) {
+                setSelectedShopId('ALL');
+            }
+        }, [initialShopId, availableShops, userProfile]);
+
+        const selectedShopObj = useMemo(
+            () => availableShops.find(s => s.id === selectedShopId) || null,
+            [availableShops, selectedShopId]
+        );
+        const basePrice = Number(liveProduct?.price) || 0;
+        const effectivePrice = useMemo(
+            () => getEffectiveShopPrice(liveProduct, selectedShopId),
+            [liveProduct, selectedShopId]
+        );
+        const hasCustomShopPrice = Boolean(selectedShopObj && Number(liveProduct?.priceByShop?.[selectedShopId]) > 0);
+        const isAssignedToSelectedShop = selectedShopObj ? isProductAvailableForShop(liveProduct, selectedShopId) : true;
+
+        // Phase 3A: Inline Shop Selling Price Editor (Admin / Shop Manager)
+        const canEditShopPrice = Boolean(
+            userProfile && (userProfile.role === 'Admin' || userProfile.role === 'Shop Manager')
+        );
+        const canEditCurrentScope = Boolean(
+            canEditShopPrice && (selectedShopObj || userProfile?.role === 'Admin')
+        );
+        const [priceDraft, setPriceDraft] = useState(() => (effectivePrice > 0 ? String(effectivePrice) : ''));
+        const [priceSaveStatus, setPriceSaveStatus] = useState(''); // '' | 'saved' | 'reset' | 'error'
+
+        useEffect(() => {
+            setPriceDraft(effectivePrice > 0 ? String(effectivePrice) : '');
+            setPriceSaveStatus('');
+        }, [selectedShopId, effectivePrice]);
+
+        const handleSaveInlinePrice = () => {
+            if (!canEditCurrentScope || !liveProduct?.id) return;
+            const parsedPrice = Math.round(parseFloat(priceDraft) || 0);
+            if (parsedPrice <= 0) {
+                setPriceSaveStatus('error');
+                return;
+            }
+            const updatePayload = selectedShopObj
+                ? { priceByShop: { ...(liveProduct.priceByShop || {}), [selectedShopId]: parsedPrice } }
+                : { price: parsedPrice };
+
+            if (window.SolarisCollectionMutator) {
+                window.SolarisCollectionMutator.upsertDoc('products', liveProduct.id, updatePayload, false);
+            } else {
+                db.collection('products').doc(liveProduct.id).update(updatePayload).catch(() => {});
+            }
+            setPriceSaveStatus('saved');
+            setTimeout(() => setPriceSaveStatus(prev => (prev === 'saved' ? '' : prev)), 2200);
+        };
+
+        const handleResetToBasePrice = () => {
+            if (!canEditShopPrice || !selectedShopObj || !liveProduct?.id) return;
+            const nextPriceByShop = { ...(liveProduct.priceByShop || {}) };
+            nextPriceByShop[selectedShopId] = 0;
+            const updatePayload = { priceByShop: nextPriceByShop };
+
+            if (window.SolarisCollectionMutator) {
+                window.SolarisCollectionMutator.upsertDoc('products', liveProduct.id, updatePayload, false);
+            } else {
+                db.collection('products').doc(liveProduct.id).update(updatePayload).catch(() => {});
+            }
+            setPriceSaveStatus('reset');
+            setTimeout(() => setPriceSaveStatus(prev => (prev === 'reset' ? '' : prev)), 2200);
+        };
+
         // Core State
         const [labelType, setLabelType] = useState('barcode');
         const [paperWidth, setPaperWidth] = useState(30);
@@ -27356,6 +27976,11 @@
         const [barcodeFontSize, setBarcodeFontSize] = useState(14);
         const [barcodeWidth, setBarcodeWidth] = useState(1.5);
         const [barcodeHeight, setBarcodeHeight] = useState(40);
+        const [showShopBadge, setShowShopBadge] = useState(false);
+
+        const shopBadgeLabel = selectedShopObj
+            ? String(selectedShopObj.mappedShop || selectedShopObj.name || '').trim()
+            : '';
 
         // Preset Management State
         const [presets, setPresets] = useState([]);
@@ -27372,8 +27997,8 @@
         // --- Preset Logic ---
         const PRESET_STORAGE_KEY = 'productLabelPresets_v1';
         const defaultPresets = useMemo(() => [
-            { name: 'Standard 30x20mm', isDefault: true, settings: { paperWidth: 30, paperHeight: 20, priceTextSize: 20, vendorTextSize: 14, barcodeFontSize: 14, barcodeWidth: 1.5, barcodeHeight: 40 } },
-            { name: 'Large Shelf Tag 50x30mm', isDefault: true, settings: { paperWidth: 50, paperHeight: 30, priceTextSize: 14, vendorTextSize: 8, barcodeFontSize: 12, barcodeWidth: 1.5, barcodeHeight: 50 } },
+            { name: 'Standard 30x20mm', isDefault: true, settings: { paperWidth: 30, paperHeight: 20, priceTextSize: 20, vendorTextSize: 14, barcodeFontSize: 14, barcodeWidth: 1.5, barcodeHeight: 40, showShopBadge: false } },
+            { name: 'Large Shelf Tag 50x30mm', isDefault: true, settings: { paperWidth: 50, paperHeight: 30, priceTextSize: 14, vendorTextSize: 8, barcodeFontSize: 12, barcodeWidth: 1.5, barcodeHeight: 50, showShopBadge: false } },
         ], []);
 
         useEffect(() => {
@@ -27396,6 +28021,7 @@
             setBarcodeFontSize(settings.barcodeFontSize);
             setBarcodeWidth(settings.barcodeWidth);
             setBarcodeHeight(settings.barcodeHeight);
+            setShowShopBadge(Boolean(settings.showShopBadge));
             setSelectedPreset(preset.name);
         }, []);
 
@@ -27418,7 +28044,7 @@
 
         const handleSavePreset = () => {
             if (!newPresetName.trim()) return;
-            const currentSettings = { paperWidth, paperHeight, priceTextSize, vendorTextSize, barcodeFontSize, barcodeWidth, barcodeHeight };
+            const currentSettings = { paperWidth, paperHeight, priceTextSize, vendorTextSize, barcodeFontSize, barcodeWidth, barcodeHeight, showShopBadge };
             const newPreset = { name: newPresetName.trim(), settings: currentSettings };
 
             setPresets(prev => {
@@ -27451,13 +28077,19 @@
             const codeToEncode = product?.barcode || product?.code || '';
             if (!codeToEncode) return;
 
+            let cancelled = false;
             if (labelType === 'barcode' && barcodeRef.current) {
-                try {
-                    JsBarcode(barcodeRef.current, codeToEncode, {
-                        format: "CODE128", displayValue: true, fontSize: barcodeFontSize,
-                        width: barcodeWidth, height: barcodeHeight, margin: 0, textMargin: 0
-                    });
-                } catch (e) { console.error("JsBarcode error:", e); }
+                window.SolarisBackgroundLibs.ensure('jsbarcode')
+                    .then(() => {
+                        if (cancelled || !barcodeRef.current) return;
+                        try {
+                            window.JsBarcode(barcodeRef.current, codeToEncode, {
+                                format: "CODE128", displayValue: true, fontSize: barcodeFontSize,
+                                width: barcodeWidth, height: barcodeHeight, margin: 0, textMargin: 0
+                            });
+                        } catch (e) { console.error("JsBarcode error:", e); }
+                    })
+                    .catch((e) => console.error("JsBarcode load error:", e));
             }
             if (labelType === 'qrcode' && qrCodeRef.current) {
                 try {
@@ -27467,6 +28099,7 @@
                     qrCodeRef.current.innerHTML = qr.createImgTag(3, 4);
                 } catch (e) { console.error("QRCode error:", e); }
             }
+            return () => { cancelled = true; };
         }, [product, labelType, barcodeFontSize, barcodeWidth, barcodeHeight]);
 
         const handlePrint = () => {
@@ -27476,7 +28109,7 @@
             setIsPrinting(true);
 
             // Temporarily force all text within the label to black for high-quality PDF output
-            const elementsToBlacken = labelContent.querySelectorAll('p, h3');
+            const elementsToBlacken = labelContent.querySelectorAll('p, h3, span');
             const originalColors = [];
             elementsToBlacken.forEach(el => {
                 originalColors.push({ el, color: el.style.color });
@@ -27484,11 +28117,13 @@
                 el.style.color = '#000000';
             });
 
-            html2canvas(labelContent, {
+            window.SolarisBackgroundLibs.ensureMany(['html2canvas', 'jspdf'])
+            .then(() => window.html2canvas(labelContent, {
                 scale: 6, // Increased scale for better resolution in the PDF
                 backgroundColor: '#ffffff',
                 useCORS: true
-            }).then(canvas => {
+            }))
+            .then(canvas => {
                 const { jsPDF } = window.jspdf;
                 
                 // Create a PDF with the exact dimensions from the state
@@ -27503,10 +28138,15 @@
                 // Add the captured image to the PDF, stretching it to fill the page
                 pdf.addImage(imgData, 'PNG', 0, 0, paperWidth, paperHeight);
                 
-                // Trigger the download of the PDF file with the new naming convention
+                // Phase 2: Include selected shop code/name in PDF filename to prevent multi-branch mix-ups
+                const rawShopTag = selectedShopObj
+                    ? String(selectedShopObj.mappedShop || selectedShopObj.name || '').trim().replace(/[^a-zA-Z0-9_-]+/g, '')
+                    : '';
+                const shopSegment = rawShopTag ? `-${rawShopTag}` : '';
+                const productCodeTag = product.barcode || product.code || 'product';
                 const fileName = labelType === 'barcode'
-                    ? `Barcode-${product.barcode || product.code || 'product'}.pdf`
-                    : `QRcode-${product.barcode || product.code || 'product'}.pdf`;
+                    ? `Barcode${shopSegment}-${productCodeTag}.pdf`
+                    : `QRcode${shopSegment}-${productCodeTag}.pdf`;
                 pdf.save(fileName);
             }).catch(err => {
                 console.error("Failed to generate PDF:", err);
@@ -27549,6 +28189,142 @@
 
                 <ModalHeader title="Print Product Label" onClose={onClose} />
                 <ModalBody>
+                    {/* Phase 1: Multi-Shop Price Filter */}
+                    <div className="border-b border-slate-700 mb-4 pb-4 space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                            <label className="text-sm font-semibold text-slate-200 flex items-center gap-1.5">
+                                <i className="fas fa-store text-cyan-400 text-xs"></i>
+                                <span>Shop Price Filter</span>
+                            </label>
+                            <div className="flex items-center gap-1.5">
+                                <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                                    hasCustomShopPrice
+                                        ? 'bg-indigo-500/20 text-indigo-300 border-indigo-500/40'
+                                        : 'bg-slate-700/80 text-slate-300 border-slate-600'
+                                }`}>
+                                    {hasCustomShopPrice ? 'Custom Shop Price' : 'Base Price'}
+                                </span>
+                                <span className="text-sm font-black font-mono text-emerald-400">
+                                    ៛{khrFormatter.format(effectivePrice)}
+                                </span>
+                            </div>
+                        </div>
+                        <select
+                            value={selectedShopId}
+                            onChange={(e) => setSelectedShopId(e.target.value)}
+                            className="w-full bg-slate-700 text-slate-100 px-3 py-2 border border-slate-600 rounded-md text-sm font-semibold focus:border-cyan-500 outline-none"
+                        >
+                            {(!userProfile || userProfile.role === 'Admin' || availableShops.length === 0) && (
+                                <option value="ALL">
+                                    Base Price (Default) — ៛{khrFormatter.format(basePrice)}
+                                </option>
+                            )}
+                            {availableShops.map(shop => {
+                                const sPrice = getEffectiveShopPrice(liveProduct, shop.id);
+                                const isCustom = Number(liveProduct?.priceByShop?.[shop.id]) > 0;
+                                const isAvail = isProductAvailableForShop(liveProduct, shop.id);
+                                return (
+                                    <option key={shop.id} value={shop.id}>
+                                        {shop.name} — ៛{khrFormatter.format(sPrice)} ({isCustom ? 'Custom' : 'Base'}){!isAvail ? ' [Unassigned]' : ''}
+                                    </option>
+                                );
+                            })}
+                        </select>
+
+                        <label className="flex items-center justify-between gap-2 p-2.5 rounded-lg bg-slate-900/60 border border-slate-700 cursor-pointer hover:border-cyan-500/50 transition">
+                            <div className="text-xs">
+                                <span className="font-semibold text-slate-200 block">Show Shop Badge on Label</span>
+                                <span className="text-[11px] text-slate-400">
+                                    {selectedShopObj
+                                        ? `Prints "${shopBadgeLabel}" on Barcode & QR layouts`
+                                        : 'Select a specific shop above to print its badge'}
+                                </span>
+                            </div>
+                            <input
+                                type="checkbox"
+                                checked={showShopBadge}
+                                onChange={(e) => setShowShopBadge(e.target.checked)}
+                                className="w-4 h-4 rounded accent-cyan-500 cursor-pointer shrink-0"
+                            />
+                        </label>
+
+                        {/* Phase 3A: Inline Shop Selling Price Editor (Admin / Shop Manager) */}
+                        {canEditCurrentScope && (
+                            <div className="bg-slate-900/60 p-2.5 rounded-lg border border-slate-700/80 space-y-1.5">
+                                <div className="flex items-center justify-between gap-2 text-[11px]">
+                                    <span className="font-semibold text-slate-300">
+                                        <i className="fas fa-tag text-emerald-400 mr-1"></i>
+                                        {selectedShopObj ? `Quick Edit ${selectedShopObj.name} Price (៛)` : 'Quick Edit Base Price (៛)'}
+                                    </span>
+                                    {priceSaveStatus === 'saved' && (
+                                        <span className="text-emerald-400 font-bold">
+                                            <i className="fas fa-check-circle mr-1"></i>Saved!
+                                        </span>
+                                    )}
+                                    {priceSaveStatus === 'reset' && (
+                                        <span className="text-cyan-400 font-bold">
+                                            <i className="fas fa-undo mr-1"></i>Reset to Base!
+                                        </span>
+                                    )}
+                                    {priceSaveStatus === 'error' && (
+                                        <span className="text-rose-400 font-bold">Enter price &gt; 0</span>
+                                    )}
+                                </div>
+                                <div className="flex items-center gap-1.5">
+                                    <div className="relative flex-1">
+                                        <span className="absolute left-2.5 top-1/2 -translate-y-1/2 text-xs font-bold text-slate-400">៛</span>
+                                        <input
+                                            type="number"
+                                            min="1"
+                                            step="100"
+                                            value={priceDraft}
+                                            onChange={(e) => {
+                                                setPriceDraft(e.target.value);
+                                                if (priceSaveStatus === 'error') setPriceSaveStatus('');
+                                            }}
+                                            onKeyDown={(e) => {
+                                                if (e.key === 'Enter') {
+                                                    e.preventDefault();
+                                                    handleSaveInlinePrice();
+                                                }
+                                            }}
+                                            placeholder="Enter selling price"
+                                            className="w-full bg-slate-800 text-emerald-300 font-mono font-bold pl-7 pr-2.5 py-1.5 rounded-md border border-slate-600 focus:border-emerald-500 outline-none text-sm"
+                                        />
+                                    </div>
+                                    <button
+                                        type="button"
+                                        onClick={handleSaveInlinePrice}
+                                        disabled={!priceDraft || Math.round(parseFloat(priceDraft) || 0) === effectivePrice}
+                                        className="px-3 py-1.5 rounded-md bg-emerald-600 hover:bg-emerald-500 disabled:bg-slate-700 disabled:text-slate-500 text-white text-xs font-bold transition shrink-0"
+                                        title={selectedShopObj ? `Save custom price for ${selectedShopObj.name}` : 'Save base selling price'}
+                                    >
+                                        Save Price
+                                    </button>
+                                    {hasCustomShopPrice && selectedShopObj && (
+                                        <button
+                                            type="button"
+                                            onClick={handleResetToBasePrice}
+                                            className="px-2.5 py-1.5 rounded-md bg-slate-700 hover:bg-amber-600 text-amber-300 hover:text-white border border-slate-600 text-xs font-bold transition shrink-0"
+                                            title={`Reset ${selectedShopObj.name} back to Base Price (៛${khrFormatter.format(basePrice)})`}
+                                        >
+                                            <i className="fas fa-undo"></i>
+                                        </button>
+                                    )}
+                                </div>
+                            </div>
+                        )}
+
+                        {selectedShopObj && !isAssignedToSelectedShop && (
+                            <div className="p-2 rounded-lg bg-amber-500/15 border border-amber-500/40 text-amber-200 text-xs flex items-start gap-2">
+                                <i className="fas fa-exclamation-triangle text-amber-400 mt-0.5 shrink-0"></i>
+                                <span>
+                                    <strong>Unassigned for {selectedShopObj.name}:</strong> This product is currently hidden on this branch's POS Terminal.
+                                </span>
+                            </div>
+                        )}
+                    </div>
+
                     <div className="border-b border-slate-700 mb-4 pb-4">
                         <h4 className="text-md font-semibold text-slate-200 mb-2">Preset Management</h4>
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
@@ -27596,7 +28372,51 @@
                         <div ref={labelRef} className="p-1 bg-white text-black rounded-sm flex flex-col items-center justify-between transition-all" style={{ width: `${previewWidth}px`, height: `${previewHeight}px` }}>
                             {labelType === 'barcode' ? (
                                 <>
-                                    <p className="price font-bold" style={{ fontSize: `${priceTextSize * 0.75}pt`, lineHeight: 1.1 }}>៛{khrFormatter.format(product.price)}</p>
+                                    <div className="flex items-center justify-center gap-1.5 w-full">
+                                        <p className="price font-bold m-0" style={{ fontSize: `${priceTextSize * 0.75}pt`, lineHeight: 1 }}>៛{khrFormatter.format(effectivePrice)}</p>
+                                        {showShopBadge && shopBadgeLabel && (() => {
+                                            const badgeText = shopBadgeLabel.toUpperCase().slice(0, 10);
+                                            const badgeFontPx = Math.max(8, Math.round((Number(vendorTextSize) || 14) * 0.65));
+                                            const badgeHeight = Math.round(badgeFontPx * 1.55);
+                                            const rawBadgeWidth = Math.max(Math.round(badgeHeight * 1.5), Math.round(badgeText.length * badgeFontPx * 0.7 + 10));
+                                            const badgeWidth = Math.min(54, rawBadgeWidth);
+                                            const needsSqueeze = rawBadgeWidth > 54;
+                                            return (
+                                                <svg
+                                                    className="shop-badge"
+                                                    width={badgeWidth}
+                                                    height={badgeHeight}
+                                                    viewBox={`0 0 ${badgeWidth} ${badgeHeight}`}
+                                                    style={{ display: 'block', flexShrink: 0 }}
+                                                >
+                                                    <rect
+                                                        x="0.75"
+                                                        y="0.75"
+                                                        width={badgeWidth - 1.5}
+                                                        height={badgeHeight - 1.5}
+                                                        rx="2.5"
+                                                        ry="2.5"
+                                                        fill="#ffffff"
+                                                        stroke="#000000"
+                                                        strokeWidth="1.2"
+                                                    />
+                                                    <text
+                                                        x={badgeWidth / 2}
+                                                        y={badgeHeight / 2 + 0.5}
+                                                        fill="#000000"
+                                                        fontFamily="'Noto Sans Khmer', Arial, Helvetica, sans-serif"
+                                                        fontSize={badgeFontPx}
+                                                        fontWeight="700"
+                                                        textAnchor="middle"
+                                                        dominantBaseline="central"
+                                                        {...(needsSqueeze ? { textLength: badgeWidth - 6, lengthAdjust: 'spacingAndGlyphs' } : {})}
+                                                    >
+                                                        {badgeText}
+                                                    </text>
+                                                </svg>
+                                            );
+                                        })()}
+                                    </div>
                                     <h3 className="product-name font-normal" style={{ fontSize: `${vendorTextSize * 0.75}pt`, lineHeight: 1.1, marginBottom: '4px' }}>{product.vendorName || 'No Vendor'}</h3>
                                     <div className="code-container w-full flex-grow flex flex-col justify-center items-center">
                                         {product.code ? <svg ref={barcodeRef} className="max-w-full"></svg> : <p className="text-xs text-slate-500">(No Code)</p>}
@@ -27608,7 +28428,7 @@
                                     <div className="left-side w-1/2 flex flex-col justify-center items-center text-center p-1 border-r border-dashed border-slate-500" style={{ overflow: 'hidden' }}>
                                         <div style={{ transform: 'rotate(-90deg)', whiteSpace: 'nowrap' }}>
                                             <p className="price-text font-bold" style={{ fontSize: `${priceTextSize * 0.75}pt`, lineHeight: 1.1, marginBottom: '4px' }}>
-                                                ៛{khrFormatter.format(product.price)}
+                                                ៛{khrFormatter.format(effectivePrice)}
                                             </p>
                                             <p className="code-text font-mono" style={{ fontSize: '10pt', lineHeight: 1 }}>
                                                 {
@@ -27621,6 +28441,11 @@
                                             <p className="vendor-name-text text-slate-600" style={{ fontSize: '10pt', lineHeight: 1, marginTop: '4px' }}>
                                                 {product.vendorName || 'No Vendor'}
                                             </p>
+                                            {showShopBadge && shopBadgeLabel && (
+                                                <p className="shop-badge-qr font-bold uppercase m-0" style={{ fontSize: '7.5pt', lineHeight: 1.15, marginTop: '3px', color: '#000000' }}>
+                                                    [{shopBadgeLabel.toUpperCase().slice(0, 10)}]
+                                                </p>
+                                            )}
                                         </div>
                                     </div>
                                     {/* Right Side: QR Code */}
@@ -28048,9 +28873,11 @@
         };
 
         // Download Excel Template pre-populated with current shop stock for easy Stock Count / Opening Stock
-        const handleDownloadBatchTemplate = () => {
-            if (typeof XLSX === 'undefined') {
-                setModalInfo({ show: true, title: 'Library Loading', message: 'Excel library is still loading. Please try again in a moment.', isError: true });
+        const handleDownloadBatchTemplate = async () => {
+            try {
+                await window.SolarisBackgroundLibs.ensure('xlsx');
+            } catch (err) {
+                setModalInfo({ show: true, title: 'Library Error', message: 'Failed to load Excel library. Please check your internet connection.', isError: true });
                 return;
             }
             const targetProducts = filteredGridProducts.length > 0 ? filteredGridProducts : (products || []).slice(0, 50);
@@ -28073,15 +28900,11 @@
         const handleExcelFileUpload = (e) => {
             const file = e.target.files?.[0];
             if (!file) return;
-            if (typeof XLSX === 'undefined') {
-                setModalInfo({ show: true, title: 'Library Loading', message: 'Excel library is still loading. Please try again in a moment.', isError: true });
-                if (excelInputRef.current) excelInputRef.current.value = '';
-                return;
-            }
 
             const reader = new FileReader();
-            reader.onload = (evt) => {
+            reader.onload = async (evt) => {
                 try {
+                    await window.SolarisBackgroundLibs.ensure('xlsx');
                     const wb = XLSX.read(evt.target.result, { type: 'array' });
                     const rows = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { defval: '' });
                     if (!rows || rows.length === 0) {
@@ -30260,15 +31083,16 @@
             });
         }, []);
 
+        const hasProductSearchTerm = filters.searchTerm.trim().length > 0;
         const fuse = useMemo(() => {
-            if (!allProducts) return null;
+            if (!hasProductSearchTerm || !allProducts || allProducts.length === 0 || !window.Fuse) return null;
             return new Fuse(allProducts, {
                 keys: ['name', 'code', 'barcode', 'category'],
                 includeScore: true,
                 threshold: 0.3,
                 minMatchCharLength: 2,
             });
-        }, [allProducts]);
+        }, [hasProductSearchTerm, allProducts]);
 
         // Evaluates whether a product is Upper (>= Target) or Under (< Target) the Sale Margin set in Shop & Location Management
         const isProductUnderMarginTarget = useCallback((product) => {
@@ -30543,6 +31367,8 @@
                 const reader = new FileReader();
                 reader.onload = async (evt) => {
                     try {
+                        await window.SolarisBackgroundLibs.ensure('xlsx');
+                        const XLSX = window.XLSX;
                         const workbook = XLSX.read(evt.target.result, { type: 'buffer' });
                         const json = XLSX.utils.sheet_to_json(workbook.Sheets[workbook.SheetNames[0]]);
                         if (json.length === 0) throw new Error("File is empty or wrong format.");
@@ -30705,6 +31531,13 @@
         };
         
         const handleExport = async () => {
+            try {
+                await window.SolarisBackgroundLibs.ensure('xlsx');
+            } catch (err) {
+                handleAction('show-message', { title: 'Library Error', message: 'Failed to load Excel library. Please check your internet connection.', isError: true });
+                return;
+            }
+            const XLSX = window.XLSX;
             const shopColumns = managedShops.flatMap(s => [
                 `${s.name} (Available)`,
                 `${s.name} (Qty)`,
@@ -30755,7 +31588,14 @@
             XLSX.writeFile(wb, "products_fifo_export.xlsx");
         };
 
-        const handleDownloadTemplate = () => {
+        const handleDownloadTemplate = async () => {
+            try {
+                await window.SolarisBackgroundLibs.ensure('xlsx');
+            } catch (err) {
+                handleAction('show-message', { title: 'Library Error', message: 'Failed to load Excel library. Please check your internet connection.', isError: true });
+                return;
+            }
+            const XLSX = window.XLSX;
             // Create a sample row with basic fields
             const sampleRow = { 
                 code: 'P001', 
@@ -30847,7 +31687,7 @@
                 {modal.type === 'confirmDelete' && <ConfirmationModal {...modal} show={true} onConfirm={() => { handleDelete(modal.data); setModal({ type: null }); }} onCancel={() => setModal({ type: null })} />}
                 {modal.type === 'confirmDeleteAll' && <ConfirmationModal {...modal} show={true} onConfirm={() => { handleDeleteAll(); setModal({ type: null }); }} onCancel={() => setModal({ type: null })} />}
                 {modal.type === 'history' && <CostHistoryModal product={modal.data} onClose={() => setModal({ type: null })} />}
-                {modal.type === 'label' && <ProductLabelModal product={modal.data} onClose={() => setModal({ type: null })} />}
+                {modal.type === 'label' && <ProductLabelModal product={modal.data} initialShopId={focusedShopId} userProfile={userProfile} onClose={() => setModal({ type: null })} />}
                 {modal.type === 'movement' && <ProductMovementHistoryModal product={modal.data} onClose={() => setModal({ type: null })} />}
                 
                 {/* NEW MODAL RENDER */}
@@ -32474,11 +33314,14 @@
         };
 
         // Download sample Excel template for Vendor import
-        const handleDownloadTemplate = () => {
-            if (typeof XLSX === 'undefined') {
-                setModal({ type: 'message', data: { title: 'Library Loading', message: 'Excel library is still loading. Please try again in a moment.', isError: true } });
+        const handleDownloadTemplate = async () => {
+            try {
+                await window.SolarisBackgroundLibs.ensure('xlsx');
+            } catch (err) {
+                setModal({ type: 'message', data: { title: 'Library Error', message: 'Failed to load Excel library. Please check your internet connection.', isError: true } });
                 return;
             }
+            const XLSX = window.XLSX;
             const sampleRows = [
                 { Name: 'ABC Beverage Co.', Contact: '012 345 678', Priority: 'High' },
                 { Name: 'Fresh Mart Supply', Contact: '098 765 432', Priority: 'Medium' },
@@ -32492,11 +33335,14 @@
         };
 
         // Export current (filtered) Vendor list to Excel
-        const handleExportVendors = () => {
-            if (typeof XLSX === 'undefined') {
-                setModal({ type: 'message', data: { title: 'Library Loading', message: 'Excel library is still loading. Please try again in a moment.', isError: true } });
+        const handleExportVendors = async () => {
+            try {
+                await window.SolarisBackgroundLibs.ensure('xlsx');
+            } catch (err) {
+                setModal({ type: 'message', data: { title: 'Library Error', message: 'Failed to load Excel library. Please check your internet connection.', isError: true } });
                 return;
             }
+            const XLSX = window.XLSX;
             if (!filteredVendors || filteredVendors.length === 0) {
                 setModal({ type: 'message', data: { title: 'Nothing to Export', message: 'No vendors found to export.', isError: true } });
                 return;
@@ -32520,16 +33366,12 @@
             const file = e.target.files?.[0];
             if (!file) return;
 
-            if (typeof XLSX === 'undefined') {
-                setModal({ type: 'message', data: { title: 'Library Loading', message: 'Excel library is still loading. Please try again in a moment.', isError: true } });
-                if (vendorImportInputRef.current) vendorImportInputRef.current.value = '';
-                return;
-            }
-
             setIsImporting(true);
             const reader = new FileReader();
             reader.onload = async (evt) => {
                 try {
+                    await window.SolarisBackgroundLibs.ensure('xlsx');
+                    const XLSX = window.XLSX;
                     const workbook = XLSX.read(evt.target.result, { type: 'array' });
                     const firstSheetName = workbook.SheetNames[0];
                     const rows = XLSX.utils.sheet_to_json(workbook.Sheets[firstSheetName], { defval: '' });
@@ -38370,9 +39212,10 @@ PAYWAY_BOT_TOKEN=${secretFormData.paywayBotToken || ''}`}
         };
 
         const isPosPage = activePage === 'pos-terminal';
+        const needsProductSearchIndex = activePage === 'inventory' || activePage === 'po-audit';
 
         return (
-            <SearchProvider>
+            <SearchProvider enabled={needsProductSearchIndex}>
                 <div
                     className="fixed top-0 left-0 right-0 w-full flex flex-col bg-slate-950 text-slate-100 overflow-hidden"
                     style={{ height: 'var(--app-height, 100vh)' }}
@@ -38666,15 +39509,17 @@ PAYWAY_BOT_TOKEN=${secretFormData.paywayBotToken || ''}`}
     const root = ReactDOM.createRoot(container);
     root.render(<App />);
 
-    // Silently preload heavy report/export/scanner libraries in the background after Login Page is rendered
-    if (window.SolarisBackgroundLibs) {
-        if (typeof window.requestIdleCallback === 'function') {
-            window.requestIdleCallback(() => window.SolarisBackgroundLibs.preloadAll(), { timeout: 1000 });
-        } else {
-            setTimeout(() => window.SolarisBackgroundLibs.preloadAll(), 250);
-        }
+    // Phase 3A: Log on-demand loader status instead of eagerly downloading 2.2MB+ of heavy libraries at boot
+    if (window.SolarisBackgroundLibs && typeof window.SolarisBackgroundLibs.preloadAll === 'function') {
+        window.SolarisBackgroundLibs.preloadAll();
     }
 
+        </script>
+        <script>
+            // Launch Phase 1 Cloudflare Edge CDN Failover Loader + Direct React-Only Compiler
+            if (window.SolarisCDNLoader && typeof window.SolarisCDNLoader.bootCore === 'function') {
+                window.SolarisCDNLoader.bootCore();
+            }
         </script>
     </body>
 </html>
