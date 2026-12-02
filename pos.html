@@ -434,10 +434,11 @@
             }
         };
 
-        // KHQR Auto-Verified Voice Announcer (Khmer Female Default, English & Bilingual Support)
+        // KHQR Auto-Verified Voice Announcer (Khmer Female Default, English & Bilingual + Huawei/China Chrome Failover)
         window.SolarisVoiceAnnouncer = {
             STORAGE_KEY: 'solaris_pos_voice_announcer_v1',
             VALID_LANGS: ['km', 'en', 'both'],
+            SILENT_WAV_DATA_URI: 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA',
             enabled: true,
             lang: 'km',
             rate: 0.94,
@@ -446,12 +447,17 @@
             isSpeaking: false,
             voicesLoaded: false,
             hasKhmerVoice: false,
+            audioUnlocked: false,
+            activeEngine: 'Ready',
             _voices: [],
             _listeners: new Set(),
             _lastAnnouncedKey: '',
             _lastAnnouncedAt: 0,
             _speakTimer: null,
             _sequenceTimer: null,
+            _watchdogTimer: null,
+            _sharedAudio: null,
+            _audioCtx: null,
             _activeAudio: null,
             _playbackToken: 0,
             _initialized: false,
@@ -461,7 +467,8 @@
                     'speechSynthesis' in window &&
                     typeof window.SpeechSynthesisUtterance !== 'undefined';
                 const hasAudio = typeof window !== 'undefined' && typeof window.Audio !== 'undefined';
-                return hasSpeech || hasAudio;
+                const hasAudioCtx = typeof window !== 'undefined' && Boolean(window.AudioContext || window.webkitAudioContext);
+                return hasSpeech || hasAudio || hasAudioCtx;
             },
 
             hasSpeechSynthesis() {
@@ -477,7 +484,9 @@
                     supported: this.isSupported(),
                     isSpeaking: this.isSpeaking,
                     voicesLoaded: this.voicesLoaded,
-                    hasKhmerVoice: this.hasKhmerVoice
+                    hasKhmerVoice: this.hasKhmerVoice,
+                    audioUnlocked: this.audioUnlocked,
+                    activeEngine: this.activeEngine
                 };
             },
 
@@ -520,6 +529,7 @@
             },
 
             toggleEnabled() {
+                this.unlockAudio();
                 this.setEnabled(!this.enabled);
             },
 
@@ -528,6 +538,103 @@
                 this.lang = normalized;
                 this.savePreferences();
                 this.notify();
+            },
+
+            // Unlock AudioContext + single reusable <audio> element during a user gesture (required by Chrome v157 Android & Huawei MatePad)
+            unlockAudio() {
+                let unlockedNow = false;
+                try {
+                    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+                    if (AudioCtx) {
+                        if (!this._audioCtx || this._audioCtx.state === 'closed') {
+                            this._audioCtx = new AudioCtx();
+                        }
+                        if (this._audioCtx.state === 'suspended' && typeof this._audioCtx.resume === 'function') {
+                            this._audioCtx.resume().catch(() => {});
+                        }
+                        unlockedNow = true;
+                    }
+                } catch (e) {}
+
+                try {
+                    if (typeof window.Audio !== 'undefined') {
+                        if (!this._sharedAudio) {
+                            this._sharedAudio = new Audio();
+                            this._sharedAudio.preload = 'auto';
+                            this._sharedAudio.setAttribute('playsinline', '');
+                            this._sharedAudio.setAttribute('webkit-playsinline', '');
+                        }
+                        if (!this.isSpeaking) {
+                            const audio = this._sharedAudio;
+                            audio.muted = true;
+                            audio.src = this.SILENT_WAV_DATA_URI;
+                            const p = audio.play();
+                            if (p && typeof p.then === 'function') {
+                                p.then(() => {
+                                    try {
+                                        audio.pause();
+                                        audio.currentTime = 0;
+                                        audio.muted = false;
+                                        audio.volume = this.volume;
+                                    } catch (e) {}
+                                }).catch(() => {
+                                    try { audio.muted = false; } catch (e) {}
+                                });
+                            } else {
+                                audio.muted = false;
+                            }
+                        }
+                        unlockedNow = true;
+                    }
+                } catch (e) {}
+
+                if (this.hasSpeechSynthesis()) {
+                    try {
+                        this.refreshVoices();
+                        if (window.speechSynthesis.paused) window.speechSynthesis.resume();
+                    } catch (e) {}
+                }
+
+                if (unlockedNow && !this.audioUnlocked) {
+                    this.audioUnlocked = true;
+                    this.notify();
+                }
+                return this.audioUnlocked;
+            },
+
+            // Guaranteed audible confirmation chime fallback when device TTS & cloud TTS are both unreachable
+            playFallbackChime() {
+                try {
+                    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+                    if (!AudioCtx) return false;
+                    if (!this._audioCtx || this._audioCtx.state === 'closed') {
+                        this._audioCtx = new AudioCtx();
+                    }
+                    const ctx = this._audioCtx;
+                    if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
+                        ctx.resume().catch(() => {});
+                    }
+                    const playTone = (freq, start, dur) => {
+                        const osc = ctx.createOscillator();
+                        const gain = ctx.createGain();
+                        osc.type = 'triangle';
+                        osc.frequency.setValueAtTime(freq, ctx.currentTime + start);
+                        gain.gain.setValueAtTime(0.24, ctx.currentTime + start);
+                        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + start + dur);
+                        osc.connect(gain);
+                        gain.connect(ctx.destination);
+                        osc.start(ctx.currentTime + start);
+                        osc.stop(ctx.currentTime + start + dur);
+                    };
+                    playTone(880, 0, 0.16);
+                    playTone(1174.66, 0.14, 0.22);
+                    playTone(1567.98, 0.30, 0.36);
+                    this.activeEngine = 'Chime Fallback';
+                    this.notify();
+                    return true;
+                } catch (e) {
+                    return false;
+                }
             },
 
             refreshVoices() {
@@ -687,17 +794,25 @@
                 if (money.isUsd) {
                     return {
                         kmText: `ទទួលបានប្រាក់ចំនួន ${this.formatUsdToKhmerWords(money.amountUsd)} បានជោគជ័យ សូមអរគុណ !`,
-                        enText: `Payment of ${this.formatUsdToEnglishWords(money.amountUsd)} received. Your transaction is successful. Thank you very much, and have a wonderful day.`
+                        enText: `Payment of ${this.formatUsdToEnglishWords(money.amountUsd)} received. Thank you.`
                     };
                 }
                 return {
                     kmText: `ទទួលបានប្រាក់ចំនួន ${this.numberToKhmerWords(money.amountKhr)} រៀល បានជោគជ័យ សូមអរគុណ !`,
-                    enText: `Payment of ${this.formatNumberWithCommas(money.amountKhr)} Riel received. Your transaction is successful. Thank you very much, and have a wonderful day.`
+                    enText: `Payment of ${this.formatNumberWithCommas(money.amountKhr)} Riel received. Thank you.`
                 };
+            },
+
+            _clearWatchdog() {
+                if (this._watchdogTimer) {
+                    clearTimeout(this._watchdogTimer);
+                    this._watchdogTimer = null;
+                }
             },
 
             stop() {
                 this._playbackToken += 1;
+                this._clearWatchdog();
                 if (this._speakTimer) {
                     clearTimeout(this._speakTimer);
                     this._speakTimer = null;
@@ -708,9 +823,11 @@
                 }
                 if (this._activeAudio) {
                     try {
+                        this._activeAudio.onplay = null;
+                        this._activeAudio.onended = null;
+                        this._activeAudio.onerror = null;
                         this._activeAudio.pause();
                         this._activeAudio.currentTime = 0;
-                        this._activeAudio.src = '';
                     } catch (e) {}
                     this._activeAudio = null;
                 }
@@ -723,9 +840,10 @@
                 }
             },
 
-            // Play a single Khmer or English utterance using Female voice (with Khmer Female TTS Audio fallback)
-            _speakSingle(text, targetLang, token, onComplete) {
+            // Play a single Khmer or English utterance with Huawei/HarmonyOS watchdog + China-network TTS failover + Chime fallback
+            _speakSingle(text, targetLang, token, onComplete, fallbackEnText = '') {
                 const finish = () => {
+                    this._clearWatchdog();
                     if (typeof onComplete === 'function') onComplete();
                 };
                 if (!text || token !== this._playbackToken) {
@@ -733,103 +851,219 @@
                     return;
                 }
 
-                const playViaAudioTts = (fallbackToNative = false) => {
-                    if (token !== this._playbackToken || typeof window.Audio === 'undefined') {
-                        if (fallbackToNative) playViaSpeechSynthesis(false);
-                        else finish();
-                        return;
-                    }
-                    try {
-                        const tl = targetLang === 'km' ? 'km' : 'en';
-                        const url = `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${tl}&q=${encodeURIComponent(text)}`;
-                        const audio = new Audio(url);
-                        audio.volume = this.volume;
-                        audio.playbackRate = targetLang === 'km' ? 0.98 : 1.0;
-                        this._activeAudio = audio;
-                        let settled = false;
-                        const done = (ok) => {
-                            if (settled) return;
-                            settled = true;
-                            if (this._activeAudio === audio) this._activeAudio = null;
-                            if (!ok && fallbackToNative && token === this._playbackToken) {
-                                playViaSpeechSynthesis(false);
-                            } else {
-                                finish();
-                            }
-                        };
-                        audio.onplay = () => {
-                            if (token === this._playbackToken) {
-                                this.isSpeaking = true;
-                                this.notify();
-                            }
-                        };
-                        audio.onended = () => done(true);
-                        audio.onerror = () => done(false);
-                        const p = audio.play();
-                        if (p && typeof p.catch === 'function') {
-                            p.catch(() => done(false));
+                const buildAudioEndpoints = () => {
+                    const endpoints = [];
+                    if (targetLang === 'km') {
+                        const qKm = encodeURIComponent(text);
+                        endpoints.push({
+                            label: 'Cloud TTS (Khmer)',
+                            url: `https://translate.googleapis.com/translate_tts?ie=UTF-8&client=gtx&tl=km&q=${qKm}`,
+                            rate: 0.98
+                        });
+                        endpoints.push({
+                            label: 'Cloud TTS (Khmer Mirror)',
+                            url: `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=km&q=${qKm}`,
+                            rate: 0.98
+                        });
+                        if (fallbackEnText) {
+                            const qEn = encodeURIComponent(fallbackEnText);
+                            endpoints.push({
+                                label: 'Youdao TTS (CN/EN)',
+                                url: `https://dict.youdao.com/dictvoice?audio=${qEn}&type=2`,
+                                rate: 1.0
+                            });
                         }
-                    } catch (e) {
-                        if (fallbackToNative) playViaSpeechSynthesis(false);
-                        else finish();
+                    } else {
+                        const qEn = encodeURIComponent(text);
+                        endpoints.push({
+                            label: 'Cloud TTS (EN)',
+                            url: `https://translate.googleapis.com/translate_tts?ie=UTF-8&client=gtx&tl=en&q=${qEn}`,
+                            rate: 1.0
+                        });
+                        endpoints.push({
+                            label: 'Youdao TTS (CN/EN)',
+                            url: `https://dict.youdao.com/dictvoice?audio=${qEn}&type=2`,
+                            rate: 1.0
+                        });
+                        endpoints.push({
+                            label: 'Cloud TTS (EN Mirror)',
+                            url: `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=en&q=${qEn}`,
+                            rate: 1.0
+                        });
                     }
+                    return endpoints;
                 };
 
-                const playViaSpeechSynthesis = (allowAudioFallback = true) => {
+                const playViaAudioTts = (allowNativeFallback = false) => {
+                    if (token !== this._playbackToken || typeof window.Audio === 'undefined') {
+                        if (allowNativeFallback) playViaSpeechSynthesis(false, targetLang === 'km' && fallbackEnText ? 'en' : targetLang);
+                        else { this.playFallbackChime(); finish(); }
+                        return;
+                    }
+
+                    const endpoints = buildAudioEndpoints();
+                    let idx = 0;
+
+                    const tryNextEndpoint = () => {
+                        this._clearWatchdog();
+                        if (token !== this._playbackToken) { finish(); return; }
+                        if (idx >= endpoints.length) {
+                            if (allowNativeFallback && this.hasSpeechSynthesis()) {
+                                const fbLang = (targetLang === 'km' && fallbackEnText) ? 'en' : targetLang;
+                                playViaSpeechSynthesis(false, fbLang);
+                            } else {
+                                this.playFallbackChime();
+                                finish();
+                            }
+                            return;
+                        }
+
+                        const ep = endpoints[idx++];
+                        try {
+                            if (!this._sharedAudio) {
+                                this._sharedAudio = new Audio();
+                                this._sharedAudio.setAttribute('playsinline', '');
+                                this._sharedAudio.setAttribute('webkit-playsinline', '');
+                            }
+                            const audio = this._sharedAudio;
+                            this._activeAudio = audio;
+                            let settled = false;
+                            let started = false;
+
+                            const done = (ok) => {
+                                if (settled) return;
+                                settled = true;
+                                this._clearWatchdog();
+                                audio.onplay = null;
+                                audio.onended = null;
+                                audio.onerror = null;
+                                if (this._activeAudio === audio) this._activeAudio = null;
+                                if (ok) finish();
+                                else tryNextEndpoint();
+                            };
+
+                            audio.referrerPolicy = 'no-referrer';
+                            audio.muted = false;
+                            audio.volume = this.volume;
+                            audio.playbackRate = ep.rate;
+                            audio.src = ep.url;
+                            audio.load();
+
+                            audio.onplay = () => {
+                                started = true;
+                                this._clearWatchdog();
+                                // Safety max duration guard in case onended never fires on mobile WebView
+                                this._watchdogTimer = setTimeout(() => done(true), 15000);
+                                if (token === this._playbackToken) {
+                                    this.activeEngine = ep.label;
+                                    this.isSpeaking = true;
+                                    this.notify();
+                                }
+                            };
+                            audio.onended = () => done(true);
+                            audio.onerror = () => done(false);
+
+                            // Fail over quickly (4.5s) if Google endpoint is blocked on China networks
+                            this._watchdogTimer = setTimeout(() => {
+                                if (!started) {
+                                    try { audio.pause(); } catch (e) {}
+                                    done(false);
+                                }
+                            }, 4500);
+
+                            const p = audio.play();
+                            if (p && typeof p.catch === 'function') {
+                                p.catch(() => done(false));
+                            }
+                        } catch (e) {
+                            tryNextEndpoint();
+                        }
+                    };
+
+                    tryNextEndpoint();
+                };
+
+                const playViaSpeechSynthesis = (allowAudioFallback = true, forcedLang = null) => {
+                    const useLang = forcedLang || targetLang;
+                    const useText = (useLang === 'en' && targetLang === 'km' && fallbackEnText) ? fallbackEnText : text;
+
                     if (!this.hasSpeechSynthesis() || token !== this._playbackToken) {
                         if (allowAudioFallback) playViaAudioTts(false);
-                        else finish();
+                        else { this.playFallbackChime(); finish(); }
                         return;
                     }
                     try {
                         const synth = window.speechSynthesis;
-                        const bestVoice = this.pickBestVoice(targetLang);
+                        const bestVoice = this.pickBestVoice(useLang);
 
-                        // If Khmer requested but device has no native km-KH voice, use Khmer Female TTS audio first
-                        if (targetLang === 'km' && !bestVoice && allowAudioFallback) {
+                        // If Khmer requested but device has no native km-KH voice, try online Khmer/Youdao TTS first
+                        if (useLang === 'km' && !bestVoice && allowAudioFallback) {
                             playViaAudioTts(true);
                             return;
                         }
+                        if (!bestVoice && !allowAudioFallback && this._voices.length === 0) {
+                            this.playFallbackChime();
+                            finish();
+                            return;
+                        }
 
-                        const utterance = new SpeechSynthesisUtterance(text);
-                        utterance.lang = targetLang === 'km' ? 'km-KH' : 'en-US';
-                        utterance.rate = targetLang === 'km' ? 0.94 : 0.96;
-                        utterance.pitch = targetLang === 'km' ? 1.08 : 1.06;
+                        const utterance = new SpeechSynthesisUtterance(useText);
+                        utterance.lang = useLang === 'km' ? 'km-KH' : 'en-US';
+                        utterance.rate = useLang === 'km' ? 0.94 : 0.96;
+                        utterance.pitch = useLang === 'km' ? 1.08 : 1.06;
                         utterance.volume = this.volume;
                         if (bestVoice) utterance.voice = bestVoice;
 
                         let settled = false;
+                        let started = false;
                         const done = () => {
                             if (settled) return;
                             settled = true;
+                            this._clearWatchdog();
                             finish();
                         };
 
+                        const failToBackup = () => {
+                            if (settled) return;
+                            settled = true;
+                            this._clearWatchdog();
+                            try { synth.cancel(); } catch (e) {}
+                            if (allowAudioFallback && token === this._playbackToken) {
+                                playViaAudioTts(false);
+                            } else {
+                                this.playFallbackChime();
+                                finish();
+                            }
+                        };
+
                         utterance.onstart = () => {
+                            started = true;
+                            this._clearWatchdog();
+                            this._watchdogTimer = setTimeout(done, 14000);
                             if (token === this._playbackToken) {
+                                this.activeEngine = bestVoice ? `Device (${bestVoice.lang})` : `Device (${useLang.toUpperCase()})`;
                                 this.isSpeaking = true;
                                 this.notify();
                             }
                         };
                         utterance.onend = done;
-                        utterance.onerror = () => {
-                            if (targetLang === 'km' && allowAudioFallback && token === this._playbackToken) {
-                                settled = true;
-                                playViaAudioTts(false);
-                            } else {
-                                done();
-                            }
-                        };
+                        utterance.onerror = failToBackup;
+
+                        // 2.2s Huawei / HarmonyOS hang watchdog: if native speech never starts, switch to Cloud/Youdao TTS
+                        this._clearWatchdog();
+                        this._watchdogTimer = setTimeout(() => {
+                            if (!started) failToBackup();
+                        }, 2200);
 
                         if (synth.paused) synth.resume();
                         synth.speak(utterance);
                     } catch (e) {
                         if (allowAudioFallback) playViaAudioTts(false);
-                        else finish();
+                        else { this.playFallbackChime(); finish(); }
                     }
                 };
 
-                playViaSpeechSynthesis(true);
+                playViaSpeechSynthesis(true, targetLang);
             },
 
             runBilingualVoiceSequence(kmText, enText, overrideLang = null, gapMs = 420) {
@@ -849,19 +1083,19 @@
                     };
 
                     if (mode === 'en') {
-                        this._speakSingle(enText, 'en', token, markFinished);
+                        this._speakSingle(enText, 'en', token, markFinished, enText);
                     } else if (mode === 'both') {
                         this._speakSingle(kmText, 'km', token, () => {
                             if (token !== this._playbackToken) return;
                             this._sequenceTimer = setTimeout(() => {
                                 this._sequenceTimer = null;
                                 if (token !== this._playbackToken) return;
-                                this._speakSingle(enText, 'en', token, markFinished);
+                                this._speakSingle(enText, 'en', token, markFinished, enText);
                             }, Math.max(150, Number(gapMs) || 420));
-                        });
+                        }, enText);
                     } else {
-                        // Default: Khmer Female Voice ('km')
-                        this._speakSingle(kmText, 'km', token, markFinished);
+                        // Default: Khmer Female Voice ('km') with automatic EN/Youdao fallback on China/Huawei devices
+                        this._speakSingle(kmText, 'km', token, markFinished, enText);
                     }
                 }, 80);
             },
@@ -893,6 +1127,7 @@
             },
 
             testVoice(langOverride = null) {
+                this.unlockAudio();
                 return this.announcePayment({
                     amountDisplay: '6,000 ៛',
                     amountKhr: 6000,
@@ -908,25 +1143,32 @@
                 if (this._initialized) return;
                 this._initialized = true;
                 this.loadPreferences();
-                if (!this.hasSpeechSynthesis()) return;
 
-                this.refreshVoices();
-                try {
-                    if (typeof window.speechSynthesis.addEventListener === 'function') {
-                        window.speechSynthesis.addEventListener('voiceschanged', () => this.refreshVoices());
-                    } else {
-                        window.speechSynthesis.onvoiceschanged = () => this.refreshVoices();
-                    }
-                } catch (e) {}
-
-                // Warm up voices on first user gesture for iOS Safari / Android Chrome reliability
-                const unlockOnce = () => {
+                if (this.hasSpeechSynthesis()) {
                     this.refreshVoices();
-                    window.removeEventListener('pointerdown', unlockOnce);
-                    window.removeEventListener('touchstart', unlockOnce);
+                    try {
+                        if (typeof window.speechSynthesis.addEventListener === 'function') {
+                            window.speechSynthesis.addEventListener('voiceschanged', () => this.refreshVoices());
+                        } else {
+                            window.speechSynthesis.onvoiceschanged = () => this.refreshVoices();
+                        }
+                    } catch (e) {}
+                }
+
+                // Unlock AudioContext + reusable <audio> on the first user gesture for Chrome v157 Android & Huawei MatePad
+                const unlockOnGesture = () => {
+                    this.unlockAudio();
+                    if (this.audioUnlocked) {
+                        window.removeEventListener('pointerdown', unlockOnGesture);
+                        window.removeEventListener('touchstart', unlockOnGesture);
+                        window.removeEventListener('click', unlockOnGesture);
+                        window.removeEventListener('keydown', unlockOnGesture);
+                    }
                 };
-                window.addEventListener('pointerdown', unlockOnce, { passive: true, once: true });
-                window.addEventListener('touchstart', unlockOnce, { passive: true, once: true });
+                window.addEventListener('pointerdown', unlockOnGesture, { passive: true });
+                window.addEventListener('touchstart', unlockOnGesture, { passive: true });
+                window.addEventListener('click', unlockOnGesture, { passive: true });
+                window.addEventListener('keydown', unlockOnGesture, { passive: true });
             }
         };
         window.SolarisVoiceAnnouncer.init();
