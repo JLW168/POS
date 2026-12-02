@@ -114,6 +114,81 @@
             }
         };
         window.SolarisThemeManager.init();
+
+        // 0ms UI Font Size Engine (Live +/- Scaling for Product Name, Code, Barcode, Qty & POS UI)
+        window.SolarisFontScaleManager = {
+            STORAGE_KEY: 'solaris_pos_font_scale_v1',
+            MIN_PERCENT: 80,
+            MAX_PERCENT: 135,
+            STEP: 5,
+            DEFAULT_PERCENT: 100,
+            percent: 100,
+            listeners: new Set(),
+
+            clamp(val) {
+                const n = Math.round(Number(val));
+                if (!isFinite(n)) return this.DEFAULT_PERCENT;
+                return Math.max(this.MIN_PERCENT, Math.min(this.MAX_PERCENT, n));
+            },
+
+            getState() {
+                return {
+                    percent: this.percent,
+                    scale: this.percent / 100,
+                    min: this.MIN_PERCENT,
+                    max: this.MAX_PERCENT,
+                    step: this.STEP
+                };
+            },
+
+            subscribe(fn) {
+                if (typeof fn !== 'function') return () => {};
+                this.listeners.add(fn);
+                try { fn(this.getState()); } catch (e) {}
+                return () => this.listeners.delete(fn);
+            },
+
+            notify() {
+                const st = this.getState();
+                this.listeners.forEach(fn => { try { fn(st); } catch (e) {} });
+            },
+
+            apply(nextPercent, persist = true) {
+                const clamped = this.clamp(nextPercent);
+                this.percent = clamped;
+                const scale = clamped / 100;
+                const root = document.documentElement;
+                root.style.setProperty('--pos-font-scale', String(scale));
+                root.style.fontSize = `${(16 * scale).toFixed(2)}px`;
+                root.setAttribute('data-font-scale', String(clamped));
+                if (persist) {
+                    try { localStorage.setItem(this.STORAGE_KEY, String(clamped)); } catch (e) {}
+                }
+                this.notify();
+            },
+
+            increase() {
+                this.apply(this.percent + this.STEP, true);
+            },
+
+            decrease() {
+                this.apply(this.percent - this.STEP, true);
+            },
+
+            reset() {
+                this.apply(this.DEFAULT_PERCENT, true);
+            },
+
+            init() {
+                let saved = this.DEFAULT_PERCENT;
+                try {
+                    const raw = localStorage.getItem(this.STORAGE_KEY);
+                    if (raw !== null && raw !== '') saved = this.clamp(raw);
+                } catch (e) {}
+                this.apply(saved, false);
+            }
+        };
+        window.SolarisFontScaleManager.init();
     </script>
 
     <!-- Preconnect to Critical CDNs for Faster Mobile Cold-Start -->
@@ -1063,6 +1138,17 @@
         html[data-resolved-theme="daylight"] input::placeholder,
         html[data-resolved-theme="daylight"] textarea::placeholder {
             color: #94a3b8;
+        }
+
+        /* Proportional scaling for pixel-sized POS catalog, cart & UI micro-labels */
+        html[data-font-scale]:not([data-font-scale="100"]) .text-\[13px\] {
+            font-size: calc(13px * var(--pos-font-scale, 1));
+        }
+        html[data-font-scale]:not([data-font-scale="100"]) .text-\[11px\] {
+            font-size: calc(11px * var(--pos-font-scale, 1));
+        }
+        html[data-font-scale]:not([data-font-scale="100"]) .text-\[10px\] {
+            font-size: calc(10px * var(--pos-font-scale, 1));
         }
     </style>
 </head>
@@ -4916,6 +5002,9 @@
         const [keepAwake, setKeepAwake] = useState(() => window.SolarisKeepAwakeManager.getState());
         const [pwaState, setPwaState] = useState(() => window.SolarisPWAManager.getState());
         const [themeState, setThemeState] = useState(() => window.SolarisThemeManager?.getState() || { mode: 'current', resolved: 'current' });
+        const [fontScaleState, setFontScaleState] = useState(() =>
+            window.SolarisFontScaleManager?.getState() || { percent: 100, scale: 1, min: 80, max: 135, step: 5 }
+        );
         const [voiceState, setVoiceState] = useState(() =>
             window.SolarisVoiceAnnouncer?.getState() || {
                 enabled: true,
@@ -4988,9 +5077,10 @@
             const unsub3 = window.SolarisThemeManager?.subscribe(setThemeState) || (() => {});
             const unsub4 = window.SolarisSyncEngine?.subscribe(setSyncState) || (() => {});
             const unsub5 = window.SolarisVoiceAnnouncer?.subscribe(setVoiceState) || (() => {});
+            const unsub6 = window.SolarisFontScaleManager?.subscribe(setFontScaleState) || (() => {});
             const onFs = () => setIsFs(!!(document.fullscreenElement || document.webkitFullscreenElement));
             document.addEventListener('fullscreenchange', onFs);
-            return () => { unsub1(); unsub2(); unsub3(); unsub4(); unsub5(); document.removeEventListener('fullscreenchange', onFs); };
+            return () => { unsub1(); unsub2(); unsub3(); unsub4(); unsub5(); unsub6(); document.removeEventListener('fullscreenchange', onFs); };
         }, []);
 
         const themeMeta = useMemo(() => {
@@ -5156,7 +5246,7 @@
                         </button>
 
                         {showUserMenu && (
-                            <div className="absolute right-0 mt-2 w-72 max-h-[82dvh] overflow-y-auto bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl py-2 z-50 animate-fade-in-up">
+                            <div className="absolute right-0 mt-2 w-72 max-w-[calc(100vw-1rem)] max-h-[82dvh] overflow-y-auto bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl py-2 z-50 animate-fade-in-up">
                                 <div className="px-3.5 py-2.5 border-b border-slate-800">
                                     <div className="text-xs font-black text-white truncate">{displayName}</div>
                                     <div className="text-[11px] text-slate-400 truncate">{userProfile?.email || ''}</div>
@@ -5384,43 +5474,93 @@
 
                                     <div className="border-t border-slate-800 my-1"></div>
 
-                                    <button
-                                        type="button"
-                                        onClick={() => { setShowUserMenu(false); handleOpenCustomerDisplay(); }}
-                                        className="w-full px-3 py-2 rounded-xl hover:bg-slate-800 text-slate-200 text-xs font-semibold flex items-center gap-2.5 transition text-left"
-                                    >
-                                        <i className="fas fa-tv text-indigo-400 w-4 text-center"></i>
-                                        <span>Customer Display</span>
-                                    </button>
-                                    <button
-                                        type="button"
-                                        disabled={syncing}
-                                        onClick={() => { setShowUserMenu(false); handleFullCatalogRebuild(); }}
-                                        className="w-full px-3 py-2 rounded-xl hover:bg-slate-800 text-slate-200 text-xs font-semibold flex items-center gap-2.5 transition text-left disabled:opacity-50"
-                                    >
-                                        <i className={`fas fa-database text-cyan-400 w-4 text-center ${syncing ? 'fa-spin' : ''}`}></i>
-                                        <span>Full Catalog Rebuild</span>
-                                    </button>
-                                    {!pwaState.isInstalled && (
-                                        <button
-                                            type="button"
-                                            onClick={() => { setShowUserMenu(false); onOpenInstallModal(); }}
-                                            className="w-full px-3 py-2 rounded-xl hover:bg-slate-800 text-slate-200 text-xs font-semibold flex items-center gap-2.5 transition text-left"
-                                        >
-                                            <i className="fas fa-download text-emerald-400 w-4 text-center"></i>
-                                            <span>Install POS Terminal</span>
-                                        </button>
-                                    )}
-                                    <a
-                                        href="https://jlw168.github.io/POS/"
-                                        target="_blank"
-                                        rel="noopener noreferrer"
-                                        onClick={() => setShowUserMenu(false)}
-                                        className="w-full px-3 py-2 rounded-xl hover:bg-slate-800 text-slate-200 text-xs font-semibold flex items-center gap-2.5 transition text-left"
-                                    >
-                                        <i className="fas fa-chart-line text-sky-400 w-4 text-center"></i>
-                                        <span>Back Office</span>
-                                    </a>
+                                    {/* UI Font Size Adjuster (+/- for Product Name, Code, Barcode, Qty & Interface) */}
+                                    <div className="px-2 py-1.5 space-y-2">
+                                        <div className="flex items-center justify-between gap-2">
+                                            <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
+                                                <i className="fas fa-text-height text-blue-400 text-[11px]"></i>
+                                                <span>UI Font Size</span>
+                                            </span>
+                                            <div className="flex items-center gap-1.5">
+                                                {fontScaleState.percent !== 100 && (
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => window.SolarisFontScaleManager?.reset()}
+                                                        className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-slate-800 hover:bg-blue-600 text-amber-300 hover:text-white border border-slate-700 transition"
+                                                        title="Reset UI font size to 100%"
+                                                    >
+                                                        Reset
+                                                    </button>
+                                                )}
+                                                <span className="text-[11px] font-mono font-black text-blue-400">
+                                                    {fontScaleState.percent}%
+                                                </span>
+                                            </div>
+                                        </div>
+
+                                        {/* +/- Stepper Row */}
+                                        <div className="flex items-center gap-1.5 bg-slate-800 p-1 rounded-xl border border-slate-700">
+                                            <button
+                                                type="button"
+                                                disabled={fontScaleState.percent <= fontScaleState.min}
+                                                onClick={() => window.SolarisFontScaleManager?.decrease()}
+                                                className="flex-1 h-8 rounded-lg bg-slate-900 hover:bg-blue-600 text-slate-200 hover:text-white border border-slate-700 disabled:opacity-35 disabled:cursor-not-allowed font-black text-xs flex items-center justify-center gap-1 transition active:scale-95"
+                                                title={`Decrease font size (-${fontScaleState.step}%)`}
+                                                aria-label="Decrease UI font size"
+                                            >
+                                                <i className="fas fa-minus text-[10px]"></i>
+                                                <span>A-</span>
+                                            </button>
+                                            <button
+                                                type="button"
+                                                onClick={() => window.SolarisFontScaleManager?.reset()}
+                                                className="px-2.5 h-8 rounded-lg bg-slate-950/70 hover:bg-slate-700 text-white border border-slate-700/80 font-mono text-xs font-black min-w-[54px] transition"
+                                                title="Tap to reset to 100%"
+                                            >
+                                                {fontScaleState.percent}%
+                                            </button>
+                                            <button
+                                                type="button"
+                                                disabled={fontScaleState.percent >= fontScaleState.max}
+                                                onClick={() => window.SolarisFontScaleManager?.increase()}
+                                                className="flex-1 h-8 rounded-lg bg-slate-900 hover:bg-blue-600 text-slate-200 hover:text-white border border-slate-700 disabled:opacity-35 disabled:cursor-not-allowed font-black text-xs flex items-center justify-center gap-1 transition active:scale-95"
+                                                title={`Increase font size (+${fontScaleState.step}%)`}
+                                                aria-label="Increase UI font size"
+                                            >
+                                                <i className="fas fa-plus text-[10px]"></i>
+                                                <span>A+</span>
+                                            </button>
+                                        </div>
+
+                                        {/* Quick Size Presets */}
+                                        <div className="grid grid-cols-4 gap-1">
+                                            {[
+                                                { pct: 90, label: 'S' },
+                                                { pct: 100, label: 'M' },
+                                                { pct: 115, label: 'L' },
+                                                { pct: 130, label: 'XL' }
+                                            ].map(preset => (
+                                                <button
+                                                    key={preset.pct}
+                                                    type="button"
+                                                    onClick={() => window.SolarisFontScaleManager?.apply(preset.pct, true)}
+                                                    className={`py-1 rounded-lg text-[10px] font-bold border transition ${
+                                                        fontScaleState.percent === preset.pct
+                                                            ? 'bg-blue-600 text-white border-blue-400 shadow'
+                                                            : 'bg-slate-800/80 text-slate-400 border-slate-700 hover:text-white hover:bg-slate-700'
+                                                    }`}
+                                                    title={`Set UI font size to ${preset.pct}%`}
+                                                >
+                                                    {preset.label} · {preset.pct}%
+                                                </button>
+                                            ))}
+                                        </div>
+
+                                        <div className="text-[10px] text-slate-500">
+                                            Scales product name, code, barcode, qty &amp; UI
+                                        </div>
+                                    </div>
+
                                     <div className="border-t border-slate-800 my-1"></div>
                                     <button
                                         type="button"
