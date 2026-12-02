@@ -2009,7 +2009,7 @@
                             const { productId, shopId, qtyDelta } = msg.payload;
                             window.SolarisSmartProductEngine?.applyLocalStockDelta?.(productId, shopId, qtyDelta, false);
                         } else if (msg.type === 'CATALOG_RECONCILED') {
-                            window.SolarisSmartProductEngine?.reloadFromCache?.();
+                            window.SolarisSmartProductEngine?.reloadFromCache?.(true);
                         }
                     };
                 }
@@ -2157,26 +2157,7 @@
         return custom > 0 ? custom : basePrice;
     };
 
-    // Unified Payment Split Helper (Ensures 100% consistent Cash vs. Bank KHQR accounting across Receipts, Reports, Shifts & Voids)
-    const getSalePaymentSplit = (sale) => {
-        const grandTotal = Math.max(0, Number(sale?.grandTotal) || 0);
-        const methodStr = String(sale?.paymentMethod || 'Cash');
-        const hasExplicitSplit = sale?.isSplitPayment === true ||
-            methodStr.toLowerCase().includes('split') ||
-            (Number(sale?.splitCashAmount) > 0 && Number(sale?.splitKhqrAmount) > 0);
-        if (hasExplicitSplit) {
-            const cashAmount = Math.min(grandTotal, Math.max(0, Number(sale?.splitCashAmount) || 0));
-            const rawKhqr = Number(sale?.splitKhqrAmount);
-            const khqrAmount = rawKhqr > 0 ? Math.min(grandTotal, rawKhqr) : Math.max(0, grandTotal - cashAmount);
-            return { isSplit: true, cashAmount, khqrAmount };
-        }
-        if (methodStr === 'Cash') {
-            return { isSplit: false, cashAmount: grandTotal, khqrAmount: 0 };
-        }
-        return { isSplit: false, cashAmount: 0, khqrAmount: grandTotal };
-    };
-
-    // Shared Split Bill Payment Breakdown Utility (100% Parity with Main Application)
+    // Shared Split Bill Payment Breakdown Utility (Single Source of Truth — 100% Parity with Main Application)
     const getSalePaymentBreakdown = (sale) => {
         if (!sale || typeof sale !== 'object') {
             return {
@@ -2213,8 +2194,8 @@
             let khqrAmount = 0;
 
             if (explicitSplitCash !== null && explicitSplitKhqr !== null) {
-                cashAmount = explicitSplitCash;
-                khqrAmount = explicitSplitKhqr;
+                cashAmount = Math.min(totalAmount, explicitSplitCash);
+                khqrAmount = Math.min(totalAmount, explicitSplitKhqr);
             } else if (explicitSplitCash !== null) {
                 cashAmount = Math.min(totalAmount, explicitSplitCash);
                 khqrAmount = Math.max(0, totalAmount - cashAmount);
@@ -2277,6 +2258,12 @@
         };
     };
 
+    // Unified Payment Split Helper (Delegates to getSalePaymentBreakdown for 100% consistent accounting)
+    const getSalePaymentSplit = (sale) => {
+        const { isSplit, cashAmount, khqrAmount } = getSalePaymentBreakdown(sale);
+        return { isSplit, cashAmount, khqrAmount };
+    };
+
     const evaluateCustomerLoyaltyStatus = (customer, loyaltyRule) => {
         if (!customer) return { rawPoints: 0, effectivePoints: 0, isExpired: false, expiresAtDate: null };
         const rawPoints = Math.max(0, parseInt(customer.points, 10) || 0);
@@ -2321,18 +2308,37 @@
     // Shift Ownership & Manager/Admin Override Helpers ("Your login session, your shift, your responsibility")
     const isAdminUser = (userProfile) =>
         String(userProfile?.role || '').trim().toLowerCase() === 'admin';
+    const getNormalizedAssignedShopIds = (userProfile = null) => {
+        const ids = [];
+        const pushId = (val) => {
+            const clean = String(val || '').trim();
+            if (clean && clean.toLowerCase() !== 'all') ids.push(clean);
+        };
+        const rawAssigned = userProfile?.assignedShops;
+        if (Array.isArray(rawAssigned)) {
+            rawAssigned.forEach(item => {
+                if (item && typeof item === 'object') {
+                    pushId(item.id || item.shopId);
+                } else {
+                    pushId(item);
+                }
+            });
+        } else if (typeof rawAssigned === 'string') {
+            rawAssigned.split(/[,;|]+/).forEach(pushId);
+        } else if (rawAssigned && typeof rawAssigned === 'object') {
+            Object.entries(rawAssigned).forEach(([key, val]) => {
+                if (val) pushId(key);
+            });
+        }
+        if (ids.length === 0) {
+            pushId(userProfile?.shopId || userProfile?.assignedShopId || userProfile?.defaultShopId);
+        }
+        return Array.from(new Set(ids));
+    };
     const getUserAccessibleShops = (shops = [], userProfile = null) => {
         const list = Array.isArray(shops) ? shops : [];
         if (isAdminUser(userProfile)) return list;
-        const assigned = Array.isArray(userProfile?.assignedShops)
-            ? userProfile.assignedShops.map(id => String(id || '').trim()).filter(Boolean)
-            : [];
-        if (assigned.length === 0) {
-            const fallbackShopId = String(userProfile?.shopId || userProfile?.assignedShopId || '').trim();
-            if (fallbackShopId && fallbackShopId.toLowerCase() !== 'all') {
-                assigned.push(fallbackShopId);
-            }
-        }
+        const assigned = getNormalizedAssignedShopIds(userProfile);
         if (assigned.length === 0) return [];
         const assignedSet = new Set(assigned);
         return list.filter(s => s?.id && assignedSet.has(String(s.id).trim()));
@@ -2352,6 +2358,126 @@
         );
     const getUserScopedShiftCacheKey = (shopId, uid) =>
         (shopId && uid ? `solaris_active_shift_${shopId}_${uid}` : '');
+
+    // Shop-Scoped Today's Sales Helpers (Composite Index First + Automatic Zero-Error Fallback)
+    let _salesShopIndexUnsupported = false;
+    const isFirestoreMissingIndexError = (err) => {
+        const code = String(err?.code || '').toLowerCase();
+        const msg = String(err?.message || '').toLowerCase();
+        return code.includes('failed-precondition') || msg.includes('requires an index');
+    };
+
+    const subscribeTodaySalesForShop = (shopId, startOfDay, onDocs, onError, options = {}) => {
+        const targetShopId = String(shopId || '').trim();
+        const isAllShops = !targetShopId || targetShopId === 'ALL';
+        const snapOpts = { includeMetadataChanges: Boolean(options.includeMetadataChanges) };
+        let active = true;
+        let activeUnsub = () => {};
+
+        const extractDocs = (snap, filterByShop) => {
+            const list = [];
+            snap.docs.forEach(d => {
+                const data = d.data() || {};
+                if (filterByShop && String(data.shopId || '') !== targetShopId) return;
+                list.push({
+                    id: d.id,
+                    ...data,
+                    _syncPending: Boolean(d.metadata?.hasPendingWrites)
+                });
+            });
+            return list;
+        };
+
+        const attachFallback = () => {
+            if (!active) return;
+            const fallbackQuery = db.collection('sales').where('timestamp', '>=', startOfDay);
+            activeUnsub = fallbackQuery.onSnapshot(snapOpts, (snap) => {
+                if (!active) return;
+                onDocs(extractDocs(snap, !isAllShops), snap);
+            }, (err) => {
+                if (!active) return;
+                if (typeof onError === 'function') onError(err);
+            });
+        };
+
+        if (isAllShops || _salesShopIndexUnsupported) {
+            attachFallback();
+        } else {
+            const scopedQuery = db.collection('sales')
+                .where('shopId', '==', targetShopId)
+                .where('timestamp', '>=', startOfDay);
+            activeUnsub = scopedQuery.onSnapshot(snapOpts, (snap) => {
+                if (!active) return;
+                onDocs(extractDocs(snap, false), snap);
+            }, (err) => {
+                if (!active) return;
+                if (isFirestoreMissingIndexError(err)) {
+                    _salesShopIndexUnsupported = true;
+                    try { activeUnsub(); } catch (e) {}
+                    attachFallback();
+                    return;
+                }
+                if (typeof onError === 'function') onError(err);
+            });
+        }
+
+        return () => {
+            active = false;
+            try { activeUnsub(); } catch (e) {}
+        };
+    };
+
+    const fetchTodaySalesServerFirst = async (shopId, startOfDay) => {
+        const targetShopId = String(shopId || '').trim();
+        const isAllShops = !targetShopId || targetShopId === 'ALL';
+
+        const runServerFirst = async (q) => {
+            try {
+                return await q.get({ source: 'server' });
+            } catch (e) {
+                if (isFirestoreMissingIndexError(e)) throw e;
+                return await q.get();
+            }
+        };
+
+        let snap = null;
+        let filterInMemory = false;
+
+        if (!isAllShops && !_salesShopIndexUnsupported) {
+            try {
+                snap = await runServerFirst(
+                    db.collection('sales')
+                        .where('shopId', '==', targetShopId)
+                        .where('timestamp', '>=', startOfDay)
+                );
+            } catch (err) {
+                if (isFirestoreMissingIndexError(err)) {
+                    _salesShopIndexUnsupported = true;
+                } else {
+                    throw err;
+                }
+            }
+        }
+
+        if (!snap) {
+            filterInMemory = !isAllShops;
+            snap = await runServerFirst(
+                db.collection('sales').where('timestamp', '>=', startOfDay)
+            );
+        }
+
+        const list = [];
+        snap.docs.forEach(d => {
+            const data = d.data() || {};
+            if (filterInMemory && String(data.shopId || '') !== targetShopId) return;
+            list.push({
+                id: d.id,
+                ...data,
+                _syncPending: Boolean(d.metadata?.hasPendingWrites)
+            });
+        });
+        return list;
+    };
 
     // ========================================================================
     // 2. SOLARIS KHQR, ABA PAYWAY & INVOICE ENGINES
@@ -3932,6 +4058,9 @@
         _metaSaveTimer: null,
         _lastCatchUpMs: 0,
         _reconcilePromise: null,
+        _cacheLoadPromise: null,
+        _cacheLoaded: false,
+        _initPromise: null,
         _retryTimer: null,
         _retryAttempt: 0,
         _authTokenWarmed: false,
@@ -4008,14 +4137,112 @@
                 clearTimeout(this._metaSaveTimer);
                 this._metaSaveTimer = null;
             }
+            this._initPromise = null;
             this.isInitialized = false;
             this.setStatus(this.productsMap.size > 0 ? 'ready' : 'idle', { progressText: '' });
         },
 
         subscribeProducts(fn) {
+            if (typeof fn !== 'function') return () => {};
             this.listeners.add(fn);
-            if (this.productsMap.size > 0) { try { fn(Array.from(this.productsMap.values())); } catch (e) {} }
+            if (this.productsMap.size > 0) {
+                try { fn(Array.from(this.productsMap.values())); } catch (e) {}
+            }
             return () => this.listeners.delete(fn);
+        },
+
+        async reloadFromCache(force = false) {
+            if (this._cacheLoadPromise) {
+                return await this._cacheLoadPromise;
+            }
+            if (!force && this._cacheLoaded && this.productsMap.size > 0) {
+                return this.productsMap.size;
+            }
+            this._cacheLoadPromise = (async () => {
+                try {
+                    const cached = await window.SolarisCatalogDB.getAll('products');
+                    const nextMap = new Map();
+                    const nextFps = new Map();
+                    const staleSoftDeleted = [];
+                    for (let i = 0; i < cached.length; i++) {
+                        const p = cached[i];
+                        if (!p?.id) continue;
+                        if (this.isSoftDeletedProduct(p)) {
+                            staleSoftDeleted.push(p.id);
+                            continue;
+                        }
+                        nextMap.set(p.id, p);
+                        nextFps.set(p.id, this.getProductFingerprint(p));
+                    }
+                    this.productsMap = nextMap;
+                    this._fingerprints = nextFps;
+                    this._cacheLoaded = true;
+                    if (staleSoftDeleted.length > 0) {
+                        window.SolarisCatalogDB.deleteBatch('products', staleSoftDeleted);
+                    }
+                    if (this.productsMap.size > 0) {
+                        this.setStatus('ready', { error: '', progressText: '' });
+                    }
+                    this.notify(true);
+                    return this.productsMap.size;
+                } catch (e) {
+                    return this.productsMap.size;
+                } finally {
+                    this._cacheLoadPromise = null;
+                }
+            })();
+            return await this._cacheLoadPromise;
+        },
+
+        async init() {
+            if (this.isInitialized) return;
+            if (this._initPromise) return await this._initPromise;
+            this.clearAutoRetry();
+            this.isInitialized = true;
+            this._initPromise = (async () => {
+                try {
+                    const [lastSyncMsRaw] = await Promise.all([
+                        window.SolarisCatalogDB.getMeta('products_last_sync_ms'),
+                        this._cacheLoadPromise
+                            ? this._cacheLoadPromise
+                            : (!this._cacheLoaded || this.productsMap.size === 0
+                                ? this.reloadFromCache(false)
+                                : Promise.resolve(this.productsMap.size))
+                    ]);
+                    const lastSyncMs = Number(lastSyncMsRaw) || 0;
+                    this.lastServerWatermarkMs = lastSyncMs;
+
+                    if (this.productsMap.size > 0) {
+                        this._retryAttempt = 0;
+                        this.setStatus('ready', { error: '', progressText: '' });
+                        const bgDelay = window.__SOLARIS_LOW_RAM__ ? 1200 : 400;
+                        setTimeout(() => {
+                            if (!this.isInitialized) return;
+                            this.startDeltaListener(lastSyncMs || (Date.now() - 300000));
+                            // Defer background server-first delta catch-up so low-RAM devices stay 100% responsive on first paint
+                            this.catchUpDelta(false);
+                        }, bgDelay);
+                    } else {
+                        this.setStatus('loading', { error: '', progressText: 'Loading catalog from Firebase Cloud...' });
+                        const res = await this.reconcileWithCloud({ mode: 'full', force: true });
+                        if (!res?.ok && this.productsMap.size === 0) {
+                            // Release init lock so automatic backoff retry or manual Sync can recover cleanly
+                            this.isInitialized = false;
+                            const errStr = String(res?.error || '');
+                            const isHardAuthError = /permission denied|session expired|quota exceeded/i.test(errStr);
+                            if (!isHardAuthError && !res?.offline) {
+                                this.scheduleAutoRetry(errStr);
+                            }
+                        } else if (res?.ok) {
+                            this._retryAttempt = 0;
+                            this.clearAutoRetry();
+                        }
+                    }
+                } finally {
+                    this._initPromise = null;
+                }
+            })();
+            return await this._initPromise;
         },
 
         // Coalesce burst Firestore updates into a single React render for smooth 60fps live sync
@@ -4307,74 +4534,6 @@
             this.notify(true);
             if (shouldBroadcast) {
                 window.SolarisSyncEngine?.broadcastLocalEvent?.('STOCK_DELTA', { productId, shopId, qtyDelta });
-            }
-        },
-
-        async reloadFromCache() {
-            try {
-                const cached = await window.SolarisCatalogDB.getAll('products');
-                const nextMap = new Map();
-                const nextFps = new Map();
-                const staleSoftDeleted = [];
-                for (let i = 0; i < cached.length; i++) {
-                    const p = cached[i];
-                    if (!p?.id) continue;
-                    if (this.isSoftDeletedProduct(p)) {
-                        staleSoftDeleted.push(p.id);
-                        continue;
-                    }
-                    nextMap.set(p.id, p);
-                    nextFps.set(p.id, this.getProductFingerprint(p));
-                }
-                this.productsMap = nextMap;
-                this._fingerprints = nextFps;
-                if (staleSoftDeleted.length > 0) {
-                    window.SolarisCatalogDB.deleteBatch('products', staleSoftDeleted);
-                }
-                if (this.productsMap.size > 0) {
-                    this.setStatus('ready', { error: '', progressText: '' });
-                }
-                this.notify(true);
-                return this.productsMap.size;
-            } catch (e) {
-                return this.productsMap.size;
-            }
-        },
-
-        async init() {
-            if (this.isInitialized) return;
-            this.clearAutoRetry();
-            this.isInitialized = true;
-            const lastSyncMs = Number(await window.SolarisCatalogDB.getMeta('products_last_sync_ms')) || 0;
-            this.lastServerWatermarkMs = lastSyncMs;
-            if (this.productsMap.size === 0) {
-                await this.reloadFromCache();
-            }
-            if (this.productsMap.size > 0) {
-                this._retryAttempt = 0;
-                this.setStatus('ready', { error: '', progressText: '' });
-                const bgDelay = window.__SOLARIS_LOW_RAM__ ? 1200 : 400;
-                setTimeout(() => {
-                    if (!this.isInitialized) return;
-                    this.startDeltaListener(lastSyncMs || (Date.now() - 300000));
-                    // Defer background server-first delta catch-up so low-RAM devices stay 100% responsive on first paint
-                    this.catchUpDelta(false);
-                }, bgDelay);
-            } else {
-                this.setStatus('loading', { error: '', progressText: 'Loading catalog from Firebase Cloud...' });
-                const res = await this.reconcileWithCloud({ mode: 'full', force: true });
-                if (!res?.ok && this.productsMap.size === 0) {
-                    // Release init lock so automatic backoff retry or manual Sync can recover cleanly
-                    this.isInitialized = false;
-                    const errStr = String(res?.error || '');
-                    const isHardAuthError = /permission denied|session expired|quota exceeded/i.test(errStr);
-                    if (!isHardAuthError && !res?.offline) {
-                        this.scheduleAutoRetry(errStr);
-                    }
-                } else if (res?.ok) {
-                    this._retryAttempt = 0;
-                    this.clearAutoRetry();
-                }
             }
         },
 
@@ -9299,20 +9458,12 @@
             const startOfDay = new Date();
             startOfDay.setHours(0, 0, 0, 0);
 
-            const unsub = db.collection('sales')
-                .where('timestamp', '>=', startOfDay)
-                .onSnapshot(snap => {
-                    const list = [];
-                    snap.docs.forEach(d => {
-                        const data = d.data() || {};
-                        if (isAllShopsMode || String(data.shopId || '') === String(effectiveShopFilter)) {
-                            list.push({ id: d.id, ...data });
-                        }
-                    });
-                    setExtraTodaySales(list);
-                }, () => {});
-
-            return () => unsub();
+            return subscribeTodaySalesForShop(
+                isAllShopsMode ? 'ALL' : effectiveShopFilter,
+                startOfDay,
+                (docs) => setExtraTodaySales(docs),
+                (err) => window.SolarisSyncEngine?.reportListenerError?.('shift-report-sales', err)
+            );
         }, [active, authUid, isAllShopsMode, effectiveShopFilter, shopId]);
 
         // Index today's sales by shiftId (merged with local ledger & multi-shop feed) for accurate real-time Open Shift numbers
@@ -15244,7 +15395,7 @@
     // ========================================================================
     // 10. STANDALONE POS TERMINAL WORKSPACE
     // ========================================================================
-    const POSTerminal = ({ userProfile, activeShopId, setActiveShopId, activeShift, setActiveShift, otherOpenShifts = [], onPeerShiftClosed, isVirtualKeyboardEnabled, setIsVirtualKeyboardEnabled, showShiftModal, setShowShiftModal, showHistoryModal, setShowHistoryModal, showDailyReportModal, setShowDailyReportModal, showBankAutoSumModal, setShowBankAutoSumModal, showKhqrSimulatorModal, setShowKhqrSimulatorModal, showSyncModal = false, skipReceiptModal = true }) => {
+    const POSTerminal = ({ userProfile, profileReady = true, activeShopId, setActiveShopId, activeShift, setActiveShift, otherOpenShifts = [], onPeerShiftClosed, isVirtualKeyboardEnabled, setIsVirtualKeyboardEnabled, showShiftModal, setShowShiftModal, showHistoryModal, setShowHistoryModal, showDailyReportModal, setShowDailyReportModal, showBankAutoSumModal, setShowBankAutoSumModal, showKhqrSimulatorModal, setShowKhqrSimulatorModal, showSyncModal = false, skipReceiptModal = true }) => {
         const { products, catalogStatus, vendors, shops, devices, customers, loyaltyRules, systemConfig, currentDeviceId, forceLiveSync, authUid } = useData();
         const [searchTerm, setSearchTerm] = useState('');
         const [selectedCategory, setSelectedCategory] = useState('All');
@@ -15285,6 +15436,7 @@
         const scanFeedbackTimerRef = useRef(null);
         const [todaySales, setTodaySales] = useState([]);
         const [todaySalesLoading, setTodaySalesLoading] = useState(false);
+        const [refreshingProfile, setRefreshingProfile] = useState(false);
 
         const debouncedSearch = useDebounce(searchTerm, 120);
         const searchInputRef = useRef(null);
@@ -15447,6 +15599,21 @@
             () => getUserAccessibleShops(shops, userProfile),
             [shops, userProfile]
         );
+        const showUnassignedShopBanner = Boolean(
+            profileReady && authUid && shops.length > 0 && availableShops.length === 0
+        );
+
+        const handleRefreshProfile = useCallback(async () => {
+            if (refreshingProfile) return;
+            setRefreshingProfile(true);
+            try {
+                if (typeof forceLiveSync === 'function') {
+                    await forceLiveSync({ fullReconcile: false });
+                }
+            } finally {
+                setRefreshingProfile(false);
+            }
+        }, [refreshingProfile, forceLiveSync]);
 
         const activeShop = useMemo(() => availableShops.find(s => s.id === activeShopId) || availableShops[0] || null, [availableShops, activeShopId]);
         const currentDevice = useMemo(() => devices.find(d => d.id === currentDeviceId) || null, [devices, currentDeviceId]);
@@ -15628,19 +15795,13 @@
             }
 
             setTodaySalesLoading(true);
-            const unsub = db.collection('sales')
-                .where('timestamp', '>=', startOfDay)
-                .onSnapshot({ includeMetadataChanges: true }, snap => {
+            const unsub = subscribeTodaySalesForShop(
+                activeShop.id,
+                startOfDay,
+                (docs, snap) => {
                     const cloudMap = new Map();
-                    snap.docs.forEach(d => {
-                        const data = d.data();
-                        if (data.shopId === activeShop.id) {
-                            cloudMap.set(d.id, {
-                                id: d.id,
-                                ...data,
-                                _syncPending: Boolean(d.metadata?.hasPendingWrites)
-                            });
-                        }
+                    docs.forEach(sale => {
+                        cloudMap.set(sale.id, sale);
                     });
                     // Preserve any brand-new local sales not yet echoed by snapshot so UI never flickers
                     if (window.SolarisLocalSalesStore) {
@@ -15659,10 +15820,13 @@
                     if (!snap.metadata?.fromCache) {
                         window.SolarisSyncEngine?.markCloudSynced?.();
                     }
-                }, (err) => {
+                },
+                (err) => {
                     window.SolarisSyncEngine?.reportListenerError?.('sales', err);
                     setTodaySalesLoading(false);
-                });
+                },
+                { includeMetadataChanges: true }
+            );
             return () => unsub();
         }, [activeShop?.id, authUid]);
 
@@ -15680,24 +15844,17 @@
                 const startOfDay = new Date();
                 startOfDay.setHours(0, 0, 0, 0);
                 const [salesRes, heldRes] = await Promise.allSettled([
-                    fetchServerFirst(db.collection('sales').where('timestamp', '>=', startOfDay)),
+                    fetchTodaySalesServerFirst(activeShop.id, startOfDay),
                     fetchServerFirst(db.collection('heldTickets').where('shopId', '==', activeShop.id))
                 ]);
 
                 let todaySalesCount = 0;
                 let heldTicketsCountRes = 0;
 
-                if (salesRes.status === 'fulfilled' && salesRes.value) {
+                if (salesRes.status === 'fulfilled' && Array.isArray(salesRes.value)) {
                     const cloudMap = new Map();
-                    salesRes.value.docs.forEach(d => {
-                        const data = d.data();
-                        if (data.shopId === activeShop.id) {
-                            cloudMap.set(d.id, {
-                                id: d.id,
-                                ...data,
-                                _syncPending: Boolean(d.metadata?.hasPendingWrites)
-                            });
-                        }
+                    salesRes.value.forEach(sale => {
+                        cloudMap.set(sale.id, sale);
                     });
                     if (window.SolarisLocalSalesStore) {
                         window.SolarisLocalSalesStore.getSales().forEach(s => {
@@ -15730,58 +15887,71 @@
             });
         }, [activeShop?.id, authUid]);
 
-        const categoriesList = useMemo(() => {
-            const set = new Set(['All']);
-            products.forEach(p => {
-                const cat = (p.category || p.categoryName || '').trim();
-                if (cat) set.add(cat);
-            });
-            return Array.from(set);
-        }, [products]);
-
-        const { vendorOptions, vendorCounts } = useMemo(() => {
-            const counts = new Map();
+        // Single-pass pre-indexed catalog for zero-allocation search & filtering across 9,000+ SKUs
+        const { catalogSearchIndex, categoriesList, vendorOptions, vendorCounts } = useMemo(() => {
+            const catSet = new Set(['All']);
+            const vCounts = new Map();
             vendorNameById.forEach(label => {
-                if (!counts.has(label)) counts.set(label, 0);
+                if (!vCounts.has(label)) vCounts.set(label, 0);
             });
+
+            const index = new Array(products.length);
             for (let i = 0; i < products.length; i++) {
-                const label = getProductVendorLabel(products[i], vendorNameById);
-                if (label) counts.set(label, (counts.get(label) || 0) + 1);
+                const p = products[i];
+                const cat = String(p?.category || p?.categoryName || '').trim();
+                if (cat) catSet.add(cat);
+
+                const vendorLabel = getProductVendorLabel(p, vendorNameById);
+                if (vendorLabel) vCounts.set(vendorLabel, (vCounts.get(vendorLabel) || 0) + 1);
+
+                const extraBarcodes = Array.isArray(p?.barcodes) && p.barcodes.length > 0
+                    ? ' ' + p.barcodes.join(' ')
+                    : '';
+                const searchHaystack = `${p?.name || ''} ${p?.code || ''} ${p?.barcode || ''}${extraBarcodes}`.toLowerCase();
+
+                index[i] = {
+                    product: p,
+                    id: p?.id || '',
+                    category: cat,
+                    vendor: vendorLabel,
+                    searchHaystack
+                };
             }
-            const sorted = Array.from(counts.keys()).sort((a, b) => a.localeCompare(b));
-            return { vendorOptions: ['All', ...sorted], vendorCounts: counts };
-        }, [vendorNameById, products]);
+
+            const sortedVendors = Array.from(vCounts.keys()).sort((a, b) => a.localeCompare(b));
+            return {
+                catalogSearchIndex: index,
+                categoriesList: Array.from(catSet),
+                vendorOptions: ['All', ...sortedVendors],
+                vendorCounts: vCounts
+            };
+        }, [products, vendorNameById]);
 
         const activeQuickGroup = useMemo(
             () => quickGroups.find(g => g.id === selectedQuickGroupId) || null,
             [quickGroups, selectedQuickGroupId]
         );
 
+        const activeQuickGroupIdSet = useMemo(
+            () => (activeQuickGroup ? new Set(activeQuickGroup.productIds || []) : null),
+            [activeQuickGroup]
+        );
+
         const filteredProducts = useMemo(() => {
             const q = debouncedSearch.trim().toLowerCase();
-            const qgSet = activeQuickGroup ? new Set(activeQuickGroup.productIds || []) : null;
             const maxVisible = (window.__SOLARIS_LOW_RAM__ && !q) ? 60 : 120;
             const out = [];
-            for (let i = 0; i < products.length; i++) {
-                const p = products[i];
-                if (qgSet && !qgSet.has(p.id)) continue;
-                if (selectedVendor !== 'All' && getProductVendorLabel(p, vendorNameById) !== selectedVendor) continue;
-                if (selectedCategory !== 'All') {
-                    const cat = (p.category || p.categoryName || '').trim();
-                    if (cat !== selectedCategory) continue;
-                }
-                if (q) {
-                    const match =
-                        (p.name || '').toLowerCase().includes(q) ||
-                        (p.code || '').toLowerCase().includes(q) ||
-                        String(p.barcode || '').toLowerCase().includes(q);
-                    if (!match) continue;
-                }
-                out.push(p);
+            for (let i = 0; i < catalogSearchIndex.length; i++) {
+                const entry = catalogSearchIndex[i];
+                if (activeQuickGroupIdSet && !activeQuickGroupIdSet.has(entry.id)) continue;
+                if (selectedVendor !== 'All' && entry.vendor !== selectedVendor) continue;
+                if (selectedCategory !== 'All' && entry.category !== selectedCategory) continue;
+                if (q && entry.searchHaystack.indexOf(q) === -1) continue;
+                out.push(entry.product);
                 if (out.length >= maxVisible) break;
             }
             return out;
-        }, [products, vendorNameById, activeQuickGroup, selectedVendor, selectedCategory, debouncedSearch]);
+        }, [catalogSearchIndex, activeQuickGroupIdSet, selectedVendor, selectedCategory, debouncedSearch]);
 
         const cartTotal = useMemo(
             () => cart.reduce((sum, i) => sum + ((Number(i.price) || 0) * (Number(i.quantity) || 1)), 0),
@@ -16742,6 +16912,34 @@
                     />
                 )}
 
+                {/* Diagnostic Banner: Account Has No Assigned Shop */}
+                {showUnassignedShopBanner && (
+                    <div className="mx-2 sm:mx-3 mt-2 px-3.5 py-2.5 rounded-xl bg-amber-950/35 border border-amber-500/45 flex flex-wrap items-center justify-between gap-2.5 shrink-0 animate-fade-in-up">
+                        <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                            <div className="w-8 h-8 rounded-lg bg-amber-500/20 border border-amber-500/40 text-amber-400 flex items-center justify-center shrink-0">
+                                <i className="fas fa-store-slash text-sm"></i>
+                            </div>
+                            <div className="min-w-0">
+                                <div className="text-xs font-black text-amber-300">
+                                    No Assigned Shop Found for This Account
+                                </div>
+                                <div className="text-[11px] text-slate-300 truncate">
+                                    Signed in as <strong className="text-white">{userProfile?.email || userProfile?.name || 'Cashier'}</strong> ({userProfile?.role || 'Staff'}). Assign a branch in Back Office or refresh your profile.
+                                </div>
+                            </div>
+                        </div>
+                        <button
+                            type="button"
+                            disabled={refreshingProfile}
+                            onClick={handleRefreshProfile}
+                            className="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-black text-xs flex items-center gap-1.5 shrink-0 transition"
+                        >
+                            <i className={`fas fa-sync-alt ${refreshingProfile ? 'fa-spin' : ''}`}></i>
+                            <span>{refreshingProfile ? 'Refreshing...' : 'Refresh Profile'}</span>
+                        </button>
+                    </div>
+                )}
+
                 {/* MAIN WORKSPACE SPLIT: LEFT CATALOG + RIGHT CURRENT TICKET */}
                 <div className="flex-1 flex gap-2.5 lg:gap-4 overflow-hidden relative min-h-0 p-2 sm:p-3">
                     {/* LEFT: Product Catalog & Barcode Search */}
@@ -17587,14 +17785,19 @@
             try {
                 const cached = JSON.parse(localStorage.getItem('solaris_pos_standalone_profile_v1') || 'null');
                 if (cached && cached.uid) {
-                    return {
-                        checkingSession: false,
-                        authUid: currentUid && currentUid === cached.uid ? currentUid : null,
-                        userProfile: cached
-                    };
+                    if (currentUid && cached.uid !== currentUid) {
+                        localStorage.removeItem('solaris_pos_standalone_profile_v1');
+                    } else {
+                        return {
+                            checkingSession: !currentUid,
+                            authUid: currentUid && currentUid === cached.uid ? currentUid : null,
+                            userProfile: cached,
+                            profileReady: Boolean(currentUid && currentUid === cached.uid)
+                        };
+                    }
                 }
             } catch (e) {}
-            return { checkingSession: true, authUid: currentUid, userProfile: null };
+            return { checkingSession: true, authUid: currentUid, userProfile: null, profileReady: false };
         });
 
         useEffect(() => {
@@ -17609,7 +17812,8 @@
                     unsubUserDoc = null;
                 }
                 if (!fbUser) {
-                    setAuthState({ checkingSession: false, authUid: null, userProfile: null });
+                    try { localStorage.removeItem('solaris_pos_standalone_profile_v1'); } catch (e) {}
+                    setAuthState({ checkingSession: false, authUid: null, userProfile: null, profileReady: false });
                     return;
                 }
                 const fallbackProfile = {
@@ -17622,12 +17826,32 @@
                     assignedShops: [],
                     permissions: ['pos-terminal']
                 };
-                // Immediately mark authUid ready & enter terminal while /users/{uid} hydrates live in background
-                setAuthState(prev => ({
-                    checkingSession: false,
-                    authUid: fbUser.uid,
-                    userProfile: (prev.userProfile && prev.userProfile.uid === fbUser.uid) ? prev.userProfile : fallbackProfile
-                }));
+
+                // Clear stale cached profile & shift keys immediately if switching to a different account
+                try {
+                    const cached = JSON.parse(localStorage.getItem('solaris_pos_standalone_profile_v1') || 'null');
+                    if (cached && cached.uid && cached.uid !== fbUser.uid) {
+                        localStorage.removeItem('solaris_pos_standalone_profile_v1');
+                        for (let i = localStorage.length - 1; i >= 0; i--) {
+                            const k = localStorage.key(i);
+                            if (k && k.startsWith('solaris_active_shift_') && !k.endsWith(`_${fbUser.uid}`)) {
+                                localStorage.removeItem(k);
+                            }
+                        }
+                    }
+                } catch (e) {}
+
+                // Immediately mark authUid ready; preserve matching cached profile or wait for /users/{uid} hydration
+                setAuthState(prev => {
+                    const hasMatchingProfile = Boolean(prev.userProfile && prev.userProfile.uid === fbUser.uid);
+                    return {
+                        checkingSession: false,
+                        authUid: fbUser.uid,
+                        userProfile: hasMatchingProfile ? prev.userProfile : fallbackProfile,
+                        profileReady: hasMatchingProfile
+                    };
+                });
+
                 unsubUserDoc = db.collection('users').doc(fbUser.uid).onSnapshot((doc) => {
                     const data = doc.exists ? (doc.data() || {}) : {};
                     const resolvedPhoto =
@@ -17652,12 +17876,12 @@
                         }
                         : fallbackProfile;
                     try { localStorage.setItem('solaris_pos_standalone_profile_v1', JSON.stringify(profile)); } catch (e) {}
-                    setAuthState({ checkingSession: false, authUid: fbUser.uid, userProfile: profile });
+                    setAuthState({ checkingSession: false, authUid: fbUser.uid, userProfile: profile, profileReady: true });
                 }, (err) => {
                     window.SolarisSyncEngine?.reportListenerError?.('userProfile', err);
-                    setAuthState(prev => prev.userProfile
-                        ? { ...prev, checkingSession: false, authUid: fbUser.uid }
-                        : { checkingSession: false, authUid: fbUser.uid, userProfile: fallbackProfile }
+                    setAuthState(prev => (prev.userProfile && prev.userProfile.uid === fbUser.uid)
+                        ? { ...prev, checkingSession: false, authUid: fbUser.uid, profileReady: true }
+                        : { checkingSession: false, authUid: fbUser.uid, userProfile: fallbackProfile, profileReady: true }
                     );
                 });
             });
@@ -17714,7 +17938,7 @@
                         photoURL: resolvedPhoto
                     };
                     try { localStorage.setItem('solaris_pos_standalone_profile_v1', JSON.stringify(profile)); } catch (e) {}
-                    setAuthState(prev => ({ ...prev, checkingSession: false, authUid: uid, userProfile: profile }));
+                    setAuthState(prev => ({ ...prev, checkingSession: false, authUid: uid, userProfile: profile, profileReady: true }));
                     return {
                         ok: true,
                         name: profile.name || '',
@@ -17722,6 +17946,7 @@
                         assignedShopsCount: Array.isArray(profile.assignedShops) ? profile.assignedShops.length : 0
                     };
                 }
+                setAuthState(prev => ({ ...prev, profileReady: true }));
                 return { ok: true, name: fallbackProfile.name, role: fallbackProfile.role, assignedShopsCount: 0 };
             });
         }, [authState.authUid]);
@@ -17729,13 +17954,17 @@
         if (!authState.userProfile) return <LoginPage checkingSession={authState.checkingSession} />;
 
         return (
-            <DataProvider authUid={authState.authUid}>
-                <POSWorkspaceShell userProfile={authState.userProfile} authUid={authState.authUid} />
+            <DataProvider key={authState.userProfile.uid} authUid={authState.authUid}>
+                <POSWorkspaceShell
+                    userProfile={authState.userProfile}
+                    authUid={authState.authUid}
+                    profileReady={authState.profileReady}
+                />
             </DataProvider>
         );
     }
 
-    const POSWorkspaceShell = ({ userProfile, authUid = null }) => {
+    const POSWorkspaceShell = ({ userProfile, authUid = null, profileReady = true }) => {
         const { shops, systemConfig, forceLiveSync } = useData();
         const [activeShopId, setActiveShopId] = useState('');
         const [activeShift, setActiveShift] = useState(null);
@@ -17778,8 +18007,8 @@
             }
             const hasCurrent = activeShopId && availableShops.some(s => s.id === activeShopId);
             if (!hasCurrent) {
-                const assigned = userProfile?.assignedShops || [];
-                const preferredShop = availableShops.find(s => assigned.includes(s.id)) || availableShops[0];
+                const assigned = getNormalizedAssignedShopIds(userProfile);
+                const preferredShop = availableShops.find(s => assigned.includes(String(s.id).trim())) || availableShops[0];
                 setActiveShopId(preferredShop.id);
             }
         }, [activeShopId, availableShops, userProfile]);
@@ -18008,6 +18237,7 @@
                 />
                 <POSTerminal
                     userProfile={userProfile}
+                    profileReady={profileReady}
                     activeShopId={activeShopId}
                     setActiveShopId={setActiveShopId}
                     activeShift={activeShift}
