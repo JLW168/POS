@@ -2664,15 +2664,15 @@
                 const cid = String((typeof rawItem === 'object' && rawItem ? rawItem.chatId : '') || parsed.chatId || '').trim();
                 if (!window.SolarisKHQREngine.isChatIdAllowed(cid)) return false;
                 const recMs = window.SolarisKHQREngine.normalizeEpochMs(
-                    (typeof rawItem === 'object' && rawItem) ? (rawItem.receivedAt ?? rawItem.date ?? parsed.receivedAt) : parsed.receivedAt
+                    (typeof rawItem === 'object' && rawItem ? (rawItem.receivedAt || rawItem.date) : 0) || parsed.receivedAt
                 );
-                window.SolarisKHQREngine.broadcastDetectedAbaPayment(parsed, cid, sourceTag, recMs);
+                window.SolarisKHQREngine.broadcastDetectedAbaPayment(parsed, cid, sourceTag, recMs || null);
                 return true;
             }
             return false;
         },
 
-        // Dedicated non-blocking fetch for Bank AutoSum (strictly scoped to Shop Chat ID + Opening Shift startMs, or full Review Mode for Managers/Supervisors)
+        // Dedicated non-blocking fetch for Bank AutoSum (strictly scoped to Shop Chat ID + Opening Shift startMs, or Date Range Review Mode)
         async fetchShiftPaymentsFromRender({ chatId = '', startMs = 0, endMs = Date.now(), includeHistory = false, allowReviewWithoutShift = false, signal = null } = {}) {
             if (!this.baseUrl || (!this.isShiftAuthorized && !allowReviewWithoutShift)) return [];
             const resultsMap = new Map();
@@ -2720,25 +2720,33 @@
                 }
             };
 
-            // 1. Always fetch live /recent with scan=1, chatId, and startMs
-            await fetchEndpoint('/recent', {
-                scan: '1',
-                limit: '300',
+            const sharedParams = {
                 chatId: String(chatId || '').trim(),
                 startMs: Number(startMs) > 0 ? Math.floor(Number(startMs)) : '',
                 endMs: Number(endMs) > 0 ? Math.floor(Number(endMs)) : ''
-            }, 5000);
+            };
 
-            // 2. Also fetch /history when requested or if shift started > 30 mins ago (handles Render cold restarts)
-            const shiftAgeMs = Number(startMs) > 0 ? (Date.now() - Number(startMs)) : 0;
-            if (includeHistory || (resultsMap.size === 0 && shiftAgeMs > 5 * 60 * 1000)) {
-                await fetchEndpoint('/history', {
-                    limit: '500',
-                    chatId: String(chatId || '').trim(),
-                    startMs: Number(startMs) > 0 ? Math.floor(Number(startMs)) : '',
-                    endMs: Number(endMs) > 0 ? Math.floor(Number(endMs)) : ''
-                }, 9000);
+            const tasks = [
+                // 1. Live /recent feed (captures real-time & in-memory recent payments)
+                fetchEndpoint('/recent', {
+                    scan: '1',
+                    limit: '300',
+                    ...sharedParams
+                }, 6000)
+            ];
+
+            // 2. Always fetch /history in parallel when requested (Today / Yesterday / This Week / Custom / Refresh)
+            const rangeAgeMs = Number(startMs) > 0 ? (Date.now() - Number(startMs)) : 0;
+            if (includeHistory || rangeAgeMs > 5 * 60 * 1000) {
+                tasks.push(
+                    fetchEndpoint('/history', {
+                        limit: '1000',
+                        ...sharedParams
+                    }, 12000)
+                );
             }
+
+            await Promise.all(tasks);
 
             return Array.from(resultsMap.values());
         },
@@ -4736,14 +4744,22 @@
             }
         };
 
-        const handleOpenCustomerDisplay = () => {
+        const customerDisplayUrl = useMemo(() => {
+            const shopParam = activeShop?.id ? `?shopId=${encodeURIComponent(activeShop.id)}` : '';
+            return `https://jlw168.github.io/POS/POS-KHRQ.html${shopParam}`;
+        }, [activeShop?.id]);
+
+        const handleOpenCustomerDisplay = (e) => {
+            setShowUserMenu(false);
             try {
-                const shopParam = activeShop?.id ? `?shopId=${encodeURIComponent(activeShop.id)}` : '';
-                const win = window.open(`POS-KHRQ.html${shopParam}`, 'SolarisCustomerDisplay', 'width=1024,height=768');
-                if (win && window.SolarisPayWayVerifier) {
-                    window.SolarisPayWayVerifier.registerCustomerDisplayWindow(win, activeShop?.id || '');
+                const win = window.open(customerDisplayUrl, 'SolarisCustomerDisplay');
+                if (win) {
+                    if (e) e.preventDefault();
+                    if (window.SolarisPayWayVerifier) {
+                        window.SolarisPayWayVerifier.registerCustomerDisplayWindow(win, activeShop?.id || '');
+                    }
                 }
-            } catch (e) {}
+            } catch (err) {}
         };
 
         const handleToggleFullscreen = () => {
@@ -4988,66 +5004,21 @@
                                         <span className="truncate">Live Dynamic KHQR Simulator (PIN)</span>
                                     </button>
 
-                                    <div className="border-t border-slate-800 my-1"></div>
-
-                                    {/* KHQR Voice Announcement Controls (Always Visible — Khmer Female Default) */}
-                                    <div className="px-2 py-1.5 space-y-2">
-                                        <div className="flex items-center justify-between gap-2">
-                                            <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
-                                                <i className={`fas ${voiceState.enabled ? 'fa-volume-up text-emerald-400' : 'fa-volume-mute text-slate-500'} text-[11px]`}></i>
-                                                <span>KHQR Voice</span>
-                                            </span>
-                                            <div className="flex items-center gap-1.5">
-                                                <button
-                                                    type="button"
-                                                    onClick={() => window.SolarisVoiceAnnouncer?.testVoice()}
-                                                    className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-slate-800 hover:bg-blue-600 text-sky-300 hover:text-white border border-slate-700 transition flex items-center gap-1"
-                                                    title="Test KHQR Female Voice Announcement"
-                                                >
-                                                    <i className={`fas ${voiceState.isSpeaking ? 'fa-waveform fa-pulse' : 'fa-play'} text-[9px]`}></i>
-                                                    <span>Test</span>
-                                                </button>
-                                                <button
-                                                    type="button"
-                                                    onClick={() => window.SolarisVoiceAnnouncer?.toggleEnabled()}
-                                                    className={`px-2.5 py-0.5 rounded-md text-[10px] font-black border transition ${
-                                                        voiceState.enabled
-                                                            ? 'bg-emerald-600/20 text-emerald-300 border-emerald-500/40 hover:bg-emerald-600 hover:text-white'
-                                                            : 'bg-slate-800 text-slate-400 border-slate-700 hover:text-white'
-                                                    }`}
-                                                    title={voiceState.enabled ? 'Voice Announcement is ON' : 'Voice Announcement is OFF'}
-                                                >
-                                                    {voiceState.enabled ? 'ON' : 'OFF'}
-                                                </button>
-                                            </div>
-                                        </div>
-                                        <div className="grid grid-cols-3 gap-1 bg-slate-800 p-1 rounded-xl border border-slate-700">
-                                            {[
-                                                { id: 'km', label: '🇰🇭 KH' },
-                                                { id: 'en', label: '🇺🇸 EN' },
-                                                { id: 'both', label: 'KH+EN' }
-                                            ].map(opt => (
-                                                <button
-                                                    key={opt.id}
-                                                    type="button"
-                                                    onClick={() => {
-                                                        window.SolarisVoiceAnnouncer?.setLanguage(opt.id);
-                                                        if (!voiceState.enabled) {
-                                                            window.SolarisVoiceAnnouncer?.setEnabled(true);
-                                                        }
-                                                        window.SolarisVoiceAnnouncer?.testVoice(opt.id);
-                                                    }}
-                                                    className={`py-1 px-1 rounded-lg text-[10px] font-bold transition ${
-                                                        voiceState.lang === opt.id
-                                                            ? 'bg-emerald-600 text-white shadow'
-                                                            : 'text-slate-400 hover:text-white hover:bg-slate-700'
-                                                    }`}
-                                                >
-                                                    {opt.label}
-                                                </button>
-                                            ))}
-                                        </div>
-                                    </div>
+                                    {/* Customer Display (External Link) */}
+                                    <a
+                                        href={customerDisplayUrl}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        onClick={handleOpenCustomerDisplay}
+                                        className="w-full px-3 py-2 rounded-xl hover:bg-slate-800 text-slate-200 text-xs font-semibold flex items-center justify-between gap-2 transition text-left"
+                                        title="Open Customer Display (https://jlw168.github.io/POS/POS-KHRQ.html)"
+                                    >
+                                        <span className="flex items-center gap-2.5 min-w-0">
+                                            <i className="fas fa-tv text-cyan-400 w-4 text-center"></i>
+                                            <span className="truncate">Customer Display</span>
+                                        </span>
+                                        <i className="fas fa-external-link-alt text-[10px] text-slate-400 shrink-0"></i>
+                                    </a>
 
                                     <div className="border-t border-slate-800 my-1"></div>
 
@@ -8932,92 +8903,90 @@
                                 <div className="flex items-center justify-between border-b border-slate-800 pb-3">
                                     <h3 className="text-xs font-black uppercase tracking-widest text-slate-300 flex items-center gap-2">
                                         <i className="fas fa-balance-scale text-blue-400"></i>
-                                        <span>Live Reconciliation</span>
+                                        <span>Live Reconciliation Ledger</span>
                                     </h3>
-                                    <span className="text-[11px] font-mono text-slate-400">Rate: ៛{khrFormatter.format(currentRate)}/$</span>
+                                    <span className="text-[10px] font-mono text-slate-400">Rate: ៛{khrFormatter.format(currentRate)}/$</span>
                                 </div>
 
-                                {/* System Expected vs Actual Counted Top Comparison */}
-                                <div className="grid grid-cols-2 gap-3">
-                                    <div className="bg-slate-800/80 p-3.5 rounded-xl border border-slate-700 text-center">
-                                        <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">System Expected</span>
-                                        <span className="text-lg sm:text-xl font-black text-white mt-1 block">
-                                            ៛{khrFormatter.format(reconciliation.sysGrandTotal)}
-                                        </span>
-                                        {reconciliation.accountedVoidTotal > 0 && (
-                                            <span className="text-[10px] font-mono font-bold text-amber-300 mt-0.5 block">
-                                                Incl. ៛{khrFormatter.format(reconciliation.accountedVoidTotal)} Voided
-                                            </span>
-                                        )}
-                                    </div>
-                                    <div className="bg-slate-800/80 p-3.5 rounded-xl border border-blue-500/30 text-center">
-                                        <span className="text-[10px] font-bold uppercase tracking-wider text-blue-300 block">Actual Counted</span>
-                                        <span className="text-lg sm:text-xl font-black text-blue-400 mt-1 block">
-                                            ៛{khrFormatter.format(reconciliation.actualCombinedTotal)}
-                                        </span>
-                                        <span className="text-[10px] font-mono text-slate-400 mt-0.5 block">
-                                            ≈ ${(reconciliation.actualCombinedTotal / currentRate).toFixed(2)}
+                                {/* Cash Reconciliation Block */}
+                                <div className="bg-slate-950/60 border border-emerald-500/25 rounded-xl p-3 space-y-1.5 text-xs">
+                                    <div className="flex items-center justify-between font-bold text-emerald-400 pb-1 border-b border-slate-800">
+                                        <span><i className="fas fa-money-bill-wave mr-1.5"></i>Cash Drawer</span>
+                                        <span className={`font-mono ${getVarColor(reconciliation.cashVariance)}`}>
+                                            {reconciliation.cashVariance > 0 ? '+' : ''}៛{khrFormatter.format(reconciliation.cashVariance)}
                                         </span>
                                     </div>
-                                </div>
-
-                                {/* Breakdown by Payment Channel (Cash Drawer vs Bank/KHQR) */}
-                                <div className="space-y-2.5 text-xs">
-                                    {/* Cash Reconciliation Row */}
-                                    <div className="bg-slate-950/60 p-3 rounded-xl border border-emerald-500/25 space-y-1.5">
-                                        <div className="flex items-center justify-between font-bold text-emerald-400">
-                                            <span><i className="fas fa-money-bill-wave mr-1.5"></i>Cash Drawer</span>
-                                            <span className={`font-mono ${getVarColor(reconciliation.cashVariance)}`}>
-                                                {reconciliation.cashVariance > 0 ? '+' : ''}៛{khrFormatter.format(reconciliation.cashVariance)}
-                                            </span>
-                                        </div>
-                                        <div className="flex justify-between text-slate-400 font-mono text-[11px]">
-                                            <span>Expected: ៛{khrFormatter.format(reconciliation.expectedCashTotal)}</span>
-                                            <span>Actual: ៛{khrFormatter.format(reconciliation.actualCashTotal)}</span>
-                                        </div>
-                                        {reconciliation.accountedVoidCash > 0 && (
-                                            <div className="text-[10px] text-amber-300 font-mono">
-                                                Paid: ៛{khrFormatter.format(reconciliation.rawExpectedCashTotal)} + Voided: ៛{khrFormatter.format(reconciliation.accountedVoidCash)}
-                                            </div>
-                                        )}
+                                    <div className="flex justify-between text-slate-400">
+                                        <span>Paid Cash Sales:</span>
+                                        <span className="font-mono text-slate-200 font-semibold">៛{khrFormatter.format(reconciliation.rawExpectedCashTotal)}</span>
                                     </div>
-
-                                    {/* Bank / KHQR Reconciliation Row */}
-                                    <div className="bg-slate-950/60 p-3 rounded-xl border border-sky-500/25 space-y-1.5">
-                                        <div className="flex items-center justify-between font-bold text-sky-400">
-                                            <span><i className="fas fa-qrcode mr-1.5"></i>Bank / KHQR</span>
-                                            <span className={`font-mono ${getVarColor(reconciliation.bankVariance)}`}>
-                                                {reconciliation.bankVariance > 0 ? '+' : ''}៛{khrFormatter.format(reconciliation.bankVariance)}
-                                            </span>
+                                    {reconciliation.accountedVoidCash > 0 && (
+                                        <div className="flex justify-between text-amber-300">
+                                            <span>Voided Cash (No-Refund):</span>
+                                            <span className="font-mono font-bold">+៛{khrFormatter.format(reconciliation.accountedVoidCash)}</span>
                                         </div>
-                                        <div className="flex justify-between text-slate-400 font-mono text-[11px]">
-                                            <span>Expected: ៛{khrFormatter.format(reconciliation.expectedBankTotal)}</span>
-                                            <span>Actual: ៛{khrFormatter.format(reconciliation.actualBankTotal)}</span>
-                                        </div>
-                                        {reconciliation.accountedVoidBank > 0 && (
-                                            <div className="text-[10px] text-amber-300 font-mono">
-                                                Paid: ៛{khrFormatter.format(reconciliation.rawExpectedBankTotal)} + Voided: ៛{khrFormatter.format(reconciliation.accountedVoidBank)}
-                                            </div>
-                                        )}
+                                    )}
+                                    <div className="flex justify-between text-slate-300 font-bold">
+                                        <span>System Expected Cash:</span>
+                                        <span className="font-mono">៛{khrFormatter.format(reconciliation.expectedCashTotal)}</span>
+                                    </div>
+                                    <div className="flex justify-between text-emerald-300 font-bold pt-1 border-t border-slate-800/80">
+                                        <span>Actual Counted Cash:</span>
+                                        <span className="font-mono">៛{khrFormatter.format(reconciliation.actualCashTotal)}</span>
                                     </div>
                                 </div>
 
-                                {/* Net Variance Summary Box */}
-                                <div className={`p-3.5 rounded-xl border text-center ${
+                                {/* Bank / KHQR Reconciliation Block */}
+                                <div className="bg-slate-950/60 border border-sky-500/25 rounded-xl p-3 space-y-1.5 text-xs">
+                                    <div className="flex items-center justify-between font-bold text-sky-400 pb-1 border-b border-slate-800">
+                                        <span><i className="fas fa-qrcode mr-1.5"></i>Bank / KHQR</span>
+                                        <span className={`font-mono ${getVarColor(reconciliation.bankVariance)}`}>
+                                            {reconciliation.bankVariance > 0 ? '+' : ''}៛{khrFormatter.format(reconciliation.bankVariance)}
+                                        </span>
+                                    </div>
+                                    <div className="flex justify-between text-slate-400">
+                                        <span>Paid Bank / KHQR Sales:</span>
+                                        <span className="font-mono text-slate-200 font-semibold">៛{khrFormatter.format(reconciliation.rawExpectedBankTotal)}</span>
+                                    </div>
+                                    {reconciliation.accountedVoidBank > 0 && (
+                                        <div className="flex justify-between text-amber-300">
+                                            <span>Voided Bank (No-Refund):</span>
+                                            <span className="font-mono font-bold">+៛{khrFormatter.format(reconciliation.accountedVoidBank)}</span>
+                                        </div>
+                                    )}
+                                    <div className="flex justify-between text-slate-300 font-bold">
+                                        <span>System Expected Bank:</span>
+                                        <span className="font-mono">៛{khrFormatter.format(reconciliation.expectedBankTotal)}</span>
+                                    </div>
+                                    <div className="flex justify-between text-sky-300 font-bold pt-1 border-t border-slate-800/80">
+                                        <span>Actual Bank Drop:</span>
+                                        <span className="font-mono">៛{khrFormatter.format(reconciliation.actualBankTotal)}</span>
+                                    </div>
+                                </div>
+
+                                {/* Combined Net Variance Banner */}
+                                <div className={`p-3.5 rounded-xl border space-y-1.5 ${
                                     reconciliation.totalVariance === 0
                                         ? 'bg-slate-800/70 border-slate-700'
                                         : reconciliation.totalVariance > 0
                                             ? 'bg-emerald-950/35 border-emerald-500/40'
                                             : 'bg-rose-950/35 border-rose-500/40'
                                 }`}>
-                                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
-                                        Net Shift Variance ({reconciliation.totalVariance === 0 ? 'Balanced' : (reconciliation.totalVariance > 0 ? 'Over' : 'Short')})
+                                    <div className="flex justify-between text-xs text-slate-400">
+                                        <span>Total Expected (Cash + Bank):</span>
+                                        <span className="font-mono font-bold text-slate-200">៛{khrFormatter.format(reconciliation.sysGrandTotal)}</span>
                                     </div>
-                                    <div className={`text-2xl font-black font-mono mt-0.5 ${getVarColor(reconciliation.totalVariance)}`}>
-                                        {reconciliation.totalVariance > 0 ? '+' : ''}៛{khrFormatter.format(reconciliation.totalVariance)}
+                                    <div className="flex justify-between text-xs text-slate-400">
+                                        <span>Total Actual Counted:</span>
+                                        <span className="font-mono font-bold text-white">៛{khrFormatter.format(reconciliation.actualCombinedTotal)}</span>
                                     </div>
-                                    <div className="text-[11px] font-mono text-slate-400 mt-0.5">
-                                        ≈ {reconciliation.totalVariance > 0 ? '+' : ''}${(reconciliation.totalVariance / currentRate).toFixed(2)} USD
+                                    <div className="flex items-center justify-between pt-2 border-t border-slate-700/80">
+                                        <span className="text-xs font-black uppercase tracking-wider text-slate-200">
+                                            Net Variance ({reconciliation.totalVariance === 0 ? 'Balanced' : (reconciliation.totalVariance > 0 ? 'Over' : 'Short')})
+                                        </span>
+                                        <span className={`text-lg font-black font-mono ${getVarColor(reconciliation.totalVariance)}`}>
+                                            {reconciliation.totalVariance > 0 ? '+' : ''}៛{khrFormatter.format(reconciliation.totalVariance)}
+                                        </span>
                                     </div>
                                 </div>
                             </div>
@@ -9026,6 +8995,21 @@
                 </ModalBody>
 
                 <ModalFooter>
+                    {isOverrideClose && (
+                        <button
+                            type="button"
+                            onClick={() => {
+                                setOverrideTargetShift(null);
+                                lockedShiftRef.current = isOwnOpenShift ? currentShift : null;
+                                setError('');
+                                setNote('');
+                                setModalMode(isOwnOpenShift ? 'close' : 'open');
+                            }}
+                            className="mr-auto bg-slate-700 hover:bg-slate-600 text-slate-200 font-bold py-2.5 px-4 rounded-xl transition text-xs sm:text-sm"
+                        >
+                            <i className="fas fa-arrow-left mr-1.5"></i>Back
+                        </button>
+                    )}
                     <button
                         type="button"
                         onClick={onClose}
@@ -9037,98 +9021,132 @@
                         type="button"
                         onClick={handleCloseShift}
                         disabled={loading || !reconciliation.isFloatMatched || (isOverrideClose && !note.trim())}
-                        className="w-full sm:w-auto bg-rose-600 hover:bg-rose-500 disabled:bg-slate-700 disabled:text-slate-400 disabled:cursor-not-allowed text-white font-black py-2.5 px-6 rounded-xl flex items-center justify-center gap-2 shadow-lg shadow-rose-900/30 transition text-sm"
+                        className={`w-full sm:w-auto text-white font-black py-2.5 px-6 rounded-xl flex items-center justify-center gap-2 shadow-lg transition text-sm disabled:opacity-45 disabled:cursor-not-allowed ${
+                            isOverrideClose
+                                ? 'bg-amber-600 hover:bg-amber-500 shadow-amber-900/30'
+                                : 'bg-rose-600 hover:bg-rose-500 shadow-rose-900/30'
+                        }`}
                     >
-                        {loading ? <div className="loader w-4 h-4"></div> : <i className="fas fa-door-closed"></i>}
-                        <span>{isOverrideClose ? 'Confirm Override & Close Shift' : 'Confirm & Close Shift'}</span>
+                        {loading ? <div className="loader w-4 h-4"></div> : <i className={`fas ${isOverrideClose ? 'fa-user-shield' : 'fa-door-closed'}`}></i>}
+                        <span>{isOverrideClose ? 'Confirm Override Close Shift' : 'Confirm & Close Shift'}</span>
                     </button>
                 </ModalFooter>
             </Modal>
         );
     };
 
-    // --- Bill Denomination Counter Modal (KHR / USD Cash Drop Calculator) ---
+    // --- KHR / USD Physical Cash Denomination Counter Modal ---
     const BillCounterModal = ({ currency = 'KHR', onClose, onApply }) => {
         const isUsd = currency === 'USD';
-        const denoms = isUsd
+        const denominations = isUsd
             ? [100, 50, 20, 10, 5, 2, 1]
             : [100000, 50000, 20000, 10000, 5000, 2000, 1000, 500, 100];
         const [counts, setCounts] = useState({});
 
-        const total = useMemo(
-            () => denoms.reduce((sum, d) => sum + (d * (parseInt(counts[d], 10) || 0)), 0),
-            [counts, denoms]
+        const grandTotal = useMemo(
+            () => denominations.reduce((sum, d) => sum + d * (parseInt(counts[d], 10) || 0), 0),
+            [denominations, counts]
         );
 
+        const updateCount = (denom, rawVal) => {
+            const n = Math.max(0, parseInt(String(rawVal || '').replace(/\D/g, ''), 10) || 0);
+            setCounts(prev => ({ ...prev, [denom]: n === 0 ? '' : String(n) }));
+        };
+
         return (
-            <div className="fixed inset-0 z-[270] bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-3">
-                <div className="bg-slate-800 border border-slate-600 rounded-2xl shadow-2xl w-full max-w-md overflow-hidden flex flex-col max-h-[88dvh] animate-fade-in-up">
-                    <div className="px-4 py-3 bg-slate-900 border-b border-slate-700 flex items-center justify-between">
-                        <h3 className="text-sm font-black text-white flex items-center gap-2">
-                            <i className="fas fa-calculator text-emerald-400"></i>
-                            <span>{isUsd ? 'USD ($) Bill Counter' : 'KHR (៛) Bill Counter'}</span>
-                        </h3>
-                        <button type="button" onClick={onClose} className="w-7 h-7 rounded-full bg-slate-700 hover:bg-slate-600 text-slate-300 flex items-center justify-center">
-                            <i className="fas fa-times text-xs"></i>
-                        </button>
-                    </div>
-                    <div className="p-4 overflow-y-auto space-y-2 flex-1">
-                        {denoms.map(d => {
-                            const qty = parseInt(counts[d], 10) || 0;
-                            const lineVal = d * qty;
+            <Modal show={true} onClose={onClose} maxWidth="max-w-md">
+                <ModalHeader title={`${currency} Cash Bill Counter`} onClose={onClose} />
+                <ModalBody>
+                    <div className="space-y-2">
+                        {denominations.map(denom => {
+                            const qty = parseInt(counts[denom], 10) || 0;
+                            const sub = denom * qty;
                             return (
-                                <div key={d} className="flex items-center justify-between gap-2 bg-slate-900/70 px-3 py-2 rounded-xl border border-slate-700">
-                                    <span className="font-mono font-black text-xs text-slate-200 w-24">
-                                        {isUsd ? `$${d}` : `៛${khrFormatter.format(d)}`}
-                                    </span>
-                                    <span className="text-slate-500 text-xs">×</span>
-                                    <input
-                                        type="number"
-                                        min="0"
-                                        inputMode="numeric"
-                                        value={counts[d] ?? ''}
-                                        onChange={e => setCounts(prev => ({ ...prev, [d]: e.target.value.replace(/[^0-9]/g, '') }))}
-                                        placeholder="0"
-                                        className="w-20 bg-slate-800 text-white text-center font-mono font-bold text-sm py-1.5 rounded-lg border border-slate-600 focus:border-emerald-500 outline-none"
-                                    />
-                                    <span className="font-mono font-bold text-xs text-emerald-400 text-right flex-1">
-                                        {isUsd ? `$${lineVal.toFixed(2)}` : `៛${khrFormatter.format(lineVal)}`}
-                                    </span>
+                                <div key={denom} className="grid grid-cols-12 items-center gap-2 bg-slate-900/70 px-3 py-2 rounded-xl border border-slate-700/80 text-xs">
+                                    <div className="col-span-4 font-mono font-black text-white">
+                                        {isUsd ? `$${denom}` : `៛${khrFormatter.format(denom)}`}
+                                    </div>
+                                    <div className="col-span-4 flex items-center gap-1">
+                                        <button
+                                            type="button"
+                                            onClick={() => updateCount(denom, Math.max(0, qty - 1))}
+                                            className="w-7 h-7 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold"
+                                        >-</button>
+                                        <input
+                                            type="number"
+                                            min="0"
+                                            inputMode="numeric"
+                                            value={counts[denom] || ''}
+                                            onChange={e => updateCount(denom, e.target.value)}
+                                            placeholder="0"
+                                            className="w-full bg-slate-950 text-white text-center font-mono font-bold py-1 rounded-lg border border-slate-700 focus:border-emerald-500 outline-none"
+                                        />
+                                        <button
+                                            type="button"
+                                            onClick={() => updateCount(denom, qty + 1)}
+                                            className="w-7 h-7 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-bold"
+                                        >+</button>
+                                    </div>
+                                    <div className="col-span-4 text-right font-mono font-bold text-emerald-400">
+                                        {isUsd ? `$${sub.toLocaleString('en-US')}` : `៛${khrFormatter.format(sub)}`}
+                                    </div>
                                 </div>
                             );
                         })}
-                    </div>
-                    <div className="px-4 py-3 bg-slate-900 border-t border-slate-700 space-y-2.5">
-                        <div className="flex items-center justify-between text-sm">
-                            <span className="font-bold text-slate-400">Calculated Total:</span>
-                            <span className="font-mono font-black text-lg text-emerald-400">
-                                {isUsd ? `$${total.toFixed(2)}` : `៛${khrFormatter.format(total)}`}
+
+                        <div className="mt-3 p-3 rounded-xl bg-emerald-950/30 border border-emerald-500/40 flex items-center justify-between">
+                            <span className="text-xs font-black uppercase text-emerald-300">Total Counted ({currency})</span>
+                            <span className="text-xl font-black font-mono text-emerald-400">
+                                {isUsd ? `$${grandTotal.toLocaleString('en-US')}` : `៛${khrFormatter.format(grandTotal)}`}
                             </span>
                         </div>
-                        <div className="flex gap-2">
-                            <button type="button" onClick={() => setCounts({})} className="px-3 py-2 rounded-xl bg-slate-700 hover:bg-slate-600 text-slate-200 font-bold text-xs">
-                                Clear
-                            </button>
-                            <button type="button" onClick={onClose} className="flex-1 py-2 rounded-xl bg-slate-700 hover:bg-slate-600 text-white font-bold text-xs">
-                                Cancel
-                            </button>
-                            <button type="button" onClick={() => onApply(total)} className="flex-1 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-black text-xs">
-                                Apply Total
-                            </button>
-                        </div>
                     </div>
-                </div>
-            </div>
+                </ModalBody>
+                <ModalFooter>
+                    <button type="button" onClick={() => setCounts({})} className="mr-auto px-3 py-2 rounded-xl bg-slate-700 hover:bg-slate-600 text-slate-200 font-bold text-xs">
+                        Reset
+                    </button>
+                    <button type="button" onClick={onClose} className="px-4 py-2 rounded-xl bg-slate-700 hover:bg-slate-600 text-slate-200 font-bold text-xs">
+                        Cancel
+                    </button>
+                    <button type="button" onClick={() => onApply(grandTotal)} className="px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-black text-xs">
+                        Apply Total
+                    </button>
+                </ModalFooter>
+            </Modal>
         );
     };
 
-    // --- Bank AutoSum Modal (Live Shift ABA PayWay Feed + Manager/Supervisor Full Review Mode) ---
+    // --- Bank AutoSum Modal (Live Shift ABA PayWay Feed + Date Range Review Mode) ---
     const BankAutoSumModal = ({ show, onClose, currentShift, shop, userProfile = null }) => {
         const { shops } = useData();
         const isOwnedShift = isShiftOwnedByUser(currentShift, userProfile);
         const canReviewAll = canReviewBankAutoSumWithoutShift(userProfile);
         const canFreelySelectShop = canSelectShiftShop(userProfile);
         const canAccess = isOwnedShift || canReviewAll;
+
+        const toLocalDateStr = (d) => {
+            const dt = d instanceof Date ? d : new Date(d);
+            const y = dt.getFullYear();
+            const m = String(dt.getMonth() + 1).padStart(2, '0');
+            const day = String(dt.getDate()).padStart(2, '0');
+            return `${y}-${m}-${day}`;
+        };
+
+        const parseLocalDateMs = (str, endOfDay = false) => {
+            const parts = String(str || '').split('-').map(Number);
+            if (parts.length !== 3 || parts.some(isNaN)) return 0;
+            const dt = new Date(
+                parts[0],
+                parts[1] - 1,
+                parts[2],
+                endOfDay ? 23 : 0,
+                endOfDay ? 59 : 0,
+                endOfDay ? 59 : 0,
+                endOfDay ? 999 : 0
+            );
+            return isNaN(dt.getTime()) ? 0 : dt.getTime();
+        };
 
         const selectableShops = useMemo(() => {
             if (canFreelySelectShop) {
@@ -9144,19 +9162,22 @@
         const [loading, setLoading] = useState(false);
         const [refreshTick, setRefreshTick] = useState(0);
         const [searchQuery, setSearchQuery] = useState('');
-        const [viewScope, setViewScope] = useState(() => (canReviewAll && !isOwnedShift ? 'ALL' : 'SHIFT')); // 'ALL' | 'TODAY' | 'SHIFT'
+        // Default: 'TODAY' for Admin / Shop Manager / Shop Supervisor; 'SHIFT' for Staff
+        const [datePreset, setDatePreset] = useState(() => (canReviewAll ? 'TODAY' : 'SHIFT')); // 'TODAY' | 'YESTERDAY' | 'WEEK' | 'CUSTOM' | 'SHIFT'
+        const [customStartDate, setCustomStartDate] = useState(() => toLocalDateStr(new Date()));
+        const [customEndDate, setCustomEndDate] = useState(() => toLocalDateStr(new Date()));
         const [selectedShopFilter, setSelectedShopFilter] = useState(() => shop?.id || (canFreelySelectShop ? 'ALL' : ''));
 
-        // Sync default scope and shop when modal opens or active shift/shop changes
+        // Reset/sync defaults cleanly when modal opens or user/shop context changes
         useEffect(() => {
             if (!show) return;
             if (!canReviewAll) {
-                setViewScope('SHIFT');
+                setDatePreset('SHIFT');
                 setSelectedShopFilter(shop?.id || '');
             } else {
-                setViewScope(prev => {
-                    if (prev === 'SHIFT' && !isOwnedShift) return 'ALL';
-                    return prev;
+                setDatePreset(prev => {
+                    if (prev === 'SHIFT' && !isOwnedShift) return 'TODAY';
+                    return prev || 'TODAY';
                 });
                 if (!canFreelySelectShop) {
                     setSelectedShopFilter(shop?.id || selectableShops[0]?.id || '');
@@ -9166,9 +9187,94 @@
             }
         }, [show, canReviewAll, canFreelySelectShop, isOwnedShift, shop?.id, selectableShops]);
 
-        const effectiveScope = canReviewAll
-            ? (viewScope === 'SHIFT' && !isOwnedShift ? 'ALL' : viewScope)
+        const effectivePreset = canReviewAll
+            ? (datePreset === 'SHIFT' && !isOwnedShift ? 'TODAY' : datePreset)
             : 'SHIFT';
+
+        // Compute exact [startMs, endMs] boundaries for Today, Yesterday, This Week, Custom, or My Shift
+        const activeDateRange = useMemo(() => {
+            const now = new Date();
+            const fmtShort = (ms) => new Date(ms).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
+
+            if (effectivePreset === 'SHIFT' && isOwnedShift && currentShift) {
+                const startMs = safeToDate(currentShift.startTime || currentShift.createdAt)?.getTime() || (Date.now() - 12 * 3600 * 1000);
+                const endMs = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999).getTime();
+                return {
+                    startMs,
+                    endMs: Math.max(endMs, Date.now() + 60000),
+                    titleLabel: 'Shift Opened At',
+                    rangeText: currentShift.startTime ? safeFormatDateTime(currentShift.startTime, 'Unknown') : 'Unknown',
+                    kpiPrefix: 'Shift',
+                    isLiveWindow: true
+                };
+            }
+
+            if (effectivePreset === 'YESTERDAY') {
+                const y = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+                const startMs = new Date(y.getFullYear(), y.getMonth(), y.getDate(), 0, 0, 0, 0).getTime();
+                const endMs = new Date(y.getFullYear(), y.getMonth(), y.getDate(), 23, 59, 59, 999).getTime();
+                return {
+                    startMs,
+                    endMs,
+                    titleLabel: 'Date Range (Yesterday)',
+                    rangeText: `${fmtShort(startMs)} (00:00 – 23:59)`,
+                    kpiPrefix: 'Yesterday',
+                    isLiveWindow: false
+                };
+            }
+
+            if (effectivePreset === 'WEEK') {
+                const dayOfWeek = now.getDay(); // 0 = Sun, 1 = Mon ...
+                const diffToMonday = dayOfWeek === 0 ? 6 : (dayOfWeek - 1);
+                const monday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - diffToMonday);
+                const startMs = new Date(monday.getFullYear(), monday.getMonth(), monday.getDate(), 0, 0, 0, 0).getTime();
+                const endMs = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999).getTime();
+                return {
+                    startMs,
+                    endMs,
+                    titleLabel: 'Date Range (This Week)',
+                    rangeText: `${fmtShort(startMs)} – ${fmtShort(endMs)}`,
+                    kpiPrefix: 'This Week',
+                    isLiveWindow: true
+                };
+            }
+
+            if (effectivePreset === 'CUSTOM') {
+                let sMs = parseLocalDateMs(customStartDate, false);
+                let eMs = parseLocalDateMs(customEndDate, true);
+                if (!sMs) sMs = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0).getTime();
+                if (!eMs) eMs = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999).getTime();
+                if (sMs > eMs) {
+                    const swappedStart = parseLocalDateMs(customEndDate, false) || eMs;
+                    const swappedEnd = parseLocalDateMs(customStartDate, true) || sMs;
+                    sMs = swappedStart;
+                    eMs = swappedEnd;
+                }
+                const todayEndMs = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999).getTime();
+                const todayStartMs = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0).getTime();
+                return {
+                    startMs: sMs,
+                    endMs: eMs,
+                    titleLabel: 'Date Range (Custom)',
+                    rangeText: fmtShort(sMs) === fmtShort(eMs) ? `${fmtShort(sMs)} (00:00 – 23:59)` : `${fmtShort(sMs)} – ${fmtShort(eMs)}`,
+                    kpiPrefix: 'Custom Range',
+                    isLiveWindow: sMs <= todayEndMs && eMs >= todayStartMs
+                };
+            }
+
+            // Default: TODAY (00:00:00 to 23:59:59.999)
+            const startMs = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0).getTime();
+            const endMs = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999).getTime();
+            return {
+                startMs,
+                endMs,
+                titleLabel: 'Date Range (Today)',
+                rangeText: `${fmtShort(startMs)} (00:00 – 23:59)`,
+                kpiPrefix: 'Today',
+                isLiveWindow: true
+            };
+        }, [effectivePreset, isOwnedShift, currentShift, customStartDate, customEndDate]);
+
         const effectiveShopId = canFreelySelectShop
             ? (selectedShopFilter || shop?.id || 'ALL')
             : (selectedShopFilter || shop?.id || selectableShops[0]?.id || '');
@@ -9215,22 +9321,14 @@
             if (!isAllShopsMode && !activeTargetShop) return;
             let active = true;
             const ctrl = new AbortController();
-
-            let startMs = 0;
-            if (effectiveScope === 'SHIFT' && isOwnedShift && currentShift) {
-                startMs = safeToDate(currentShift.startTime || currentShift.createdAt)?.getTime() || (Date.now() - 12 * 3600 * 1000);
-            } else if (effectiveScope === 'TODAY') {
-                const sod = new Date();
-                sod.setHours(0, 0, 0, 0);
-                startMs = sod.getTime();
-            } else {
-                startMs = 0; // 'ALL' Review Mode: show all available transactions without shift cutoff
-            }
+            const { startMs, endMs } = activeDateRange;
 
             const filterEntry = (p) => {
                 if (!p?.trxId || !(Number(p.amount) > 0)) return false;
                 const ts = Number(p.receivedAt || p.paidTimestamp || 0);
-                if (startMs > 0 && ts > 0 && ts < startMs - 60000) return false;
+                if (ts <= 0) return false;
+                if (startMs > 0 && ts < startMs - (effectivePreset === 'SHIFT' ? 60000 : 0)) return false;
+                if (endMs > 0 && ts > endMs) return false;
                 if (isAllShopsMode) {
                     if (shopScopeMeta.normTargetIds.length > 0 && p.chatId) {
                         return shopScopeMeta.normTargetIds.includes(window.SolarisKHQREngine.normalizeChatId(p.chatId));
@@ -9247,9 +9345,12 @@
                 return true;
             };
 
-            // Synchronous in-memory projection (0ms, zero network calls — safe for subscriber events)
-            const syncFromMemory = (extraFetched = []) => {
+            let lastFetchedBatch = [];
+
+            // Synchronous in-memory + last-fetched projection (0ms, zero network calls — safe for live SSE events)
+            const syncFromMemory = (extraFetched = null) => {
                 if (!active) return;
+                if (Array.isArray(extraFetched)) lastFetchedBatch = extraFetched;
                 const memList = Array.from(window.SolarisPayWayVerifier.inMemoryAbaPayments.values())
                     .map(e => ({
                         ...(e.parsedAba || {}),
@@ -9260,41 +9361,87 @@
                     }));
 
                 const byId = new Map();
-                [...memList, ...(extraFetched || [])].forEach(item => {
+                [...memList, ...lastFetchedBatch].forEach(item => {
                     if (item?.trxId && filterEntry(item)) {
                         const normChat = window.SolarisKHQREngine.normalizeChatId(item.chatId || '');
                         const resolvedShopName = chatIdToShopNameMap.get(normChat) || item.merchantName || activeTargetShop?.name || '';
-                        byId.set(String(item.trxId), { ...item, id: String(item.trxId), _shopName: resolvedShopName });
+                        const existing = byId.get(String(item.trxId));
+                        byId.set(String(item.trxId), {
+                            ...(existing || {}),
+                            ...item,
+                            claimedByOrderId: existing?.claimedByOrderId || item.claimedByOrderId || null,
+                            claimedByInvoiceNo: existing?.claimedByInvoiceNo || item.claimedByInvoiceNo || null,
+                            id: String(item.trxId),
+                            _shopName: resolvedShopName
+                        });
                     }
                 });
                 setPayments(Array.from(byId.values()).sort((a, b) => (Number(b.receivedAt || b.paidTimestamp) || 0) - (Number(a.receivedAt || a.paidTimestamp) || 0)));
             };
 
-            // Network fetch executed once per modal open, filter change, or explicit Refresh click
+            // Fetch full Render /recent + /history for the exact selected date range (+ Firestore fallback if shop disables bypass)
             const fetchFromRender = async () => {
                 setLoading(true);
                 try {
                     const fetched = await window.SolarisRenderBridge.fetchShiftPaymentsFromRender({
                         chatId: shopScopeMeta.rawChat,
                         startMs,
-                        endMs: Date.now(),
-                        includeHistory: canReviewAll || refreshTick > 0,
+                        endMs,
+                        includeHistory: true,
                         allowReviewWithoutShift: canReviewAll,
                         signal: ctrl.signal
                     });
-                    syncFromMemory(fetched);
+
+                    let combinedFetched = Array.isArray(fetched) ? [...fetched] : [];
+
+                    // Optional Firestore aba_payments supplement when Bypass Firebase DB is explicitly OFF
+                    const bypassDb = !isAllShopsMode && window.SolarisKHQREngine.shouldBypassFirebaseDb(activeTargetShop?.id, shopScopeMeta.rawChat);
+                    if (!bypassDb && !window.SolarisPayWayVerifier?.isQuotaExceeded && !ctrl.signal.aborted) {
+                        try {
+                            const snap = await db.collection('aba_payments')
+                                .where('receivedAt', '>=', startMs)
+                                .where('receivedAt', '<=', endMs)
+                                .limit(500)
+                                .get();
+                            snap.forEach(docSnap => {
+                                const d = docSnap.data() || {};
+                                const trxId = String(d.trxId || docSnap.id).trim();
+                                const amount = Number(d.amount || 0);
+                                if (!trxId || !(amount > 0)) return;
+                                combinedFetched.push({
+                                    isValid: true,
+                                    trxId,
+                                    apv: String(d.apv || '').trim(),
+                                    amount,
+                                    currency: d.currency || 'KHR',
+                                    payerName: d.payerName || 'ABA Customer',
+                                    maskedAccount: d.maskedAccount || '*ABA',
+                                    paymentChannel: d.paymentChannel || 'ABA PAY',
+                                    sourceBank: d.sourceBank || 'ABA Bank',
+                                    merchantName: d.merchantName || '',
+                                    chatId: String(d.chatId || '').trim(),
+                                    receivedAt: window.SolarisKHQREngine.normalizeEpochMs(d.receivedAt),
+                                    paidTimestamp: window.SolarisKHQREngine.normalizeEpochMs(d.paidTimestamp),
+                                    claimedByOrderId: d.claimedByOrderId || null,
+                                    claimedByInvoiceNo: d.claimedByInvoiceNo || null
+                                });
+                            });
+                        } catch (e) {}
+                    }
+
+                    syncFromMemory(combinedFetched);
                 } finally {
                     if (active) setLoading(false);
                 }
             };
 
-            syncFromMemory();
+            syncFromMemory([]);
             fetchFromRender();
             const unsub = window.SolarisPayWayVerifier.subscribe(() => {
-                if (active) syncFromMemory();
+                if (active && activeDateRange.isLiveWindow) syncFromMemory();
             });
             return () => { active = false; ctrl.abort(); unsub(); };
-        }, [show, canAccess, canReviewAll, isOwnedShift, currentShift?.id, effectiveScope, isAllShopsMode, activeTargetShop?.id, refreshTick, shopScopeMeta, chatIdToShopNameMap]);
+        }, [show, canAccess, canReviewAll, isOwnedShift, currentShift?.id, effectivePreset, activeDateRange.startMs, activeDateRange.endMs, activeDateRange.isLiveWindow, isAllShopsMode, activeTargetShop?.id, refreshTick, shopScopeMeta, chatIdToShopNameMap]);
 
         const visiblePayments = useMemo(() => {
             const q = searchQuery.trim().toLowerCase();
@@ -9323,85 +9470,123 @@
                 <ModalHeader title={`Bank AutoSum — ${headerTitleShop}`} onClose={onClose} />
                 <ModalBody>
                     <div className="space-y-4">
-                        {/* Manager / Supervisor Review Controls (All Transactions / Today / My Shift + Shop Selector) */}
+                        {/* Date Range Filter Bar (Today Default, Yesterday, This Week, Custom Date Picker + Shop Selector) */}
                         {canReviewAll && (
-                            <div className="bg-slate-900/70 p-2.5 rounded-xl border border-slate-700/80 flex flex-wrap items-center justify-between gap-2">
-                                <div className="inline-flex items-center bg-slate-950/70 p-1 rounded-xl border border-slate-700 gap-1">
-                                    {[
-                                        { id: 'ALL', label: 'All Transactions' },
-                                        { id: 'TODAY', label: 'Today' },
-                                        ...(isOwnedShift ? [{ id: 'SHIFT', label: 'My Shift' }] : [])
-                                    ].map(tab => (
-                                        <button
-                                            key={tab.id}
-                                            type="button"
-                                            onClick={() => setViewScope(tab.id)}
-                                            className={`px-3 py-1 rounded-lg text-[11px] font-bold transition ${
-                                                effectiveScope === tab.id
-                                                    ? 'bg-emerald-600 text-white shadow'
-                                                    : 'text-slate-400 hover:text-white hover:bg-slate-800'
-                                            }`}
-                                        >
-                                            {tab.label}
-                                        </button>
-                                    ))}
+                            <div className="bg-slate-900/70 p-2.5 rounded-xl border border-slate-700/80 space-y-2.5">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <div className="flex flex-wrap items-center bg-slate-950/70 p-1 rounded-xl border border-slate-700 gap-1">
+                                        {[
+                                            { id: 'TODAY', label: 'Today' },
+                                            { id: 'YESTERDAY', label: 'Yesterday' },
+                                            { id: 'WEEK', label: 'This Week' },
+                                            { id: 'CUSTOM', label: 'Custom', icon: 'fa-calendar-alt' },
+                                            ...(isOwnedShift ? [{ id: 'SHIFT', label: 'My Shift' }] : [])
+                                        ].map(tab => (
+                                            <button
+                                                key={tab.id}
+                                                type="button"
+                                                onClick={() => setDatePreset(tab.id)}
+                                                className={`px-2.5 sm:px-3 py-1.5 rounded-lg text-[11px] font-bold flex items-center gap-1.5 transition ${
+                                                    effectivePreset === tab.id
+                                                        ? 'bg-emerald-600 text-white shadow'
+                                                        : 'text-slate-400 hover:text-white hover:bg-slate-800'
+                                                }`}
+                                            >
+                                                {tab.icon && <i className={`fas ${tab.icon} text-[10px]`}></i>}
+                                                <span>{tab.label}</span>
+                                            </button>
+                                        ))}
+                                    </div>
+
+                                    <div className="flex items-center gap-2">
+                                        {canFreelySelectShop ? (
+                                            <div className="relative">
+                                                <i className="fas fa-store text-orange-400 text-[11px] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"></i>
+                                                <select
+                                                    aria-label="Filter Bank AutoSum by Shop"
+                                                    value={effectiveShopId}
+                                                    onChange={(e) => setSelectedShopFilter(e.target.value)}
+                                                    className="h-8 bg-slate-950/80 text-white font-bold pl-7 pr-7 rounded-xl border border-slate-700 hover:border-blue-500 focus:border-blue-500 outline-none text-[11px] cursor-pointer appearance-none max-w-[190px] truncate transition"
+                                                >
+                                                    <option value="ALL">All Shops ({selectableShops.length})</option>
+                                                    {selectableShops.map(s => (
+                                                        <option key={s.id} value={s.id}>{s.name}</option>
+                                                    ))}
+                                                </select>
+                                                <i className="fas fa-chevron-down text-[9px] text-slate-400 absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none"></i>
+                                            </div>
+                                        ) : selectableShops.length > 1 ? (
+                                            <div className="relative">
+                                                <i className="fas fa-store text-orange-400 text-[11px] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"></i>
+                                                <select
+                                                    aria-label="Filter Bank AutoSum by Assigned Shop"
+                                                    value={effectiveShopId}
+                                                    onChange={(e) => setSelectedShopFilter(e.target.value)}
+                                                    className="h-8 bg-slate-950/80 text-white font-bold pl-7 pr-7 rounded-xl border border-slate-700 hover:border-blue-500 focus:border-blue-500 outline-none text-[11px] cursor-pointer appearance-none max-w-[190px] truncate transition"
+                                                >
+                                                    {selectableShops.map(s => (
+                                                        <option key={s.id} value={s.id}>{s.name}</option>
+                                                    ))}
+                                                </select>
+                                                <i className="fas fa-chevron-down text-[9px] text-slate-400 absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none"></i>
+                                            </div>
+                                        ) : (
+                                            <span className="h-8 px-2.5 rounded-xl bg-slate-950/70 text-slate-200 border border-slate-700 text-[11px] font-bold inline-flex items-center gap-1.5 select-none">
+                                                <i className="fas fa-store text-orange-400 text-[10px]"></i>
+                                                <span className="truncate max-w-[160px]">{headerTitleShop}</span>
+                                            </span>
+                                        )}
+                                    </div>
                                 </div>
 
-                                <div className="flex items-center gap-2">
-                                    {canFreelySelectShop ? (
-                                        <div className="relative">
-                                            <i className="fas fa-store text-orange-400 text-[11px] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"></i>
-                                            <select
-                                                aria-label="Filter Bank AutoSum by Shop"
-                                                value={effectiveShopId}
-                                                onChange={(e) => setSelectedShopFilter(e.target.value)}
-                                                className="h-8 bg-slate-950/80 text-white font-bold pl-7 pr-7 rounded-xl border border-slate-700 hover:border-blue-500 focus:border-blue-500 outline-none text-[11px] cursor-pointer appearance-none max-w-[190px] truncate transition"
-                                            >
-                                                <option value="ALL">All Shops ({selectableShops.length})</option>
-                                                {selectableShops.map(s => (
-                                                    <option key={s.id} value={s.id}>{s.name}</option>
-                                                ))}
-                                            </select>
-                                            <i className="fas fa-chevron-down text-[9px] text-slate-400 absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none"></i>
+                                {/* Custom Date Range Picker Row */}
+                                {effectivePreset === 'CUSTOM' && (
+                                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-2 border-t border-slate-800 animate-fade-in-up">
+                                        <div className="flex items-center gap-2 bg-slate-950/70 px-3 py-1.5 rounded-xl border border-slate-700">
+                                            <label htmlFor="bank-autosum-start-date" className="text-[10px] font-bold uppercase text-slate-400 shrink-0">
+                                                From
+                                            </label>
+                                            <input
+                                                id="bank-autosum-start-date"
+                                                type="date"
+                                                value={customStartDate}
+                                                max={toLocalDateStr(new Date())}
+                                                onChange={(e) => {
+                                                    const val = e.target.value;
+                                                    setCustomStartDate(val);
+                                                    if (val && customEndDate && val > customEndDate) {
+                                                        setCustomEndDate(val);
+                                                    }
+                                                }}
+                                                className="flex-1 bg-transparent text-white text-xs font-mono font-bold outline-none"
+                                            />
                                         </div>
-                                    ) : selectableShops.length > 1 ? (
-                                        <div className="relative">
-                                            <i className="fas fa-store text-orange-400 text-[11px] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"></i>
-                                            <select
-                                                aria-label="Filter Bank AutoSum by Assigned Shop"
-                                                value={effectiveShopId}
-                                                onChange={(e) => setSelectedShopFilter(e.target.value)}
-                                                className="h-8 bg-slate-950/80 text-white font-bold pl-7 pr-7 rounded-xl border border-slate-700 hover:border-blue-500 focus:border-blue-500 outline-none text-[11px] cursor-pointer appearance-none max-w-[190px] truncate transition"
-                                            >
-                                                {selectableShops.map(s => (
-                                                    <option key={s.id} value={s.id}>{s.name}</option>
-                                                ))}
-                                            </select>
-                                            <i className="fas fa-chevron-down text-[9px] text-slate-400 absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none"></i>
+                                        <div className="flex items-center gap-2 bg-slate-950/70 px-3 py-1.5 rounded-xl border border-slate-700">
+                                            <label htmlFor="bank-autosum-end-date" className="text-[10px] font-bold uppercase text-slate-400 shrink-0">
+                                                To
+                                            </label>
+                                            <input
+                                                id="bank-autosum-end-date"
+                                                type="date"
+                                                value={customEndDate}
+                                                min={customStartDate || undefined}
+                                                max={toLocalDateStr(new Date())}
+                                                onChange={(e) => setCustomEndDate(e.target.value)}
+                                                className="flex-1 bg-transparent text-white text-xs font-mono font-bold outline-none"
+                                            />
                                         </div>
-                                    ) : (
-                                        <span className="h-8 px-2.5 rounded-xl bg-slate-950/70 text-slate-200 border border-slate-700 text-[11px] font-bold inline-flex items-center gap-1.5 select-none">
-                                            <i className="fas fa-store text-orange-400 text-[10px]"></i>
-                                            <span className="truncate max-w-[160px]">{headerTitleShop}</span>
-                                        </span>
-                                    )}
-                                </div>
+                                    </div>
+                                )}
                             </div>
                         )}
 
                         <div className="bg-slate-900/70 p-3.5 rounded-xl border border-slate-700 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                             <div>
                                 <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
-                                    {effectiveScope === 'SHIFT' ? 'Shift Opened At' : 'Review Scope'}
+                                    {activeDateRange.titleLabel}
                                 </p>
                                 <p className="text-xs sm:text-sm text-slate-200 font-mono mt-1 flex items-center gap-2 flex-wrap">
-                                    {effectiveScope === 'SHIFT' && currentShift ? (
-                                        <span>{currentShift.startTime ? safeFormatDateTime(currentShift.startTime, 'Unknown') : 'Unknown'}</span>
-                                    ) : effectiveScope === 'TODAY' ? (
-                                        <span>Today&apos;s Bank Feed (Since 00:00)</span>
-                                    ) : (
-                                        <span>All Available Bank Transactions</span>
-                                    )}
+                                    <span>{activeDateRange.rangeText}</span>
                                     {!isOwnedShift && canReviewAll && (
                                         <span className="px-2 py-0.5 rounded-md bg-emerald-500/15 text-emerald-300 border border-emerald-500/35 text-[10px] font-sans font-bold">
                                             <i className="fas fa-eye mr-1 text-[9px]"></i>
@@ -9431,7 +9616,7 @@
                             <div className="bg-slate-900/90 p-4 rounded-xl border border-emerald-500/30 flex items-center justify-between">
                                 <div>
                                     <div className="text-[11px] font-bold uppercase text-slate-400">
-                                        {effectiveScope === 'SHIFT' ? 'Shift Total KHR (៛)' : (effectiveScope === 'TODAY' ? 'Today Total KHR (៛)' : 'Total KHR (៛)')}
+                                        {activeDateRange.kpiPrefix} Total KHR (៛)
                                     </div>
                                     <div className="text-2xl font-black text-emerald-400 font-mono mt-1">៛{khrFormatter.format(totalKHR)}</div>
                                 </div>
@@ -9440,7 +9625,7 @@
                             <div className="bg-slate-900/90 p-4 rounded-xl border border-sky-500/30 flex items-center justify-between">
                                 <div>
                                     <div className="text-[11px] font-bold uppercase text-slate-400">
-                                        {effectiveScope === 'SHIFT' ? 'Shift Total USD ($)' : (effectiveScope === 'TODAY' ? 'Today Total USD ($)' : 'Total USD ($)')}
+                                        {activeDateRange.kpiPrefix} Total USD ($)
                                     </div>
                                     <div className="text-2xl font-black text-sky-400 font-mono mt-1">{usdFormatter.format(totalUSD)}</div>
                                 </div>
@@ -9481,9 +9666,9 @@
                                     <i className="fas fa-university text-3xl mb-2 opacity-30 block"></i>
                                     {searchQuery
                                         ? `No bank transactions match "${searchQuery}".`
-                                        : (effectiveScope === 'SHIFT'
+                                        : (effectivePreset === 'SHIFT'
                                             ? <>No bank transactions received for <strong>{headerTitleShop}</strong> since shift opened.</>
-                                            : <>No bank transactions found for <strong>{headerTitleShop}</strong> in this period.</>)}
+                                            : <>No bank transactions found for <strong>{headerTitleShop}</strong> ({activeDateRange.rangeText}).</>)}
                                 </div>
                             ) : (
                                 <div className="overflow-x-auto max-h-[42vh]">
