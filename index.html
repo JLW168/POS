@@ -8226,10 +8226,21 @@
     };
 
     const Header = ({ pageTitle, activePage, userProfile, toggleSidebar, onOpenInstallModal }) => {
-        const { productSyncStatus, forceFullProductSync, systemConfig, shops, users } = useData();
+        const {
+            productSyncStatus,
+            forceFullProductSync,
+            inventorySyncStatus,
+            syncInventoryCollectionsNow,
+            allPOs,
+            allTransfers,
+            systemConfig,
+            shops,
+            users
+        } = useData();
         const [isUserMenuOpen, setIsUserMenuOpen] = useState(false);
         const [isSigningOut, setIsSigningOut] = useState(false);
         const [isMasterSyncing, setIsMasterSyncing] = useState(false);
+        const [isOnline, setIsOnline] = useState(() => navigator.onLine !== false);
         const [syncToast, setSyncToast] = useState(null);
         const [showClearCacheModal, setShowClearCacheModal] = useState(false);
         const [avatarImgError, setAvatarImgError] = useState(false);
@@ -8237,6 +8248,30 @@
         const [pwaState, setPwaState] = useState(() => window.SolarisPWAManager ? window.SolarisPWAManager.getState() : { canInstallPrompt: false, isInstalled: false });
         const [keepAwakeState, setKeepAwakeState] = useState(() => window.SolarisKeepAwakeManager ? window.SolarisKeepAwakeManager.getState() : { isActive: false, mode: 'Standby' });
         const menuRef = useRef(null);
+
+        useEffect(() => {
+            const onOnline = () => setIsOnline(true);
+            const onOffline = () => setIsOnline(false);
+            window.addEventListener('online', onOnline);
+            window.addEventListener('offline', onOffline);
+            return () => {
+                window.removeEventListener('online', onOnline);
+                window.removeEventListener('offline', onOffline);
+            };
+        }, []);
+
+        const liveSyncCounts = useMemo(() => {
+            const isAdminUser = userProfile?.role === 'Admin';
+            const assigned = userProfile?.assignedShops || [];
+            const scopedPOs = (allPOs || []).filter(p => isAdminUser || assigned.includes(p.shopId));
+            const scopedTransfers = (allTransfers || []).filter(
+                t => isAdminUser || assigned.includes(t.fromShopId) || assigned.includes(t.toShopId)
+            );
+            return {
+                activePOs: scopedPOs.filter(p => p.status === 'submitted').length,
+                activeTransfers: scopedTransfers.filter(t => t.status === 'active').length
+            };
+        }, [allPOs, allTransfers, userProfile]);
 
         // Live-sync profile photo & name if updated in User Management during the active session
         const liveUserRecord = useMemo(() => {
@@ -8261,36 +8296,60 @@
             setAvatarImgError(false);
         }, [activeProfilePhoto]);
 
-        const isSyncingNow = isMasterSyncing || !!productSyncStatus?.isFullSyncing;
+        const isSyncingNow = isMasterSyncing || !!productSyncStatus?.isFullSyncing || !!inventorySyncStatus?.isResyncing;
+
+        const liveSyncStatusMeta = useMemo(() => {
+            const invMode = inventorySyncStatus?.mode || 'standby';
+            const prodLive = productSyncStatus?.mode === 'delta-live' || productSyncStatus?.mode === 'cache-ready';
+            const effectiveMode = !isOnline
+                ? 'offline'
+                : isSyncingNow
+                    ? 'syncing'
+                    : (productSyncStatus?.pendingWrites || 0) > 0
+                        ? 'saving'
+                        : invMode === 'reconnecting'
+                            ? 'reconnecting'
+                            : (invMode === 'live' || (invMode === 'standby' && prodLive))
+                                ? 'live'
+                                : 'cache';
+
+            const map = {
+                live: { dot: 'bg-emerald-400', text: 'text-emerald-300', badge: 'bg-emerald-500/15 border-emerald-500/35', label: 'Live Sync Active' },
+                syncing: { dot: 'bg-blue-400 animate-ping', text: 'text-blue-300', badge: 'bg-blue-500/15 border-blue-500/40', label: 'Syncing with Cloud...' },
+                saving: { dot: 'bg-cyan-400 animate-pulse', text: 'text-cyan-300', badge: 'bg-cyan-500/15 border-cyan-500/40', label: `Saving (${productSyncStatus?.pendingWrites || 1})...` },
+                reconnecting: { dot: 'bg-amber-400 animate-ping', text: 'text-amber-300', badge: 'bg-amber-500/15 border-amber-500/40', label: 'Reconnecting Live Feed...' },
+                offline: { dot: 'bg-rose-400', text: 'text-rose-300', badge: 'bg-rose-500/15 border-rose-500/40', label: 'Offline — Local Cache' },
+                cache: { dot: 'bg-slate-400', text: 'text-slate-300', badge: 'bg-slate-800/80 border-slate-700', label: 'Local Cache Ready' }
+            };
+            const lastMs = Math.max(Number(inventorySyncStatus?.lastSyncMs) || 0, Number(productSyncStatus?.lastSyncMs) || 0);
+            const lastSyncText = lastMs ? new Date(lastMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '';
+            return { ...(map[effectiveMode] || map.cache), mode: effectiveMode, lastSyncText };
+        }, [isOnline, isSyncingNow, inventorySyncStatus, productSyncStatus]);
 
         const handleMasterAppSync = async () => {
-            if (isSyncingNow) return;
+            if (!isOnline || isSyncingNow) return;
             setIsMasterSyncing(true);
             setSyncToast(null);
             try {
                 if (window.SolarisQuotaGuard) {
                     window.SolarisQuotaGuard.resetAndReconnect();
                 }
-                const [prodRes, vendorsSnap, categoriesSnap] = await Promise.all([
-                    forceFullProductSync ? forceFullProductSync() : window.SolarisSmartProductEngine.runFullCatalogSync(true),
-                    db.collection('vendors').get().catch(() => null),
-                    db.collection('categories').get().catch(() => null)
+
+                // Master Sync: Full Catalog + Live Inventory Collections (POs, Transfers, Vendors, Categories)
+                const [prodRes] = await Promise.all([
+                    forceFullProductSync
+                        ? forceFullProductSync()
+                        : window.SolarisSmartProductEngine.runFullCatalogSync(true),
+                    typeof syncInventoryCollectionsNow === 'function'
+                        ? syncInventoryCollectionsNow().catch(() => ({ ok: false }))
+                        : Promise.resolve({ ok: true })
                 ]);
 
-                if (vendorsSnap && !vendorsSnap.empty && window.SolarisCatalogDB) {
-                    const vList = vendorsSnap.docs.map(d => ({ id: d.id, ...d.data() }));
-                    await window.SolarisCatalogDB.putBatch('vendors', vList, true);
-                }
-                if (categoriesSnap && !categoriesSnap.empty && window.SolarisCatalogDB) {
-                    const cList = categoriesSnap.docs.map(d => ({ id: d.id, ...d.data() }));
-                    await window.SolarisCatalogDB.putBatch('categories', cList, true);
-                }
-
                 const syncedCount = prodRes?.count ?? window.SolarisSmartProductEngine?.productsMap?.size ?? 0;
-                setSyncToast(`AppSync Complete (${khrFormatter.format(syncedCount)} items)`);
+                setSyncToast(`Master App Sync Complete (${khrFormatter.format(syncedCount)} items synced)`);
                 setTimeout(() => setSyncToast(null), 3500);
             } catch (err) {
-                setSyncToast('AppSync Offline Cache Active');
+                setSyncToast('App Sync: Local Cache Active');
                 setTimeout(() => setSyncToast(null), 3500);
             } finally {
                 setIsMasterSyncing(false);
@@ -8426,9 +8485,10 @@
                                         <span>{activeProfileName.slice(0, 2)}</span>
                                     )}
                                 </div>
-                                {isSyncingNow && (
-                                    <span className="absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-amber-400 border-2 border-slate-900 animate-ping"></span>
-                                )}
+                                <span
+                                    className={`absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 rounded-full border-2 border-slate-900 ${liveSyncStatusMeta.dot}`}
+                                    title={liveSyncStatusMeta.label}
+                                ></span>
                             </div>
                             <div className="hidden md:block text-left leading-tight">
                                 <div className="text-xs font-bold text-white max-w-[110px] truncate">{activeProfileName}</div>
@@ -8438,7 +8498,7 @@
                         </button>
 
                         {isUserMenuOpen && (
-                            <div className="absolute right-0 mt-2 w-60 bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl py-2 z-50 animate-fade-in-up">
+                            <div className="absolute right-0 mt-2 w-64 bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl py-2 z-50 animate-fade-in-up">
                                 <div className="px-4 py-2.5 border-b border-slate-800 flex items-center gap-3">
                                     <div className="w-10 h-10 rounded-full bg-gradient-to-br from-blue-600 to-indigo-600 text-white font-black text-sm flex items-center justify-center uppercase shrink-0 overflow-hidden ring-2 ring-blue-500/40">
                                         {activeProfilePhoto && !avatarImgError ? (
@@ -8460,24 +8520,38 @@
                                 </div>
 
                                 <div className="p-1.5 space-y-1">
-                                    {/* App Sync */}
-                                    <button
-                                        type="button"
-                                        disabled={isSyncingNow}
-                                        onClick={() => {
-                                            setIsUserMenuOpen(false);
-                                            handleMasterAppSync();
-                                        }}
-                                        className="w-full px-3 py-2 rounded-xl text-left text-xs font-bold text-slate-200 hover:bg-slate-800 flex items-center justify-between gap-2 transition disabled:opacity-50"
-                                    >
-                                        <span className="flex items-center gap-2.5">
-                                            <i className={`fas fa-sync-alt text-cyan-400 w-4 text-center ${isSyncingNow ? 'fa-spin' : ''}`}></i>
-                                            <span>{isSyncingNow ? 'Syncing App...' : 'App Sync'}</span>
-                                        </span>
-                                        <span className="text-[10px] font-mono text-slate-400">
-                                            {khrFormatter.format(productSyncStatus?.cachedCount || 0)}
-                                        </span>
-                                    </button>
+                                    {/* Integrated Master App Sync & Live Sync Telemetry Card */}
+                                    <div className={`mx-1 mb-1.5 p-2.5 rounded-xl border ${liveSyncStatusMeta.badge} space-y-2`}>
+                                        <div className="flex items-center justify-between gap-2">
+                                            <span className="inline-flex items-center gap-2 text-[11px] font-bold">
+                                                <span className={`w-2 h-2 rounded-full shrink-0 ${liveSyncStatusMeta.dot}`}></span>
+                                                <span className={liveSyncStatusMeta.text}>{liveSyncStatusMeta.label}</span>
+                                            </span>
+                                            {liveSyncStatusMeta.lastSyncText && (
+                                                <span className="text-[9.5px] font-mono text-slate-400">{liveSyncStatusMeta.lastSyncText}</span>
+                                            )}
+                                        </div>
+
+                                        <div className="flex items-center justify-between text-[10px] font-mono text-slate-400 bg-slate-950/60 px-2 py-1 rounded-lg border border-slate-800/80">
+                                            <span>Items: <strong className="text-slate-200">{khrFormatter.format(productSyncStatus?.cachedCount || 0)}</strong></span>
+                                            <span>POs: <strong className="text-slate-200">{liveSyncCounts.activePOs}</strong></span>
+                                            <span>Trf: <strong className="text-slate-200">{liveSyncCounts.activeTransfers}</strong></span>
+                                        </div>
+
+                                        <button
+                                            type="button"
+                                            disabled={!isOnline || isSyncingNow}
+                                            onClick={() => {
+                                                setIsUserMenuOpen(false);
+                                                handleMasterAppSync();
+                                            }}
+                                            className="w-full py-2 px-3 rounded-lg bg-blue-600/25 hover:bg-blue-600 text-blue-200 hover:text-white border border-blue-500/40 text-xs font-black flex items-center justify-center gap-2 transition active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed"
+                                            title={isOnline ? 'Master Sync: Reconcile Products, POs, Transfers, Vendors & Categories with Cloud' : 'Device is offline'}
+                                        >
+                                            <i className={`fas fa-sync-alt text-[11px] ${isSyncingNow ? 'fa-spin' : ''}`}></i>
+                                            <span>{!isOnline ? 'Offline Mode' : isSyncingNow ? 'Syncing App...' : 'App Sync Now'}</span>
+                                        </button>
+                                    </div>
 
                                     {/* Clear Caches (Admin-Only) */}
                                     {userProfile?.role === 'Admin' && (
@@ -20429,50 +20503,8 @@
 
     // --- 8.6 Main Inventory Page (POs, Internal Transfers & Product Catalog) ---
     const InventoryPage = ({ setPage, userProfile, pageData }) => {
-        const {
-            allPOs,
-            posLoading,
-            allTransfers,
-            transfersLoading,
-            inventorySyncStatus,
-            syncInventoryCollectionsNow,
-            productSyncStatus
-        } = useData();
+        const { allPOs, posLoading, allTransfers, transfersLoading } = useData();
         const [activeTab, setActiveTab] = useState(pageData?.activeTab || 'product-list');
-        const [isOnline, setIsOnline] = useState(() => navigator.onLine !== false);
-        const [resyncFeedback, setResyncFeedback] = useState(null); // null | 'ok' | 'error'
-
-        useEffect(() => {
-            const onOnline = () => setIsOnline(true);
-            const onOffline = () => setIsOnline(false);
-            window.addEventListener('online', onOnline);
-            window.addEventListener('offline', onOffline);
-            return () => {
-                window.removeEventListener('online', onOnline);
-                window.removeEventListener('offline', onOffline);
-            };
-        }, []);
-
-        const handleManualInventoryResync = useCallback(async () => {
-            if (!isOnline || inventorySyncStatus?.isResyncing || !syncInventoryCollectionsNow) return;
-            setResyncFeedback(null);
-            const res = await syncInventoryCollectionsNow();
-            setResyncFeedback(res?.ok ? 'ok' : 'error');
-            setTimeout(() => setResyncFeedback(null), 3000);
-        }, [isOnline, inventorySyncStatus?.isResyncing, syncInventoryCollectionsNow]);
-
-        const liveBarCounts = useMemo(() => {
-            const isAdminUser = userProfile?.role === 'Admin';
-            const assigned = userProfile?.assignedShops || [];
-            const scopedPOs = (allPOs || []).filter(p => isAdminUser || assigned.includes(p.shopId));
-            const scopedTransfers = (allTransfers || []).filter(
-                t => isAdminUser || assigned.includes(t.fromShopId) || assigned.includes(t.toShopId)
-            );
-            return {
-                activePOs: scopedPOs.filter(p => p.status === 'submitted').length,
-                activeTransfers: scopedTransfers.filter(t => t.status === 'active').length
-            };
-        }, [allPOs, allTransfers, userProfile]);
 
         const [poDataForEdit, setPoDataForEdit] = useState(pageData?.poData || null);
         const [lossReportForEdit, setLossReportForEdit] = useState(pageData?.lossReportData || null);
@@ -20598,116 +20630,6 @@
                 <ConfirmationModal title={modal.title} message={modal.message} show={modal.type === 'confirmDelete'} onConfirm={() => {handleDeleteTransfer(modal.data); setModal({type: null})}} onCancel={() => setModal({ type: null })} />
                 
                 {renderModalForView(liveViewReqTransfer, setViewReqTransfer, activeTransfers)}
-
-                {/* Phase 4: Inventory Live Sync Status Bar & 1-Click Resync Control */}
-                {(() => {
-                    const syncMode = !isOnline
-                        ? 'offline'
-                        : inventorySyncStatus?.isResyncing
-                            ? 'syncing'
-                            : (productSyncStatus?.pendingWrites || 0) > 0
-                                ? 'saving'
-                                : (inventorySyncStatus?.mode || 'cache');
-
-                    const statusMeta = {
-                        live: {
-                            dot: 'bg-emerald-400',
-                            text: 'text-emerald-300',
-                            border: 'border-emerald-500/30 bg-emerald-950/20',
-                            label: 'Live Sync Active'
-                        },
-                        syncing: {
-                            dot: 'bg-blue-400 animate-ping',
-                            text: 'text-blue-300',
-                            border: 'border-blue-500/40 bg-blue-950/25',
-                            label: 'Syncing with Cloud...'
-                        },
-                        saving: {
-                            dot: 'bg-cyan-400 animate-pulse',
-                            text: 'text-cyan-300',
-                            border: 'border-cyan-500/40 bg-cyan-950/25',
-                            label: `Saving (${productSyncStatus?.pendingWrites || 1})...`
-                        },
-                        reconnecting: {
-                            dot: 'bg-amber-400 animate-ping',
-                            text: 'text-amber-300',
-                            border: 'border-amber-500/40 bg-amber-950/25',
-                            label: 'Reconnecting Live Feed...'
-                        },
-                        offline: {
-                            dot: 'bg-rose-400',
-                            text: 'text-rose-300',
-                            border: 'border-rose-500/40 bg-rose-950/25',
-                            label: 'Offline — Local Cache'
-                        },
-                        cache: {
-                            dot: 'bg-slate-400',
-                            text: 'text-slate-300',
-                            border: 'border-slate-700 bg-slate-900/60',
-                            label: 'Local Cache Ready'
-                        },
-                        standby: {
-                            dot: 'bg-slate-500',
-                            text: 'text-slate-400',
-                            border: 'border-slate-700 bg-slate-900/60',
-                            label: 'Connecting...'
-                        }
-                    }[syncMode] || {
-                        dot: 'bg-slate-400',
-                        text: 'text-slate-300',
-                        border: 'border-slate-700 bg-slate-900/60',
-                        label: 'Local Cache Ready'
-                    };
-
-                    const lastSyncText = inventorySyncStatus?.lastSyncMs
-                        ? new Date(inventorySyncStatus.lastSyncMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
-                        : '';
-
-                    return (
-                        <div className={`px-3 py-2 rounded-xl border flex flex-wrap items-center justify-between gap-2 text-xs ${statusMeta.border}`}>
-                            <div className="flex flex-wrap items-center gap-2.5 min-w-0">
-                                <span className="inline-flex items-center gap-2 font-bold">
-                                    <span className={`w-2 h-2 rounded-full shrink-0 ${statusMeta.dot}`}></span>
-                                    <span className={statusMeta.text}>{statusMeta.label}</span>
-                                </span>
-                                <span className="hidden sm:inline text-slate-600">|</span>
-                                <span className="text-slate-400 font-mono text-[11px]">
-                                    Active POs: <strong className="text-slate-200">{liveBarCounts.activePOs}</strong>
-                                    <span className="mx-1.5 text-slate-600">•</span>
-                                    Active Transfers: <strong className="text-slate-200">{liveBarCounts.activeTransfers}</strong>
-                                </span>
-                                {lastSyncText && (
-                                    <span className="hidden md:inline text-[11px] text-slate-500 font-mono">
-                                        • Last sync {lastSyncText}
-                                    </span>
-                                )}
-                            </div>
-
-                            <div className="flex items-center gap-2 ml-auto">
-                                {resyncFeedback === 'ok' && (
-                                    <span className="text-[11px] font-bold text-emerald-400 flex items-center gap-1 animate-fade-in-up">
-                                        <i className="fas fa-check-circle"></i> Synced
-                                    </span>
-                                )}
-                                {resyncFeedback === 'error' && (
-                                    <span className="text-[11px] font-bold text-rose-400 flex items-center gap-1 animate-fade-in-up">
-                                        <i className="fas fa-exclamation-circle"></i> Retry Failed
-                                    </span>
-                                )}
-                                <button
-                                    type="button"
-                                    onClick={handleManualInventoryResync}
-                                    disabled={!isOnline || inventorySyncStatus?.isResyncing}
-                                    className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-blue-600 text-slate-200 hover:text-white border border-slate-600 hover:border-blue-500 font-bold text-[11px] flex items-center gap-1.5 transition active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed"
-                                    title={isOnline ? 'Force fresh server reconciliation across POs, Transfers, Vendors, Categories & Products' : 'Device is offline'}
-                                >
-                                    <i className={`fas fa-sync-alt text-[10px] ${inventorySyncStatus?.isResyncing ? 'fa-spin text-blue-300' : 'text-blue-400'}`}></i>
-                                    <span>{inventorySyncStatus?.isResyncing ? 'Syncing...' : 'Resync'}</span>
-                                </button>
-                            </div>
-                        </div>
-                    );
-                })()}
 
                 <Card className="p-2.5 md:p-4">
                     <div className="grid grid-cols-3 gap-2 md:gap-4">
