@@ -13,7 +13,7 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover, interactive-widget=overlays-content">
     <meta name="referrer" content="no-referrer">
     <title>POS Terminal — Fast Standalone Cashier</title>
 
@@ -1267,16 +1267,24 @@
     <style>
         html, body, #root {
             height: 100%;
-            height: 100dvh;
             width: 100%;
             margin: 0;
             padding: 0;
             overflow: hidden;
+            background-color: #0f172a;
+        }
+        /* Prevent Android Chrome Fullscreen black ::backdrop flash during soft keyboard / IME transitions */
+        html:fullscreen,
+        html:-webkit-full-screen,
+        html::backdrop,
+        html:fullscreen::backdrop,
+        html:-webkit-full-screen::backdrop {
+            background-color: #0f172a;
         }
         body {
             background-color: #0f172a;
             -webkit-font-smoothing: antialiased;
-            overscroll-behavior-y: none;
+            overscroll-behavior: none;
             -webkit-tap-highlight-color: transparent;
         }
         .no-scrollbar::-webkit-scrollbar { display: none; }
@@ -1305,7 +1313,14 @@
         /* ================================================================
            DAYLIGHT THEME OVERRIDES (Active for "Daylight" & Light "System")
            ================================================================ */
-        html[data-resolved-theme="daylight"] body {
+        html[data-resolved-theme="daylight"],
+        html[data-resolved-theme="daylight"] body,
+        html[data-resolved-theme="daylight"] #root,
+        html[data-resolved-theme="daylight"]:fullscreen,
+        html[data-resolved-theme="daylight"]:-webkit-full-screen,
+        html[data-resolved-theme="daylight"]::backdrop,
+        html[data-resolved-theme="daylight"]:fullscreen::backdrop,
+        html[data-resolved-theme="daylight"]:-webkit-full-screen::backdrop {
             background-color: #f1f5f9 !important;
             color: #0f172a !important;
         }
@@ -2117,6 +2132,7 @@
             window.SolarisPayWayVerifier?.stopSharedListeners?.();
             window.SolarisRenderBridge?.setShiftAuthorization?.(false);
             window.SolarisSmartProductEngine?.stop?.();
+            window.SolarisInvoiceEngine?.stopAll?.();
             await auth.signOut();
         } catch (e) {}
     };
@@ -2304,6 +2320,19 @@
     const BANK_AUTOSUM_REVIEW_ALLOWED_ROLES = ['Admin', 'Shop Manager', 'Shop Supervisor'];
     const canReviewBankAutoSumWithoutShift = (userProfile) =>
         BANK_AUTOSUM_REVIEW_ALLOWED_ROLES.includes(String(userProfile?.role || '').trim());
+
+    // Account Status Gate: Block "Disactive" / Inactive / Disabled / Suspended accounts from logging in
+    const DEACTIVATED_USER_STATUSES = new Set([
+        'disactive', 'deactive', 'deactivated', 'inactive', 'disabled', 'suspended', 'blocked', 'deleted'
+    ]);
+    const isUserAccountDeactivated = (userData) => {
+        if (!userData || typeof userData !== 'object') return false;
+        const rawStatus = String(userData.status ?? userData.accountStatus ?? '').trim().toLowerCase();
+        if (rawStatus && DEACTIVATED_USER_STATUSES.has(rawStatus)) return true;
+        if (userData.isActive === false || userData.active === false) return true;
+        if (userData.disabled === true || userData.isDisabled === true) return true;
+        return false;
+    };
 
     // Shift Ownership & Manager/Admin Override Helpers ("Your login session, your shift, your responsibility")
     const isAdminUser = (userProfile) =>
@@ -3519,9 +3548,13 @@
         _displayWindows: new Set(),
         _windowMsgBound: false,
         _khqrDisplayBus: null,
+        _broadcastSeq: 0,
         _lastSessionPayloadByShop: {},
         _lastCloudDisplayStatusByShop: {},
         _lastCloudPayloadHashByShop: {},
+        _lastCloudWriteMsByShop: {},
+        _cloudWriteTimersByShop: {},
+        _pendingCloudPayloadByShop: {},
 
         loadLocalAbaCache() {
             if (this._localCacheLoaded) return;
@@ -3635,7 +3668,7 @@
                     this._displayWindows.add(ev.source);
                     const cachedShops = JSON.parse(localStorage.getItem('solaris_cached_shops_list') || '[]');
                     if (Array.isArray(cachedShops) && cachedShops.length > 0) ev.source.postMessage({ type: 'POS_SHOPS_SYNC', shops: cachedShops }, '*');
-                    const targetShopId = msg.shopId;
+                    const targetShopId = msg.shopId || Object.keys(this._lastSessionPayloadByShop)[0] || '';
                     if (targetShopId && this._lastSessionPayloadByShop[targetShopId]) {
                         ev.source.postMessage({ type: 'POS_DISPLAY_SESSION', shopId: targetShopId, payload: { ...this._lastSessionPayloadByShop[targetShopId], sentAt: Date.now() } }, '*');
                     }
@@ -3643,8 +3676,35 @@
             });
         },
 
+        _ensureDisplayBus() {
+            if (this._khqrDisplayBus || typeof BroadcastChannel === 'undefined') return this._khqrDisplayBus;
+            try {
+                this._khqrDisplayBus = new BroadcastChannel('solaris_khqr_display_bus');
+                this._khqrDisplayBus.onmessage = (ev) => {
+                    if (ev?.data?.type === 'REQUEST_POS_SYNC') {
+                        try {
+                            const cachedShops = JSON.parse(localStorage.getItem('solaris_cached_shops_list') || '[]');
+                            if (Array.isArray(cachedShops) && cachedShops.length > 0) {
+                                this._khqrDisplayBus.postMessage({ type: 'POS_SHOPS_SYNC', shops: cachedShops });
+                            }
+                        } catch (e) {}
+                        const sid = ev.data.shopId || Object.keys(this._lastSessionPayloadByShop)[0] || '';
+                        if (sid && this._lastSessionPayloadByShop[sid]) {
+                            this._khqrDisplayBus.postMessage({
+                                type: 'POS_DISPLAY_SESSION',
+                                shopId: sid,
+                                payload: { ...this._lastSessionPayloadByShop[sid], sentAt: Date.now() }
+                            });
+                        }
+                    }
+                };
+            } catch (e) {}
+            return this._khqrDisplayBus;
+        },
+
         registerCustomerDisplayWindow(win, shopId = '') {
             this._ensureDisplayWindowListener();
+            this._ensureDisplayBus();
             if (!win || win.closed) return;
             this._displayWindows.add(win);
             const push = () => {
@@ -3660,6 +3720,18 @@
             push(); setTimeout(push, 350); setTimeout(push, 900);
         },
 
+        _flushCloudDisplayWrite(shopId) {
+            const payload = this._pendingCloudPayloadByShop[shopId];
+            if (!payload || this.isQuotaExceeded) return;
+            delete this._pendingCloudPayloadByShop[shopId];
+            if (this._cloudWriteTimersByShop[shopId]) {
+                clearTimeout(this._cloudWriteTimersByShop[shopId]);
+                delete this._cloudWriteTimersByShop[shopId];
+            }
+            this._lastCloudWriteMsByShop[shopId] = Date.now();
+            db.collection('system_settings').doc(`khqr_display_${shopId}`).set(payload, { merge: true }).catch(() => {});
+        },
+
         broadcastCustomerDisplaySession(shopId, sessionPayload = null) {
             if (!shopId || shopId === 'All') return;
             const bridge = window.SolarisRenderBridge;
@@ -3671,52 +3743,75 @@
             if (payloadCashierId !== String(authMeta.cashierId) || payloadShiftId !== String(authMeta.shiftId)) return;
 
             this._ensureDisplayWindowListener();
+            const bus = this._ensureDisplayBus();
             const nowTs = Date.now();
+            this._broadcastSeq += 1;
+            const status = sessionPayload?.status || 'IDLE';
+
+            // Explicitly clear stale payment/QR fields when transitioning to IDLE or CART so merge writes stay clean
+            const resetStaleFields = (status === 'IDLE' || status === 'CART') ? {
+                paidAt: null,
+                apv: null,
+                trxId: null,
+                payerDisplay: null,
+                amountDisplay: null,
+                verifiedAbaPayload: null,
+                ...(status === 'IDLE' ? { initiatedAt: null, expiresAt: null, checkoutStage: null } : {})
+            } : {};
+
             const fullPayload = !sessionPayload
-                ? { status: 'IDLE', shopId, cashierId: payloadCashierId, shiftId: payloadShiftId, updatedAt: nowTs, sentAt: nowTs }
-                : { ...sessionPayload, shopId, cashierId: payloadCashierId, shiftId: payloadShiftId, updatedAt: nowTs, sentAt: nowTs };
+                ? { status: 'IDLE', shopId, cashierId: payloadCashierId, shiftId: payloadShiftId, seq: this._broadcastSeq, updatedAt: nowTs, sentAt: nowTs, ...resetStaleFields }
+                : { ...resetStaleFields, ...sessionPayload, status, shopId, cashierId: payloadCashierId, shiftId: payloadShiftId, seq: this._broadcastSeq, updatedAt: nowTs, sentAt: nowTs };
             this._lastSessionPayloadByShop[shopId] = fullPayload;
 
-            // 1. 0ms Direct postMessage
+            // 1. 0ms Direct postMessage (popup/dual-screen window)
             for (const win of Array.from(this._displayWindows)) {
                 if (!win || win.closed) { this._displayWindows.delete(win); continue; }
                 try { win.postMessage({ type: 'POS_DISPLAY_SESSION', shopId, payload: fullPayload }, '*'); } catch (e) {}
             }
             // 2. 0ms Same-Origin BroadcastChannel
-            try {
-                if (typeof BroadcastChannel !== 'undefined') {
-                    if (!this._khqrDisplayBus) {
-                        this._khqrDisplayBus = new BroadcastChannel('solaris_khqr_display_bus');
-                        this._khqrDisplayBus.onmessage = (ev) => {
-                            if (ev?.data?.type === 'REQUEST_POS_SYNC') {
-                                const sid = ev.data.shopId;
-                                if (sid && this._lastSessionPayloadByShop[sid]) {
-                                    this._khqrDisplayBus.postMessage({ type: 'POS_DISPLAY_SESSION', shopId: sid, payload: { ...this._lastSessionPayloadByShop[sid], sentAt: Date.now() } });
-                                }
-                            }
-                        };
-                    }
-                    this._khqrDisplayBus.postMessage({ type: 'POS_DISPLAY_SESSION', shopId, payload: fullPayload });
-                }
-            } catch (e) {}
-            // 3. Deferred localStorage write
-            const persist = () => { try { localStorage.setItem(`solaris_khqr_display_session_${shopId}`, JSON.stringify(fullPayload)); } catch (e) {} };
-            if (typeof queueMicrotask === 'function') queueMicrotask(persist); else setTimeout(persist, 0);
+            if (bus) {
+                try { bus.postMessage({ type: 'POS_DISPLAY_SESSION', shopId, payload: fullPayload }); } catch (e) {}
+            }
+            // 3. Synchronous localStorage write (<0.2ms) for instant cross-tab storage event delivery
+            try { localStorage.setItem(`solaris_khqr_display_session_${shopId}`, JSON.stringify(fullPayload)); } catch (e) {}
 
-            // 4. Lightweight Cross-Device Firestore sync
+            // 4. Ultra-Slim Cross-Device Firestore Sync (Leading-edge 0ms + 75ms burst coalescer)
             if (this.isQuotaExceeded) return;
-            const status = fullPayload.status || 'IDLE';
             const prevStatus = this._lastCloudDisplayStatusByShop[shopId];
+            if (status === 'IDLE' && (!prevStatus || prevStatus === 'IDLE')) return;
+
             const cloudPayload = { ...fullPayload };
             delete cloudPayload.sentAt;
-            if (typeof cloudPayload.staticQrImage === 'string' && cloudPayload.staticQrImage.length > 2048) delete cloudPayload.staticQrImage;
-            const fp = { ...cloudPayload }; delete fp.updatedAt;
+            delete cloudPayload.loyaltyRule; // Customer Display already resolves branch loyalty locally
+            if (typeof cloudPayload.staticQrImage === 'string' && cloudPayload.staticQrImage.length > 2048) {
+                delete cloudPayload.staticQrImage;
+            }
+            // Strip heavy EMV string during IDLE/CART; keep it only for ACTIVE KHQR checkout
+            if (status !== 'ACTIVE') {
+                delete cloudPayload.baseEmvPayload;
+            }
+
+            const fp = { ...cloudPayload };
+            delete fp.updatedAt;
+            delete fp.seq;
             const hash = JSON.stringify(fp);
             if (this._lastCloudPayloadHashByShop[shopId] === hash) return;
-            if (status === 'IDLE' && (!prevStatus || prevStatus === 'IDLE')) return;
+
+            const isStatusTransition = status !== prevStatus;
             this._lastCloudDisplayStatusByShop[shopId] = status;
             this._lastCloudPayloadHashByShop[shopId] = hash;
-            db.collection('system_settings').doc(`khqr_display_${shopId}`).set(cloudPayload, { merge: true }).catch(() => {});
+            this._pendingCloudPayloadByShop[shopId] = cloudPayload;
+
+            const msSinceLastWrite = nowTs - (this._lastCloudWriteMsByShop[shopId] || 0);
+            // Status transitions (IDLE/CART/ACTIVE/PAID) & first-tap scans flush at 0ms; rapid barcode bursts coalesce at 75ms
+            if (isStatusTransition || msSinceLastWrite >= 80) {
+                this._flushCloudDisplayWrite(shopId);
+            } else if (!this._cloudWriteTimersByShop[shopId]) {
+                this._cloudWriteTimersByShop[shopId] = setTimeout(() => {
+                    this._flushCloudDisplayWrite(shopId);
+                }, 75);
+            }
         },
 
         doesMessageMatchOrder(parsedAba, order, shop) {
@@ -3865,6 +3960,8 @@
             }
         }
     };
+    window.SolarisPayWayVerifier._ensureDisplayWindowListener();
+    window.SolarisPayWayVerifier._ensureDisplayBus();
 
     window.SolarisInvoiceEngine = {
         _unsubs: new Map(),
@@ -3892,10 +3989,21 @@
             if (this._unsubs.has(k)) return this._unsubs.get(k);
             const unsub = db.collection('invoice_counters').doc(k).onSnapshot(doc => {
                 if (doc.exists && Number(doc.data()?.lastSeq) > 0) this.setLocalSeq(k, doc.data().lastSeq);
-            }, () => {});
-            const cleanup = () => { unsub(); this._unsubs.delete(k); };
+            }, (err) => {
+                window.SolarisSyncEngine?.reportListenerError?.('invoice_counters', err);
+            });
+            const cleanup = () => {
+                try { unsub(); } catch (e) {}
+                this._unsubs.delete(k);
+            };
             this._unsubs.set(k, cleanup);
             return cleanup;
+        },
+        stopAll() {
+            Array.from(this._unsubs.values()).forEach(fn => {
+                try { fn(); } catch (e) {}
+            });
+            this._unsubs.clear();
         },
         peekNextInvoiceNumber(shop) { return this.formatInvoiceNumber(shop, this.getLocalSeq(shop?.id) + 1); },
         allocateInvoiceNumber(shop) {
@@ -4061,6 +4169,7 @@
         _cacheLoadPromise: null,
         _cacheLoaded: false,
         _initPromise: null,
+        _bgInitTimer: null,
         _retryTimer: null,
         _retryAttempt: 0,
         _authTokenWarmed: false,
@@ -4125,6 +4234,10 @@
             this.clearAutoRetry();
             this._retryAttempt = 0;
             this._authTokenWarmed = false;
+            if (this._bgInitTimer) {
+                clearTimeout(this._bgInitTimer);
+                this._bgInitTimer = null;
+            }
             if (this.unsubDelta) {
                 try { this.unsubDelta(); } catch (e) {}
                 this.unsubDelta = null;
@@ -4216,7 +4329,9 @@
                         this._retryAttempt = 0;
                         this.setStatus('ready', { error: '', progressText: '' });
                         const bgDelay = window.__SOLARIS_LOW_RAM__ ? 1200 : 400;
-                        setTimeout(() => {
+                        if (this._bgInitTimer) clearTimeout(this._bgInitTimer);
+                        this._bgInitTimer = setTimeout(() => {
+                            this._bgInitTimer = null;
                             if (!this.isInitialized) return;
                             this.startDeltaListener(lastSyncMs || (Date.now() - 300000));
                             // Defer background server-first delta catch-up so low-RAM devices stay 100% responsive on first paint
@@ -6636,7 +6751,7 @@
     // ========================================================================
     // 6. FAST STANDALONE CASHIER LOGIN PAGE (MOBILE KEYBOARD-SAFE)
     // ========================================================================
-    const LoginPage = ({ checkingSession = false }) => {
+    const LoginPage = ({ checkingSession = false, externalError = '', onClearExternalError = null }) => {
         const [email, setEmail] = useState('');
         const [password, setPassword] = useState('');
         const [showPassword, setShowPassword] = useState(false);
@@ -6719,15 +6834,33 @@
             e.preventDefault();
             if (!email || !password) { setError('Please enter email and password.'); return; }
             setLoading(true); setError('');
+            if (typeof onClearExternalError === 'function') onClearExternalError();
             if (window.innerWidth >= 768) window.SolarisPWAManager?.enterKioskFullscreen();
             try {
-                await auth.signInWithEmailAndPassword(email.trim(), password);
+                const cred = await auth.signInWithEmailAndPassword(email.trim(), password);
+                const fbUser = cred?.user;
+                if (fbUser) {
+                    let userSnap = null;
+                    try {
+                        userSnap = await db.collection('users').doc(fbUser.uid).get({ source: 'server' });
+                    } catch (fetchErr) {
+                        userSnap = await db.collection('users').doc(fbUser.uid).get();
+                    }
+                    const userData = userSnap?.exists ? (userSnap.data() || {}) : null;
+                    if (isUserAccountDeactivated(userData)) {
+                        await window.safeSignOut();
+                        setError('Access denied: Your account status is Disactive. Please contact your administrator.');
+                        setLoading(false);
+                        return;
+                    }
+                }
             } catch (err) {
                 setError('Invalid email or password. Please try again.');
                 setLoading(false);
             }
         };
 
+        const displayError = error || externalError;
         const isCompactLayout = viewportState.keyboardOpen || !!focusedField;
 
         return (
@@ -6790,7 +6923,7 @@
                     </div>
 
                     <form onSubmit={handleLogin} className={isCompactLayout ? 'space-y-3' : 'space-y-4'}>
-                        {error && <div className="bg-red-500/15 border border-red-500/40 text-red-300 text-xs p-3 rounded-xl">{error}</div>}
+                        {displayError && <div className="bg-red-500/15 border border-red-500/40 text-red-300 text-xs p-3 rounded-xl">{displayError}</div>}
                         <div ref={emailFieldRef} className="scroll-mt-4 scroll-mb-24">
                             <label className="block text-xs font-bold text-slate-400 uppercase mb-1.5">Cashier Email</label>
                             <input
@@ -6801,7 +6934,7 @@
                                 inputMode="email"
                                 enterKeyHint="next"
                                 value={email}
-                                onChange={e => setEmail(e.target.value)}
+                                onChange={e => { setEmail(e.target.value); if (externalError && onClearExternalError) onClearExternalError(); }}
                                 onFocus={() => setFocusedField('email')}
                                 onBlur={() => setTimeout(() => {
                                     if (document.activeElement !== emailInputRef.current && document.activeElement !== passwordInputRef.current) {
@@ -6879,7 +7012,49 @@
     // ========================================================================
     // 7. STANDALONE POS HEADER BAR
     // ========================================================================
-    const POSHeader = ({ userProfile, activeShop, activeShift, otherOpenShifts = [], onOpenSyncModal, onOpenInstallModal, onOpenShiftModal, onOpenHistoryModal, onOpenDailyReportModal, onOpenBankAutoSumModal, onOpenKhqrSimulatorModal, skipReceiptModal = true, onToggleSkipReceipt }) => {
+    const HEADER_WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+
+    const HeaderLiveClock = memo(() => {
+        const formatNow = () => {
+            const now = new Date();
+            const pad = (n) => String(n).padStart(2, '0');
+            const dayName = HEADER_WEEKDAYS[now.getDay()];
+            const dateStr = `${dayName} - ${pad(now.getDate())}-${pad(now.getMonth() + 1)}-${now.getFullYear()}`;
+            const rawHours = now.getHours();
+            const ampm = rawHours >= 12 ? 'PM' : 'AM';
+            const h12 = rawHours % 12 || 12;
+            const timeStr = `${pad(h12)}:${pad(now.getMinutes())}:${pad(now.getSeconds())} ${ampm}`;
+            return { dateStr, timeStr };
+        };
+
+        const [clock, setClock] = useState(formatNow);
+
+        useEffect(() => {
+            const timer = setInterval(() => {
+                setClock(formatNow());
+            }, 1000);
+            return () => clearInterval(timer);
+        }, []);
+
+        return (
+            <div
+                className="h-9 sm:h-10 px-2 sm:px-2.5 rounded-xl bg-slate-800 border border-slate-700 grid grid-rows-2 items-center shrink-0 select-none"
+                title={`${clock.dateStr} • ${clock.timeStr}`}
+                aria-label={`${clock.dateStr} ${clock.timeStr}`}
+            >
+                <div className="flex items-center gap-1.5 text-[10px] sm:text-[11px] font-bold text-slate-300 leading-none whitespace-nowrap">
+                    <i className="far fa-calendar-alt text-sky-400 text-[9px] sm:text-[10px] w-3 text-center shrink-0"></i>
+                    <span className="font-mono">{clock.dateStr}</span>
+                </div>
+                <div className="flex items-center gap-1.5 text-[10.5px] sm:text-xs font-mono font-black text-emerald-400 leading-none whitespace-nowrap">
+                    <i className="far fa-clock text-emerald-400 text-[9px] sm:text-[10px] w-3 text-center shrink-0"></i>
+                    <span className="tabular-nums">{clock.timeStr}</span>
+                </div>
+            </div>
+        );
+    });
+
+    const POSHeader = ({ userProfile, activeShop, activeShift, otherOpenShifts = [], onOpenSyncModal, onOpenInstallModal, onOpenShiftModal, onOpenHistoryModal, onOpenDailyReportModal, onOpenBankAutoSumModal, onOpenKhqrSimulatorModal }) => {
         const { systemConfig, products } = useData();
         const [syncState, setSyncState] = useState(() => window.SolarisSyncEngine?.getState() || { isOnline: true, isSyncing: false, pendingWrites: 0, queuedRetries: 0, lastCloudSyncMs: 0 });
         const [isFs, setIsFs] = useState(() => !!(document.fullscreenElement || document.webkitFullscreenElement));
@@ -7093,9 +7268,10 @@
                         );
                     })()}
                 </div>
+                {/* Right: 2-Stack Live Date & Time + Install App Pill + User Login Profile Dropdown */}
+                <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+                    <HeaderLiveClock />
 
-                {/* Right: Install App Pill (when prompt available) + User Login Profile Dropdown */}
-                <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
                     {!pwaState.isInstalled && pwaState.canInstallPrompt && (
                         <button
                             type="button"
@@ -8866,14 +9042,14 @@
                                                         </td>
                                                         <td className="px-3 py-3 text-right font-semibold whitespace-nowrap text-xs">
                                                             {discountAmt > 0 ? (
-                                                                <span className="text-rose-400">-៛{new Intl.NumberFormat('en-US').format(discountAmt)}</span>
+                                                                <span className="text-rose-400">-៛{khrFormatter.format(discountAmt)}</span>
                                                             ) : (
                                                                 <span className="text-slate-500">៛0</span>
                                                             )}
                                                         </td>
                                                         <td className="px-3 py-3 text-right font-bold text-emerald-400 whitespace-nowrap">
                                                             <div className={sale.status === 'void' ? 'line-through text-rose-400' : ''}>
-                                                                ៛{new Intl.NumberFormat('en-US').format(sale.grandTotal)}
+                                                                ៛{khrFormatter.format(sale.grandTotal)}
                                                             </div>
                                                             {hasPartialVoid && Number(sale.partialVoidAmount) > 0 && (
                                                                 <div className="text-[10px] font-mono text-amber-400">
@@ -8979,7 +9155,7 @@
                                                                                     <strong className="text-white">{item.quantity}x</strong> {item.name} <span className="text-slate-500 font-mono">({item.code})</span>
                                                                                 </span>
                                                                                 <div className="flex items-center gap-3 shrink-0">
-                                                                                    <span className="font-mono font-bold text-emerald-400">៛{new Intl.NumberFormat('en-US').format(item.price * item.quantity)}</span>
+                                                                                    <span className="font-mono font-bold text-emerald-400">៛{khrFormatter.format(item.price * item.quantity)}</span>
                                                                                     {sale.status !== 'void' && (
                                                                                         <button
                                                                                             type="button"
@@ -9214,7 +9390,7 @@
                         <div className="space-y-4">
                             <div className="bg-slate-900 p-5 rounded-xl border border-slate-700 text-center">
                                 <p className="text-xs font-bold uppercase tracking-wider text-slate-400">Today's Net Sales</p>
-                                <h3 className="text-3xl font-black text-emerald-400 mt-1">៛{new Intl.NumberFormat('en-US').format(stats.totalRevenue)}</h3>
+                                <h3 className="text-3xl font-black text-emerald-400 mt-1">៛{khrFormatter.format(stats.totalRevenue)}</h3>
                                 <p className="text-xs text-slate-400 mt-1">
                                     {stats.totalTransactions} Paid Transactions
                                     {stats.splitCount > 0 ? ` (${stats.splitCount} Split)` : ''} • {stats.voidCount} Voided
@@ -9421,14 +9597,20 @@
                     .onSnapshot(snap => {
                         openDocs = snap.docs.map(d => ({ id: d.id, ...d.data() }));
                         flushMerged();
-                    }, () => setLoading(false));
+                    }, (err) => {
+                        window.SolarisSyncEngine?.reportListenerError?.('shift-report-open', err);
+                        setLoading(false);
+                    });
 
                 const unsubToday = db.collection('shifts')
                     .where('startTime', '>=', startOfDay)
                     .onSnapshot(snap => {
                         todayDocs = snap.docs.map(d => ({ id: d.id, ...d.data() }));
                         flushMerged();
-                    }, () => setLoading(false));
+                    }, (err) => {
+                        window.SolarisSyncEngine?.reportListenerError?.('shift-report-today', err);
+                        setLoading(false);
+                    });
 
                 return () => {
                     unsubOpen();
@@ -9442,7 +9624,8 @@
                     const docs = snap.docs.map(d => ({ id: d.id, ...d.data() }));
                     setShiftsList(mergeShiftSources(docs));
                     setLoading(false);
-                }, () => {
+                }, (err) => {
+                    window.SolarisSyncEngine?.reportListenerError?.('shift-report-shop', err);
                     setLoading(false);
                 });
 
@@ -10259,15 +10442,17 @@
         const [cloudShiftSales, setCloudShiftSales] = useState(null);
         useEffect(() => {
             if (!activeCloseShift?.id) return;
+            let active = true;
             if (!window.SolarisPayWayVerifier?.isQuotaExceeded) {
                 db.collection('sales').where('shiftId', '==', activeCloseShift.id).get()
                     .then(snap => {
-                        if (!snap.empty) {
+                        if (active && !snap.empty) {
                             setCloudShiftSales(snap.docs.map(doc => ({ id: doc.id, ...doc.data() })));
                         }
                     })
                     .catch(() => {});
             }
+            return () => { active = false; };
         }, [activeCloseShift?.id, todaySales]);
 
         const shiftSalesStats = useMemo(() => {
@@ -13300,6 +13485,9 @@
                 // Unlock speaker & reusable <audio> during the cashier's tap so async PayWay auto-verify speaks reliably
                 window.SolarisVoiceAnnouncer?.unlockAudio?.();
             }
+            if (nextMethod === 'KHQR' && netTotal > 0) {
+                startFreshKhqrTimerWindow(`KHQR_${Math.round(Number(netTotal) || 0)}`, validDurationSec);
+            }
             if (nextMethod === 'Split') {
                 setAutoExact(false);
                 if (totalTendered >= netTotal) {
@@ -13470,8 +13658,8 @@
             setRemainingValidSec(120);
         };
 
-        // Register KHQR Intent & Broadcast to Customer-Facing Display (Strictly Shift Owner Only)
-        useEffect(() => {
+        // Register KHQR Intent & Broadcast to Customer-Facing Display (0ms Pre-Paint, Strictly Shift Owner Only)
+        React.useLayoutEffect(() => {
             if (!effectiveShop?.id || !window.SolarisPayWayVerifier) return;
             if (!hasOwnOpenShift) {
                 window.SolarisPayWayVerifier.unregisterKhqrIntent(billRef);
@@ -13907,7 +14095,9 @@
                         handleMatchRef.current(d.verifiedAbaPayload, true);
                     }
                 }
-            }, () => {});
+            }, (err) => {
+                window.SolarisSyncEngine?.reportListenerError?.('khqr-display-sync', err);
+            });
             return () => unsubDisplay();
         }, [hasOwnOpenShift, isKhqrTimerReady, isKhqrTimerExpired, khqrInitiatedAt, khqrExpiresAt, effectiveShop?.id, activeShift?.id, activeShift?.status, activeShift?.cashierId, userProfile?.uid, billRef]);
 
@@ -14003,7 +14193,7 @@
                         {(totalDiscount > 0 || voidCreditApplied > 0) && (
                             <div className="text-xs text-slate-400 flex items-center justify-center gap-2 flex-wrap">
                                 {totalDiscount > 0 && (
-                                    <span className="line-through">Subtotal: ៛{new Intl.NumberFormat('en-US').format(effectiveGrossTotal)}</span>
+                                    <span className="line-through">Subtotal: ៛{khrFormatter.format(effectiveGrossTotal)}</span>
                                 )}
                                 {voidCreditApplied > 0 && (
                                     <span className="text-sky-300 font-bold">
@@ -14012,8 +14202,8 @@
                                 )}
                             </div>
                         )}
-                        <div className="text-2xl sm:text-3xl md:text-4xl font-bold text-white">៛{new Intl.NumberFormat('en-US').format(netTotal)}</div>
-                        <div className="text-xs text-slate-400 mt-0.5">≈ ${new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(netTotal / validRate)}</div>
+                        <div className="text-2xl sm:text-3xl md:text-4xl font-bold text-white">៛{khrFormatter.format(netTotal)}</div>
+                        <div className="text-xs text-slate-400 mt-0.5">≈ {usdFormatter.format(netTotal / validRate)}</div>
                     </div>
 
                     <div className="p-3.5 sm:p-4 space-y-3 overflow-y-auto flex-1 flex flex-col">
@@ -14179,7 +14369,7 @@
                                         )}
                                     </span>
                                     <span className="text-slate-400">
-                                        Active: <strong className="text-orange-300">{new Intl.NumberFormat('en-US').format(availablePoints)} Pts</strong>
+                                        Active: <strong className="text-orange-300">{khrFormatter.format(availablePoints)} Pts</strong>
                                     </span>
                                 </div>
 
@@ -14280,7 +14470,7 @@
                                 <div className="flex items-center justify-between text-[11px] pt-1 border-t border-slate-800 text-slate-400">
                                     <span>Earn on ៛{khrFormatter.format(netTotal)}: <strong className="text-emerald-400">+{previewPointsEarned} Pts</strong></span>
                                     {effectivePointsUsed > 0 && <span>Used: <strong className="text-rose-400">-{effectivePointsUsed} Pts</strong></span>}
-                                    <span>New Balance: <strong className="text-amber-300">{new Intl.NumberFormat('en-US').format(previewEndingPoints)} Pts</strong></span>
+                                    <span>New Balance: <strong className="text-amber-300">{khrFormatter.format(previewEndingPoints)} Pts</strong></span>
                                 </div>
                             </div>
                         )}
@@ -15434,6 +15624,7 @@
         const [modalMsg, setModalMsg] = useState({ show: false, title: '', message: '', isError: false });
         const [scanFeedback, setScanFeedback] = useState(null);
         const scanFeedbackTimerRef = useRef(null);
+        const paidDisplayHoldUntilRef = useRef(0);
         const [todaySales, setTodaySales] = useState([]);
         const [todaySalesLoading, setTodaySalesLoading] = useState(false);
         const [refreshingProfile, setRefreshingProfile] = useState(false);
@@ -15443,6 +15634,7 @@
         const scannerBufferRef = useRef('');
         const isVirtualKeyboardEnabledRef = useRef(Boolean(isVirtualKeyboardEnabled));
         const isTogglingKeyboardRef = useRef(false);
+        const toggleGuardTimerRef = useRef(null);
         const refocusTimerRef = useRef(null);
         const canViewDailySalesSummary = canAccessDailySalesSummary(userProfile);
         const canReviewBankAutoSum = canReviewBankAutoSumWithoutShift(userProfile);
@@ -15488,22 +15680,13 @@
             showQuickGroupModal ||
             showSyncModal
         );
-
-        // Guard Bank AutoSum opening for Staff who do not own an active shift (Admin / Shop Manager / Shop Supervisor can review anytime)
-        useEffect(() => {
-            if (showBankAutoSumModal && !canOpenBankAutoSum) {
-                setShowBankAutoSumModal(false);
-                setModalMsg({
-                    show: true,
-                    title: 'Shift Required',
-                    message: 'Please open your own shift first before viewing Bank AutoSum.',
-                    isError: true
-                });
-            }
-        }, [showBankAutoSumModal, canOpenBankAutoSum, setShowBankAutoSumModal]);
-
         const isAnyModalOpenRef = useRef(isAnyModalOpen);
-        isAnyModalOpenRef.current = isAnyModalOpen;
+        useEffect(() => {
+            isAnyModalOpenRef.current = isAnyModalOpen;
+            if (isAnyModalOpen && isVirtualKeyboardEnabledRef.current) {
+                syncVirtualKeyboardState(false);
+            }
+        }, [isAnyModalOpen, syncVirtualKeyboardState]);
 
         const cancelPendingRefocus = useCallback(() => {
             if (refocusTimerRef.current) {
@@ -15512,43 +15695,32 @@
             }
         }, []);
 
-        const refocusSearchInput = useCallback((force = false) => {
-            if (isTogglingKeyboardRef.current) return;
+        const refocusSearchInput = useCallback((immediate = false) => {
             cancelPendingRefocus();
-            // Never auto-focus the search input when On-Screen Keyboard is OFF;
-            // hardware barcode scans are captured globally without opening the soft keyboard.
-            if (!isVirtualKeyboardEnabledRef.current) {
+            // In Barcode Scanner mode (virtual keyboard OFF), do NOT focus searchInputRef so Android/iOS soft keyboard never pops up
+            if (!isVirtualKeyboardEnabledRef.current || isAnyModalOpenRef.current) {
                 const el = searchInputRef.current;
-                if (el && document.activeElement === el) {
+                if (el && document.activeElement === el && !isVirtualKeyboardEnabledRef.current) {
                     el.blur();
                 }
                 return;
             }
-            if (!force && isAnyModalOpenRef.current) return;
-            refocusTimerRef.current = setTimeout(() => {
+            const doFocus = () => {
                 refocusTimerRef.current = null;
-                if (isTogglingKeyboardRef.current || !isVirtualKeyboardEnabledRef.current) return;
-                if (!force && isAnyModalOpenRef.current) return;
+                if (!isVirtualKeyboardEnabledRef.current || isAnyModalOpenRef.current) return;
                 const el = searchInputRef.current;
-                if (!el) return;
-                const activeEl = document.activeElement;
-                const isTypingElsewhere = activeEl &&
-                    activeEl !== document.body &&
-                    activeEl !== el &&
-                    ['INPUT', 'TEXTAREA', 'SELECT'].includes(activeEl.tagName);
-                if (!isTypingElsewhere || force) {
-                    if (activeEl !== el) {
-                        try {
-                            el.focus({ preventScroll: true });
-                        } catch (e) {
-                            el.focus();
-                        }
-                    }
+                if (el) {
+                    try { el.focus({ preventScroll: true }); } catch (err) { el.focus(); }
                 }
-            }, 40);
+            };
+            if (immediate) {
+                doFocus();
+            } else {
+                refocusTimerRef.current = setTimeout(doFocus, 40);
+            }
         }, [cancelPendingRefocus]);
 
-        // Strict 1-click ON / 1-click OFF toggle for On-Screen Keyboard
+        // Strict 1-click ON / 1-click OFF toggle for On-Screen Keyboard (Android Fullscreen flash-free)
         const handleToggleVirtualKeyboard = useCallback((e) => {
             if (e) {
                 e.preventDefault();
@@ -15556,23 +15728,23 @@
             }
             cancelPendingRefocus();
             isTogglingKeyboardRef.current = true;
+            if (toggleGuardTimerRef.current) {
+                clearTimeout(toggleGuardTimerRef.current);
+            }
 
             const nextEnabled = !isVirtualKeyboardEnabledRef.current;
             isVirtualKeyboardEnabledRef.current = nextEnabled;
-            setIsVirtualKeyboardEnabled(nextEnabled);
 
             const el = searchInputRef.current;
             if (el) {
-                el.readOnly = !nextEnabled;
-                const nextMode = nextEnabled ? 'text' : 'none';
-                el.inputMode = nextMode;
-                el.setAttribute('inputmode', nextMode);
-
                 if (nextEnabled) {
+                    el.readOnly = false;
+                    el.inputMode = 'text';
+                    el.setAttribute('inputmode', 'text');
                     if (activeMobileTab !== 'products') {
                         setActiveMobileTab('products');
                     }
-                    // Synchronously focus editable input within the tap gesture to open soft keyboard
+                    // Synchronously focus editable input within the tap gesture to open soft keyboard smoothly
                     try {
                         el.focus({ preventScroll: true });
                     } catch (err) {
@@ -15583,17 +15755,32 @@
                         el.setSelectionRange(len, len);
                     } catch (err) {}
                 } else {
-                    // Dismiss on-screen keyboard cleanly; global barcode scanner stays active without input focus
-                    el.blur();
+                    // Lock input to scanner mode and dismiss Android IME cleanly without triggering extra blur re-renders
+                    el.inputMode = 'none';
+                    el.setAttribute('inputmode', 'none');
+                    el.readOnly = true;
+                    if (document.activeElement === el) {
+                        el.blur();
+                    }
                 }
             }
 
-            requestAnimationFrame(() => {
+            setIsVirtualKeyboardEnabled(nextEnabled);
+
+            // Keep guard active across Android's ~200ms IME slide animation so onBlur never fires a duplicate state update
+            toggleGuardTimerRef.current = setTimeout(() => {
+                toggleGuardTimerRef.current = null;
                 isTogglingKeyboardRef.current = false;
-            });
+            }, 240);
         }, [cancelPendingRefocus, setIsVirtualKeyboardEnabled, activeMobileTab]);
 
-        useEffect(() => () => cancelPendingRefocus(), [cancelPendingRefocus]);
+        useEffect(() => () => {
+            cancelPendingRefocus();
+            if (toggleGuardTimerRef.current) {
+                clearTimeout(toggleGuardTimerRef.current);
+                toggleGuardTimerRef.current = null;
+            }
+        }, [cancelPendingRefocus]);
 
         const availableShops = useMemo(
             () => getUserAccessibleShops(shops, userProfile),
@@ -15976,27 +16163,40 @@
         React.useLayoutEffect(() => {
             if (!hasOwnOpenShift || !activeShop?.id || showPaymentModal || completedReceipt || thankYouModalData || showKhqrSimulatorModal) return;
             if (cart.length === 0) {
-                window.SolarisPayWayVerifier.broadcastCustomerDisplaySession(activeShop.id, {
-                    status: 'IDLE',
-                    shopId: activeShop.id,
-                    cashierId: userProfile.uid,
-                    shiftId: activeShift.id,
-                    shopName: activeShop.brandingName || activeShop.name || systemConfig?.appName || 'POS Terminal',
-                    exchangeRate,
-                    items: [],
-                    itemCount: 0,
-                    subtotalKhr: 0,
-                    discountKhr: 0,
-                    rewardProductClaimed: null,
-                    amountKhr: 0,
-                    amountUsd: 0,
-                    customerName: null,
-                    customerPoints: 0,
-                    estimatedPointsEarned: 0,
-                    loyaltyRule: activeLoyaltyRule,
-                    invoiceNo: ''
-                });
+                const sendIdle = () => {
+                    window.SolarisPayWayVerifier.broadcastCustomerDisplaySession(activeShop.id, {
+                        status: 'IDLE',
+                        shopId: activeShop.id,
+                        cashierId: userProfile.uid,
+                        shiftId: activeShift.id,
+                        shopName: activeShop.brandingName || activeShop.name || systemConfig?.appName || 'POS Terminal',
+                        exchangeRate,
+                        items: [],
+                        itemCount: 0,
+                        subtotalKhr: 0,
+                        discountKhr: 0,
+                        rewardProductClaimed: null,
+                        amountKhr: 0,
+                        amountUsd: 0,
+                        customerName: null,
+                        customerPoints: 0,
+                        estimatedPointsEarned: 0,
+                        invoiceNo: ''
+                    });
+                };
+
+                // Preserve the Customer Display PAID Thank You screen & voice announcement after checkout
+                const holdRemainingMs = paidDisplayHoldUntilRef.current - Date.now();
+                if (holdRemainingMs > 150) {
+                    const holdTimer = setTimeout(() => {
+                        paidDisplayHoldUntilRef.current = 0;
+                        sendIdle();
+                    }, holdRemainingMs);
+                    return () => clearTimeout(holdTimer);
+                }
+                sendIdle();
             } else {
+                paidDisplayHoldUntilRef.current = 0;
                 const sanitizedItems = cart.map(item => ({
                     productId: item.productId,
                     code: item.code || '',
@@ -16027,7 +16227,6 @@
                     customerPhone: selectedCustomerObj ? selectedCustomerObj.phone : null,
                     customerPoints: selectedCustomerObj ? customerLoyaltyStatus.effectivePoints : 0,
                     estimatedPointsEarned: estimatedPoints,
-                    loyaltyRule: activeLoyaltyRule,
                     invoiceNo: ''
                 });
             }
@@ -16037,7 +16236,7 @@
             showPaymentModal, completedReceipt, thankYouModalData, showKhqrSimulatorModal,
             cart, cartItemCount, cartTotal, exchangeRate,
             currentDeviceId, currentDevice?.name, userProfile?.name,
-            selectedCustomerObj, customerLoyaltyStatus.effectivePoints, estimatedPoints, activeLoyaltyRule
+            selectedCustomerObj, customerLoyaltyStatus.effectivePoints, estimatedPoints
         ]);
 
         // Audited Cart Log (Syncs Delete Item, Clear Cart & Delete Recall to Sale Report -> Cleared Carts Log)
@@ -16509,6 +16708,7 @@
                 if (isAbaVerified && verifiedAba.trxId) {
                     window.SolarisPayWayVerifier.claimAbaPaymentForSale(verifiedAba.trxId, saleRef.id, receiptNo);
                 }
+                paidDisplayHoldUntilRef.current = Date.now() + 5000;
                 window.SolarisPayWayVerifier.broadcastCustomerDisplaySession(activeShop.id, {
                     status: 'PAID',
                     cashierId: userProfile.uid,
@@ -16787,7 +16987,6 @@
                     }}
                     group={editingQuickGroup}
                     products={products}
-                    vendors={vendors}
                     activeShopId={activeShop?.id || ''}
                     onSave={handleSaveQuickGroup}
                     onDelete={handleDeleteQuickGroup}
@@ -16844,7 +17043,6 @@
                 {editingCartItem && (
                     <LineItemEditModal
                         item={editingCartItem}
-                        userProfile={userProfile}
                         shop={activeShop}
                         availableStock={getAvailableStock(editingCartItem.productId)}
                         manageStock={activeShop?.manageStock !== false}
@@ -17005,7 +17203,7 @@
                                         }, 50);
                                     }}
                                     placeholder={isVirtualKeyboardEnabled ? 'Type product name, code, or barcode...' : 'Ready for Barcode Scan (tap Keyboard button to type)...'}
-                                    className={`w-full h-10 bg-slate-900 text-white pl-9 pr-9 rounded-xl border outline-none text-xs sm:text-sm font-medium transition ${
+                                    className={`w-full h-10 bg-slate-900 text-white pl-9 pr-9 rounded-xl border outline-none text-xs sm:text-sm font-medium ${
                                         isVirtualKeyboardEnabled
                                             ? 'border-blue-500 ring-1 ring-blue-500/40'
                                             : 'border-slate-700 cursor-default'
@@ -17704,7 +17902,7 @@
                 </div>
 
                 {/* MOBILE STICKY FOOTER BAR (Catalog • Cart Ticket • Direct Checkout / Open My Shift) */}
-                <div className="md:hidden shrink-0 bg-slate-900/95 backdrop-blur-md border-t border-slate-700/90 px-2.5 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] shadow-[0_-8px_24px_rgba(0,0,0,0.45)] z-30">
+                <div className="md:hidden shrink-0 bg-slate-900 border-t border-slate-700/90 px-2.5 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] shadow-[0_-8px_24px_rgba(0,0,0,0.45)] z-30">
                     <div className="grid grid-cols-12 gap-1.5 items-center">
                         {/* 1. Catalog Tab */}
                         <button
@@ -17779,13 +17977,15 @@
     // 11. ROOT STANDALONE POS APP
     // ========================================================================
     function POSApp() {
+        const [authBlockError, setAuthBlockError] = useState('');
+
         // 0ms Instant Login / Cached Profile Boot: render cached UI at 0ms while gating Firestore listeners on authUid
         const [authState, setAuthState] = useState(() => {
             const currentUid = auth?.currentUser?.uid || null;
             try {
                 const cached = JSON.parse(localStorage.getItem('solaris_pos_standalone_profile_v1') || 'null');
                 if (cached && cached.uid) {
-                    if (currentUid && cached.uid !== currentUid) {
+                    if (isUserAccountDeactivated(cached) || (currentUid && cached.uid !== currentUid)) {
                         localStorage.removeItem('solaris_pos_standalone_profile_v1');
                     } else {
                         return {
@@ -17827,10 +18027,10 @@
                     permissions: ['pos-terminal']
                 };
 
-                // Clear stale cached profile & shift keys immediately if switching to a different account
+                // Clear stale cached profile & shift keys immediately if switching to a different account or cached profile is Disactive
                 try {
                     const cached = JSON.parse(localStorage.getItem('solaris_pos_standalone_profile_v1') || 'null');
-                    if (cached && cached.uid && cached.uid !== fbUser.uid) {
+                    if (cached && cached.uid && (cached.uid !== fbUser.uid || isUserAccountDeactivated(cached))) {
                         localStorage.removeItem('solaris_pos_standalone_profile_v1');
                         for (let i = localStorage.length - 1; i >= 0; i--) {
                             const k = localStorage.key(i);
@@ -17841,19 +18041,37 @@
                     }
                 } catch (e) {}
 
-                // Immediately mark authUid ready; preserve matching cached profile or wait for /users/{uid} hydration
+                // Keep user on LoginPage until /users/{uid} confirms the account is NOT Disactive (prevents unauthorized flash)
                 setAuthState(prev => {
-                    const hasMatchingProfile = Boolean(prev.userProfile && prev.userProfile.uid === fbUser.uid);
+                    const hasMatchingActiveProfile = Boolean(
+                        prev.userProfile &&
+                        prev.userProfile.uid === fbUser.uid &&
+                        !isUserAccountDeactivated(prev.userProfile)
+                    );
+                    if (hasMatchingActiveProfile) {
+                        return {
+                            checkingSession: false,
+                            authUid: fbUser.uid,
+                            userProfile: prev.userProfile,
+                            profileReady: true
+                        };
+                    }
                     return {
-                        checkingSession: false,
-                        authUid: fbUser.uid,
-                        userProfile: hasMatchingProfile ? prev.userProfile : fallbackProfile,
-                        profileReady: hasMatchingProfile
+                        checkingSession: true,
+                        authUid: null,
+                        userProfile: null,
+                        profileReady: false
                     };
                 });
 
                 unsubUserDoc = db.collection('users').doc(fbUser.uid).onSnapshot((doc) => {
                     const data = doc.exists ? (doc.data() || {}) : {};
+                    if (doc.exists && isUserAccountDeactivated(data)) {
+                        setAuthBlockError('Access denied: Your account status is Disactive. Please contact your administrator.');
+                        setAuthState({ checkingSession: false, authUid: null, userProfile: null, profileReady: false });
+                        window.safeSignOut();
+                        return;
+                    }
                     const resolvedPhoto =
                         data.photoURL ||
                         data.photoUrl ||
@@ -17875,11 +18093,12 @@
                             photoURL: resolvedPhoto
                         }
                         : fallbackProfile;
+                    setAuthBlockError('');
                     try { localStorage.setItem('solaris_pos_standalone_profile_v1', JSON.stringify(profile)); } catch (e) {}
                     setAuthState({ checkingSession: false, authUid: fbUser.uid, userProfile: profile, profileReady: true });
                 }, (err) => {
                     window.SolarisSyncEngine?.reportListenerError?.('userProfile', err);
-                    setAuthState(prev => (prev.userProfile && prev.userProfile.uid === fbUser.uid)
+                    setAuthState(prev => (prev.userProfile && prev.userProfile.uid === fbUser.uid && !isUserAccountDeactivated(prev.userProfile))
                         ? { ...prev, checkingSession: false, authUid: fbUser.uid, profileReady: true }
                         : { checkingSession: false, authUid: fbUser.uid, userProfile: fallbackProfile, profileReady: true }
                     );
@@ -17918,6 +18137,12 @@
                 };
                 if (docSnap?.exists) {
                     const data = docSnap.data() || {};
+                    if (isUserAccountDeactivated(data)) {
+                        setAuthBlockError('Access denied: Your account status is Disactive. Please contact your administrator.');
+                        setAuthState({ checkingSession: false, authUid: null, userProfile: null, profileReady: false });
+                        await window.safeSignOut();
+                        return { ok: false, deactivated: true, error: 'Account is Disactive' };
+                    }
                     const resolvedPhoto =
                         data.photoURL ||
                         data.photoUrl ||
@@ -17951,7 +18176,15 @@
             });
         }, [authState.authUid]);
 
-        if (!authState.userProfile) return <LoginPage checkingSession={authState.checkingSession} />;
+        if (!authState.userProfile) {
+            return (
+                <LoginPage
+                    checkingSession={authState.checkingSession}
+                    externalError={authBlockError}
+                    onClearExternalError={() => setAuthBlockError('')}
+                />
+            );
+        }
 
         return (
             <DataProvider key={authState.userProfile.uid} authUid={authState.authUid}>
@@ -17977,16 +18210,9 @@
         const [showDailyReportModal, setShowDailyReportModal] = useState(false);
         const [showBankAutoSumModal, setShowBankAutoSumModal] = useState(false);
         const [showKhqrSimulatorModal, setShowKhqrSimulatorModal] = useState(false);
-        const [skipReceiptModal, setSkipReceiptModal] = useState(() => {
+        const [skipReceiptModal] = useState(() => {
             try { return localStorage.getItem('solaris_pos_skip_receipt_v1') !== 'false'; } catch (e) { return true; }
         });
-        const handleToggleSkipReceipt = useCallback(() => {
-            setSkipReceiptModal(prev => {
-                const next = !prev;
-                try { localStorage.setItem('solaris_pos_skip_receipt_v1', String(next)); } catch (e) {}
-                return next;
-            });
-        }, []);
 
         const handleOpenLiveSync = useCallback(() => {
             setShowSyncModal(true);
@@ -18209,7 +18435,7 @@
         }, []);
 
         return (
-            <div className="fixed inset-0 h-[100dvh] w-full bg-slate-950 flex flex-col overflow-hidden pt-[env(safe-area-inset-top)]">
+            <div className="fixed inset-0 h-full w-full bg-slate-950 flex flex-col overflow-hidden pt-[env(safe-area-inset-top)]">
                 <InstallAppModal show={showInstallModal} onClose={() => setShowInstallModal(false)} appName={systemConfig?.appName || 'POS Terminal'} />
                 <SyncStatusModal
                     show={showSyncModal}
@@ -18232,8 +18458,6 @@
                     }}
                     onOpenBankAutoSumModal={() => setShowBankAutoSumModal(true)}
                     onOpenKhqrSimulatorModal={() => setShowKhqrSimulatorModal(true)}
-                    skipReceiptModal={skipReceiptModal}
-                    onToggleSkipReceipt={handleToggleSkipReceipt}
                 />
                 <POSTerminal
                     userProfile={userProfile}
