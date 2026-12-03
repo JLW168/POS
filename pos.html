@@ -13,7 +13,7 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover, interactive-widget=overlays-content">
     <meta name="referrer" content="no-referrer">
     <title>POS Terminal — Fast Standalone Cashier</title>
 
@@ -1267,16 +1267,24 @@
     <style>
         html, body, #root {
             height: 100%;
-            height: 100dvh;
             width: 100%;
             margin: 0;
             padding: 0;
             overflow: hidden;
+            background-color: #0f172a;
+        }
+        /* Prevent Android Chrome Fullscreen black ::backdrop flash during soft keyboard / IME transitions */
+        html:fullscreen,
+        html:-webkit-full-screen,
+        html::backdrop,
+        html:fullscreen::backdrop,
+        html:-webkit-full-screen::backdrop {
+            background-color: #0f172a;
         }
         body {
             background-color: #0f172a;
             -webkit-font-smoothing: antialiased;
-            overscroll-behavior-y: none;
+            overscroll-behavior: none;
             -webkit-tap-highlight-color: transparent;
         }
         .no-scrollbar::-webkit-scrollbar { display: none; }
@@ -1305,7 +1313,14 @@
         /* ================================================================
            DAYLIGHT THEME OVERRIDES (Active for "Daylight" & Light "System")
            ================================================================ */
-        html[data-resolved-theme="daylight"] body {
+        html[data-resolved-theme="daylight"],
+        html[data-resolved-theme="daylight"] body,
+        html[data-resolved-theme="daylight"] #root,
+        html[data-resolved-theme="daylight"]:fullscreen,
+        html[data-resolved-theme="daylight"]:-webkit-full-screen,
+        html[data-resolved-theme="daylight"]::backdrop,
+        html[data-resolved-theme="daylight"]:fullscreen::backdrop,
+        html[data-resolved-theme="daylight"]:-webkit-full-screen::backdrop {
             background-color: #f1f5f9 !important;
             color: #0f172a !important;
         }
@@ -2305,6 +2320,19 @@
     const BANK_AUTOSUM_REVIEW_ALLOWED_ROLES = ['Admin', 'Shop Manager', 'Shop Supervisor'];
     const canReviewBankAutoSumWithoutShift = (userProfile) =>
         BANK_AUTOSUM_REVIEW_ALLOWED_ROLES.includes(String(userProfile?.role || '').trim());
+
+    // Account Status Gate: Block "Disactive" / Inactive / Disabled / Suspended accounts from logging in
+    const DEACTIVATED_USER_STATUSES = new Set([
+        'disactive', 'deactive', 'deactivated', 'inactive', 'disabled', 'suspended', 'blocked', 'deleted'
+    ]);
+    const isUserAccountDeactivated = (userData) => {
+        if (!userData || typeof userData !== 'object') return false;
+        const rawStatus = String(userData.status ?? userData.accountStatus ?? '').trim().toLowerCase();
+        if (rawStatus && DEACTIVATED_USER_STATUSES.has(rawStatus)) return true;
+        if (userData.isActive === false || userData.active === false) return true;
+        if (userData.disabled === true || userData.isDisabled === true) return true;
+        return false;
+    };
 
     // Shift Ownership & Manager/Admin Override Helpers ("Your login session, your shift, your responsibility")
     const isAdminUser = (userProfile) =>
@@ -6655,7 +6683,7 @@
     // ========================================================================
     // 6. FAST STANDALONE CASHIER LOGIN PAGE (MOBILE KEYBOARD-SAFE)
     // ========================================================================
-    const LoginPage = ({ checkingSession = false }) => {
+    const LoginPage = ({ checkingSession = false, externalError = '', onClearExternalError = null }) => {
         const [email, setEmail] = useState('');
         const [password, setPassword] = useState('');
         const [showPassword, setShowPassword] = useState(false);
@@ -6738,15 +6766,33 @@
             e.preventDefault();
             if (!email || !password) { setError('Please enter email and password.'); return; }
             setLoading(true); setError('');
+            if (typeof onClearExternalError === 'function') onClearExternalError();
             if (window.innerWidth >= 768) window.SolarisPWAManager?.enterKioskFullscreen();
             try {
-                await auth.signInWithEmailAndPassword(email.trim(), password);
+                const cred = await auth.signInWithEmailAndPassword(email.trim(), password);
+                const fbUser = cred?.user;
+                if (fbUser) {
+                    let userSnap = null;
+                    try {
+                        userSnap = await db.collection('users').doc(fbUser.uid).get({ source: 'server' });
+                    } catch (fetchErr) {
+                        userSnap = await db.collection('users').doc(fbUser.uid).get();
+                    }
+                    const userData = userSnap?.exists ? (userSnap.data() || {}) : null;
+                    if (isUserAccountDeactivated(userData)) {
+                        await window.safeSignOut();
+                        setError('Access denied: Your account status is Disactive. Please contact your administrator.');
+                        setLoading(false);
+                        return;
+                    }
+                }
             } catch (err) {
                 setError('Invalid email or password. Please try again.');
                 setLoading(false);
             }
         };
 
+        const displayError = error || externalError;
         const isCompactLayout = viewportState.keyboardOpen || !!focusedField;
 
         return (
@@ -6809,7 +6855,7 @@
                     </div>
 
                     <form onSubmit={handleLogin} className={isCompactLayout ? 'space-y-3' : 'space-y-4'}>
-                        {error && <div className="bg-red-500/15 border border-red-500/40 text-red-300 text-xs p-3 rounded-xl">{error}</div>}
+                        {displayError && <div className="bg-red-500/15 border border-red-500/40 text-red-300 text-xs p-3 rounded-xl">{displayError}</div>}
                         <div ref={emailFieldRef} className="scroll-mt-4 scroll-mb-24">
                             <label className="block text-xs font-bold text-slate-400 uppercase mb-1.5">Cashier Email</label>
                             <input
@@ -6820,7 +6866,7 @@
                                 inputMode="email"
                                 enterKeyHint="next"
                                 value={email}
-                                onChange={e => setEmail(e.target.value)}
+                                onChange={e => { setEmail(e.target.value); if (externalError && onClearExternalError) onClearExternalError(); }}
                                 onFocus={() => setFocusedField('email')}
                                 onBlur={() => setTimeout(() => {
                                     if (document.activeElement !== emailInputRef.current && document.activeElement !== passwordInputRef.current) {
@@ -6898,6 +6944,48 @@
     // ========================================================================
     // 7. STANDALONE POS HEADER BAR
     // ========================================================================
+    const HEADER_WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+
+    const HeaderLiveClock = memo(() => {
+        const formatNow = () => {
+            const now = new Date();
+            const pad = (n) => String(n).padStart(2, '0');
+            const dayName = HEADER_WEEKDAYS[now.getDay()];
+            const dateStr = `${dayName} - ${pad(now.getDate())}-${pad(now.getMonth() + 1)}-${now.getFullYear()}`;
+            const rawHours = now.getHours();
+            const ampm = rawHours >= 12 ? 'PM' : 'AM';
+            const h12 = rawHours % 12 || 12;
+            const timeStr = `${pad(h12)}:${pad(now.getMinutes())}:${pad(now.getSeconds())} ${ampm}`;
+            return { dateStr, timeStr };
+        };
+
+        const [clock, setClock] = useState(formatNow);
+
+        useEffect(() => {
+            const timer = setInterval(() => {
+                setClock(formatNow());
+            }, 1000);
+            return () => clearInterval(timer);
+        }, []);
+
+        return (
+            <div
+                className="h-9 sm:h-10 px-2 sm:px-2.5 rounded-xl bg-slate-800 border border-slate-700 grid grid-rows-2 items-center shrink-0 select-none"
+                title={`${clock.dateStr} • ${clock.timeStr}`}
+                aria-label={`${clock.dateStr} ${clock.timeStr}`}
+            >
+                <div className="flex items-center gap-1.5 text-[10px] sm:text-[11px] font-bold text-slate-300 leading-none whitespace-nowrap">
+                    <i className="far fa-calendar-alt text-sky-400 text-[9px] sm:text-[10px] w-3 text-center shrink-0"></i>
+                    <span className="font-mono">{clock.dateStr}</span>
+                </div>
+                <div className="flex items-center gap-1.5 text-[10.5px] sm:text-xs font-mono font-black text-emerald-400 leading-none whitespace-nowrap">
+                    <i className="far fa-clock text-emerald-400 text-[9px] sm:text-[10px] w-3 text-center shrink-0"></i>
+                    <span className="tabular-nums">{clock.timeStr}</span>
+                </div>
+            </div>
+        );
+    });
+
     const POSHeader = ({ userProfile, activeShop, activeShift, otherOpenShifts = [], onOpenSyncModal, onOpenInstallModal, onOpenShiftModal, onOpenHistoryModal, onOpenDailyReportModal, onOpenBankAutoSumModal, onOpenKhqrSimulatorModal }) => {
         const { systemConfig, products } = useData();
         const [syncState, setSyncState] = useState(() => window.SolarisSyncEngine?.getState() || { isOnline: true, isSyncing: false, pendingWrites: 0, queuedRetries: 0, lastCloudSyncMs: 0 });
@@ -7112,9 +7200,10 @@
                         );
                     })()}
                 </div>
+                {/* Right: 2-Stack Live Date & Time + Install App Pill + User Login Profile Dropdown */}
+                <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+                    <HeaderLiveClock />
 
-                {/* Right: Install App Pill (when prompt available) + User Login Profile Dropdown */}
-                <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
                     {!pwaState.isInstalled && pwaState.canInstallPrompt && (
                         <button
                             type="button"
@@ -15473,6 +15562,7 @@
         const scannerBufferRef = useRef('');
         const isVirtualKeyboardEnabledRef = useRef(Boolean(isVirtualKeyboardEnabled));
         const isTogglingKeyboardRef = useRef(false);
+        const toggleGuardTimerRef = useRef(null);
         const refocusTimerRef = useRef(null);
         const canViewDailySalesSummary = canAccessDailySalesSummary(userProfile);
         const canReviewBankAutoSum = canReviewBankAutoSumWithoutShift(userProfile);
@@ -15518,22 +15608,13 @@
             showQuickGroupModal ||
             showSyncModal
         );
-
-        // Guard Bank AutoSum opening for Staff who do not own an active shift (Admin / Shop Manager / Shop Supervisor can review anytime)
-        useEffect(() => {
-            if (showBankAutoSumModal && !canOpenBankAutoSum) {
-                setShowBankAutoSumModal(false);
-                setModalMsg({
-                    show: true,
-                    title: 'Shift Required',
-                    message: 'Please open your own shift first before viewing Bank AutoSum.',
-                    isError: true
-                });
-            }
-        }, [showBankAutoSumModal, canOpenBankAutoSum, setShowBankAutoSumModal]);
-
         const isAnyModalOpenRef = useRef(isAnyModalOpen);
-        isAnyModalOpenRef.current = isAnyModalOpen;
+        useEffect(() => {
+            isAnyModalOpenRef.current = isAnyModalOpen;
+            if (isAnyModalOpen && isVirtualKeyboardEnabledRef.current) {
+                syncVirtualKeyboardState(false);
+            }
+        }, [isAnyModalOpen, syncVirtualKeyboardState]);
 
         const cancelPendingRefocus = useCallback(() => {
             if (refocusTimerRef.current) {
@@ -15542,43 +15623,32 @@
             }
         }, []);
 
-        const refocusSearchInput = useCallback((force = false) => {
-            if (isTogglingKeyboardRef.current) return;
+        const refocusSearchInput = useCallback((immediate = false) => {
             cancelPendingRefocus();
-            // Never auto-focus the search input when On-Screen Keyboard is OFF;
-            // hardware barcode scans are captured globally without opening the soft keyboard.
-            if (!isVirtualKeyboardEnabledRef.current) {
+            // In Barcode Scanner mode (virtual keyboard OFF), do NOT focus searchInputRef so Android/iOS soft keyboard never pops up
+            if (!isVirtualKeyboardEnabledRef.current || isAnyModalOpenRef.current) {
                 const el = searchInputRef.current;
-                if (el && document.activeElement === el) {
+                if (el && document.activeElement === el && !isVirtualKeyboardEnabledRef.current) {
                     el.blur();
                 }
                 return;
             }
-            if (!force && isAnyModalOpenRef.current) return;
-            refocusTimerRef.current = setTimeout(() => {
+            const doFocus = () => {
                 refocusTimerRef.current = null;
-                if (isTogglingKeyboardRef.current || !isVirtualKeyboardEnabledRef.current) return;
-                if (!force && isAnyModalOpenRef.current) return;
+                if (!isVirtualKeyboardEnabledRef.current || isAnyModalOpenRef.current) return;
                 const el = searchInputRef.current;
-                if (!el) return;
-                const activeEl = document.activeElement;
-                const isTypingElsewhere = activeEl &&
-                    activeEl !== document.body &&
-                    activeEl !== el &&
-                    ['INPUT', 'TEXTAREA', 'SELECT'].includes(activeEl.tagName);
-                if (!isTypingElsewhere || force) {
-                    if (activeEl !== el) {
-                        try {
-                            el.focus({ preventScroll: true });
-                        } catch (e) {
-                            el.focus();
-                        }
-                    }
+                if (el) {
+                    try { el.focus({ preventScroll: true }); } catch (err) { el.focus(); }
                 }
-            }, 40);
+            };
+            if (immediate) {
+                doFocus();
+            } else {
+                refocusTimerRef.current = setTimeout(doFocus, 40);
+            }
         }, [cancelPendingRefocus]);
 
-        // Strict 1-click ON / 1-click OFF toggle for On-Screen Keyboard
+        // Strict 1-click ON / 1-click OFF toggle for On-Screen Keyboard (Android Fullscreen flash-free)
         const handleToggleVirtualKeyboard = useCallback((e) => {
             if (e) {
                 e.preventDefault();
@@ -15586,23 +15656,23 @@
             }
             cancelPendingRefocus();
             isTogglingKeyboardRef.current = true;
+            if (toggleGuardTimerRef.current) {
+                clearTimeout(toggleGuardTimerRef.current);
+            }
 
             const nextEnabled = !isVirtualKeyboardEnabledRef.current;
             isVirtualKeyboardEnabledRef.current = nextEnabled;
-            setIsVirtualKeyboardEnabled(nextEnabled);
 
             const el = searchInputRef.current;
             if (el) {
-                el.readOnly = !nextEnabled;
-                const nextMode = nextEnabled ? 'text' : 'none';
-                el.inputMode = nextMode;
-                el.setAttribute('inputmode', nextMode);
-
                 if (nextEnabled) {
+                    el.readOnly = false;
+                    el.inputMode = 'text';
+                    el.setAttribute('inputmode', 'text');
                     if (activeMobileTab !== 'products') {
                         setActiveMobileTab('products');
                     }
-                    // Synchronously focus editable input within the tap gesture to open soft keyboard
+                    // Synchronously focus editable input within the tap gesture to open soft keyboard smoothly
                     try {
                         el.focus({ preventScroll: true });
                     } catch (err) {
@@ -15613,17 +15683,32 @@
                         el.setSelectionRange(len, len);
                     } catch (err) {}
                 } else {
-                    // Dismiss on-screen keyboard cleanly; global barcode scanner stays active without input focus
-                    el.blur();
+                    // Lock input to scanner mode and dismiss Android IME cleanly without triggering extra blur re-renders
+                    el.inputMode = 'none';
+                    el.setAttribute('inputmode', 'none');
+                    el.readOnly = true;
+                    if (document.activeElement === el) {
+                        el.blur();
+                    }
                 }
             }
 
-            requestAnimationFrame(() => {
+            setIsVirtualKeyboardEnabled(nextEnabled);
+
+            // Keep guard active across Android's ~200ms IME slide animation so onBlur never fires a duplicate state update
+            toggleGuardTimerRef.current = setTimeout(() => {
+                toggleGuardTimerRef.current = null;
                 isTogglingKeyboardRef.current = false;
-            });
+            }, 240);
         }, [cancelPendingRefocus, setIsVirtualKeyboardEnabled, activeMobileTab]);
 
-        useEffect(() => () => cancelPendingRefocus(), [cancelPendingRefocus]);
+        useEffect(() => () => {
+            cancelPendingRefocus();
+            if (toggleGuardTimerRef.current) {
+                clearTimeout(toggleGuardTimerRef.current);
+                toggleGuardTimerRef.current = null;
+            }
+        }, [cancelPendingRefocus]);
 
         const availableShops = useMemo(
             () => getUserAccessibleShops(shops, userProfile),
@@ -17033,7 +17118,7 @@
                                         }, 50);
                                     }}
                                     placeholder={isVirtualKeyboardEnabled ? 'Type product name, code, or barcode...' : 'Ready for Barcode Scan (tap Keyboard button to type)...'}
-                                    className={`w-full h-10 bg-slate-900 text-white pl-9 pr-9 rounded-xl border outline-none text-xs sm:text-sm font-medium transition ${
+                                    className={`w-full h-10 bg-slate-900 text-white pl-9 pr-9 rounded-xl border outline-none text-xs sm:text-sm font-medium ${
                                         isVirtualKeyboardEnabled
                                             ? 'border-blue-500 ring-1 ring-blue-500/40'
                                             : 'border-slate-700 cursor-default'
@@ -17732,7 +17817,7 @@
                 </div>
 
                 {/* MOBILE STICKY FOOTER BAR (Catalog • Cart Ticket • Direct Checkout / Open My Shift) */}
-                <div className="md:hidden shrink-0 bg-slate-900/95 backdrop-blur-md border-t border-slate-700/90 px-2.5 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] shadow-[0_-8px_24px_rgba(0,0,0,0.45)] z-30">
+                <div className="md:hidden shrink-0 bg-slate-900 border-t border-slate-700/90 px-2.5 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] shadow-[0_-8px_24px_rgba(0,0,0,0.45)] z-30">
                     <div className="grid grid-cols-12 gap-1.5 items-center">
                         {/* 1. Catalog Tab */}
                         <button
@@ -17807,13 +17892,15 @@
     // 11. ROOT STANDALONE POS APP
     // ========================================================================
     function POSApp() {
+        const [authBlockError, setAuthBlockError] = useState('');
+
         // 0ms Instant Login / Cached Profile Boot: render cached UI at 0ms while gating Firestore listeners on authUid
         const [authState, setAuthState] = useState(() => {
             const currentUid = auth?.currentUser?.uid || null;
             try {
                 const cached = JSON.parse(localStorage.getItem('solaris_pos_standalone_profile_v1') || 'null');
                 if (cached && cached.uid) {
-                    if (currentUid && cached.uid !== currentUid) {
+                    if (isUserAccountDeactivated(cached) || (currentUid && cached.uid !== currentUid)) {
                         localStorage.removeItem('solaris_pos_standalone_profile_v1');
                     } else {
                         return {
@@ -17855,10 +17942,10 @@
                     permissions: ['pos-terminal']
                 };
 
-                // Clear stale cached profile & shift keys immediately if switching to a different account
+                // Clear stale cached profile & shift keys immediately if switching to a different account or cached profile is Disactive
                 try {
                     const cached = JSON.parse(localStorage.getItem('solaris_pos_standalone_profile_v1') || 'null');
-                    if (cached && cached.uid && cached.uid !== fbUser.uid) {
+                    if (cached && cached.uid && (cached.uid !== fbUser.uid || isUserAccountDeactivated(cached))) {
                         localStorage.removeItem('solaris_pos_standalone_profile_v1');
                         for (let i = localStorage.length - 1; i >= 0; i--) {
                             const k = localStorage.key(i);
@@ -17869,19 +17956,37 @@
                     }
                 } catch (e) {}
 
-                // Immediately mark authUid ready; preserve matching cached profile or wait for /users/{uid} hydration
+                // Keep user on LoginPage until /users/{uid} confirms the account is NOT Disactive (prevents unauthorized flash)
                 setAuthState(prev => {
-                    const hasMatchingProfile = Boolean(prev.userProfile && prev.userProfile.uid === fbUser.uid);
+                    const hasMatchingActiveProfile = Boolean(
+                        prev.userProfile &&
+                        prev.userProfile.uid === fbUser.uid &&
+                        !isUserAccountDeactivated(prev.userProfile)
+                    );
+                    if (hasMatchingActiveProfile) {
+                        return {
+                            checkingSession: false,
+                            authUid: fbUser.uid,
+                            userProfile: prev.userProfile,
+                            profileReady: true
+                        };
+                    }
                     return {
-                        checkingSession: false,
-                        authUid: fbUser.uid,
-                        userProfile: hasMatchingProfile ? prev.userProfile : fallbackProfile,
-                        profileReady: hasMatchingProfile
+                        checkingSession: true,
+                        authUid: null,
+                        userProfile: null,
+                        profileReady: false
                     };
                 });
 
                 unsubUserDoc = db.collection('users').doc(fbUser.uid).onSnapshot((doc) => {
                     const data = doc.exists ? (doc.data() || {}) : {};
+                    if (doc.exists && isUserAccountDeactivated(data)) {
+                        setAuthBlockError('Access denied: Your account status is Disactive. Please contact your administrator.');
+                        setAuthState({ checkingSession: false, authUid: null, userProfile: null, profileReady: false });
+                        window.safeSignOut();
+                        return;
+                    }
                     const resolvedPhoto =
                         data.photoURL ||
                         data.photoUrl ||
@@ -17903,11 +18008,12 @@
                             photoURL: resolvedPhoto
                         }
                         : fallbackProfile;
+                    setAuthBlockError('');
                     try { localStorage.setItem('solaris_pos_standalone_profile_v1', JSON.stringify(profile)); } catch (e) {}
                     setAuthState({ checkingSession: false, authUid: fbUser.uid, userProfile: profile, profileReady: true });
                 }, (err) => {
                     window.SolarisSyncEngine?.reportListenerError?.('userProfile', err);
-                    setAuthState(prev => (prev.userProfile && prev.userProfile.uid === fbUser.uid)
+                    setAuthState(prev => (prev.userProfile && prev.userProfile.uid === fbUser.uid && !isUserAccountDeactivated(prev.userProfile))
                         ? { ...prev, checkingSession: false, authUid: fbUser.uid, profileReady: true }
                         : { checkingSession: false, authUid: fbUser.uid, userProfile: fallbackProfile, profileReady: true }
                     );
@@ -17946,6 +18052,12 @@
                 };
                 if (docSnap?.exists) {
                     const data = docSnap.data() || {};
+                    if (isUserAccountDeactivated(data)) {
+                        setAuthBlockError('Access denied: Your account status is Disactive. Please contact your administrator.');
+                        setAuthState({ checkingSession: false, authUid: null, userProfile: null, profileReady: false });
+                        await window.safeSignOut();
+                        return { ok: false, deactivated: true, error: 'Account is Disactive' };
+                    }
                     const resolvedPhoto =
                         data.photoURL ||
                         data.photoUrl ||
@@ -17979,7 +18091,15 @@
             });
         }, [authState.authUid]);
 
-        if (!authState.userProfile) return <LoginPage checkingSession={authState.checkingSession} />;
+        if (!authState.userProfile) {
+            return (
+                <LoginPage
+                    checkingSession={authState.checkingSession}
+                    externalError={authBlockError}
+                    onClearExternalError={() => setAuthBlockError('')}
+                />
+            );
+        }
 
         return (
             <DataProvider key={authState.userProfile.uid} authUid={authState.authUid}>
@@ -18230,7 +18350,7 @@
         }, []);
 
         return (
-            <div className="fixed inset-0 h-[100dvh] w-full bg-slate-950 flex flex-col overflow-hidden pt-[env(safe-area-inset-top)]">
+            <div className="fixed inset-0 h-full w-full bg-slate-950 flex flex-col overflow-hidden pt-[env(safe-area-inset-top)]">
                 <InstallAppModal show={showInstallModal} onClose={() => setShowInstallModal(false)} appName={systemConfig?.appName || 'POS Terminal'} />
                 <SyncStatusModal
                     show={showSyncModal}
