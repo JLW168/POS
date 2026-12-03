@@ -152,13 +152,24 @@
     <script defer src="https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js"></script>
 
     <style>
+        *, *::before, *::after {
+            box-sizing: border-box;
+        }
         html, body, #root {
-            height: 100%;
             width: 100%;
+            height: 100%;
+            height: 100dvh;
+            max-height: 100%;
+            max-height: 100dvh;
             margin: 0;
             padding: 0;
             overflow: hidden;
             background-color: #020617;
+        }
+        #root {
+            display: flex;
+            flex-direction: column;
+            min-height: 0;
         }
         body {
             font-family: 'Inter', 'Noto Sans Khmer', system-ui, -apple-system, sans-serif;
@@ -168,6 +179,23 @@
             -webkit-user-select: none;
             -webkit-tap-highlight-color: transparent;
             overscroll-behavior: none;
+        }
+        /* PWA Standalone & Full-Screen Safe-Area Helpers (Notch / Dynamic Island / Home Indicator) */
+        .safe-header {
+            padding-top: env(safe-area-inset-top, 0px);
+            padding-left: env(safe-area-inset-left, 0px);
+            padding-right: env(safe-area-inset-right, 0px);
+        }
+        .safe-bottom {
+            padding-bottom: env(safe-area-inset-bottom, 0px);
+            padding-left: env(safe-area-inset-left, 0px);
+            padding-right: env(safe-area-inset-right, 0px);
+        }
+        .safe-screen {
+            padding-top: env(safe-area-inset-top, 0px);
+            padding-right: env(safe-area-inset-right, 0px);
+            padding-bottom: env(safe-area-inset-bottom, 0px);
+            padding-left: env(safe-area-inset-left, 0px);
         }
         .no-scrollbar::-webkit-scrollbar { display: none; }
         .no-scrollbar { -ms-overflow-style: none; scrollbar-width: none; }
@@ -197,7 +225,7 @@
 <body>
     <div id="root">
         <!-- 0ms Instant Boot Splash -->
-        <div style="min-height:100dvh;background:radial-gradient(circle at 50% 25%,#0f172a 0%,#020617 75%);display:flex;flex-direction:column;align-items:center;justify-content:center;padding:1.5rem;font-family:system-ui,-apple-system,sans-serif;color:#f8fafc;">
+        <div style="flex:1;width:100%;height:100%;background:radial-gradient(circle at 50% 25%,#0f172a 0%,#020617 75%);display:flex;flex-direction:column;align-items:center;justify-content:center;padding:calc(1.5rem + env(safe-area-inset-top, 0px)) 1.5rem calc(1.5rem + env(safe-area-inset-bottom, 0px));font-family:system-ui,-apple-system,sans-serif;color:#f8fafc;">
             <div style="width:72px;height:72px;border-radius:20px;background:linear-gradient(135deg,#004459 0%,#26A9C8 100%);display:flex;flex-direction:column;align-items:center;justify-content:center;box-shadow:0 20px 45px rgba(38,169,200,0.28);margin-bottom:1.1rem;">
                 <span style="font-size:18px;font-weight:900;color:#fff;line-height:1;">KHQR</span>
                 <span style="margin-top:4px;font-size:8px;font-weight:900;color:#e0f2fe;letter-spacing:0.1em;">DISPLAY</span>
@@ -601,14 +629,72 @@
                 return { currency: 'KHR', amount: Math.round(Number(session.amountKhr) || 0) };
             },
 
+            // Option B: Traditional Khmer Spoken Number Converter (ម៉ឺន / សែន / លាន — ABA SoundBox Style)
+            numberToKhmerWords(value) {
+                const n = Math.round(Math.abs(Number(value) || 0));
+                if (!isFinite(n) || n === 0) return 'សូន្យ';
+
+                const digits = ['សូន្យ', 'មួយ', 'ពីរ', 'បី', 'បួន', 'ប្រាំ', 'ប្រាំមួយ', 'ប្រាំពីរ', 'ប្រាំបី', 'ប្រាំបួន'];
+                const tens = ['', 'ដប់', 'ម្ភៃ', 'សាមសិប', 'សែសិប', 'ហាសិប', 'ហុកសិប', 'ចិតសិប', 'ប៉ែតសិប', 'កៅសិប'];
+
+                const readUnder100 = (num) => {
+                    if (num <= 0) return '';
+                    if (num < 10) return digits[num];
+                    const t = Math.floor(num / 10);
+                    const u = num % 10;
+                    return u > 0 ? `${tens[t]}${digits[u]}` : tens[t];
+                };
+
+                const readUnderMillion = (num) => {
+                    const parts = [];
+                    let rem = num;
+
+                    const saen = Math.floor(rem / 100000);
+                    if (saen > 0) parts.push(`${digits[saen]}សែន`);
+                    rem %= 100000;
+
+                    const meun = Math.floor(rem / 10000);
+                    if (meun > 0) parts.push(`${digits[meun]}ម៉ឺន`);
+                    rem %= 10000;
+
+                    const poan = Math.floor(rem / 1000);
+                    if (poan > 0) parts.push(`${digits[poan]}ពាន់`);
+                    rem %= 1000;
+
+                    const roy = Math.floor(rem / 100);
+                    const under100 = rem % 100;
+                    if (roy > 0 && under100 > 0) {
+                        parts.push(`${digits[roy]}រយ${readUnder100(under100)}`);
+                    } else if (roy > 0) {
+                        parts.push(`${digits[roy]}រយ`);
+                    } else if (under100 > 0) {
+                        parts.push(readUnder100(under100));
+                    }
+
+                    return parts.join(' ');
+                };
+
+                const convertRecursive = (num) => {
+                    if (num >= 1000000) {
+                        const millions = Math.floor(num / 1000000);
+                        const remainder = num % 1000000;
+                        const millionText = `${convertRecursive(millions)}លាន`;
+                        return remainder > 0 ? `${millionText} ${readUnderMillion(remainder)}` : millionText;
+                    }
+                    return readUnderMillion(num);
+                };
+
+                return convertRecursive(n);
+            },
+
             buildAnnouncementText({ currency = 'KHR', amount = 0 }, lang = 'km') {
                 const isUsd = String(currency).toUpperCase() === 'USD';
-                const num = Number(amount) || 0;
+                const num = Math.max(0, Number(amount) || 0);
                 if (lang === 'en') {
                     if (isUsd) {
-                        const [dStr, cStr] = num.toFixed(2).split('.');
-                        const d = parseInt(dStr, 10) || 0;
-                        const c = parseInt(cStr, 10) || 0;
+                        const totalCents = Math.round(num * 100);
+                        const d = Math.floor(totalCents / 100);
+                        const c = totalCents % 100;
                         const usdText = d > 0 && c > 0
                             ? `${d} ${d === 1 ? 'dollar' : 'dollars'} and ${c} ${c === 1 ? 'cent' : 'cents'}`
                             : (d > 0 ? `${d} ${d === 1 ? 'dollar' : 'dollars'}` : `${c} ${c === 1 ? 'cent' : 'cents'}`);
@@ -617,52 +703,89 @@
                     return `Payment received successfully, ${Math.round(num).toLocaleString('en-US')} Riel. Thank you!`;
                 }
                 if (isUsd) {
-                    const [dStr, cStr] = num.toFixed(2).split('.');
-                    const d = parseInt(dStr, 10) || 0;
-                    const c = parseInt(cStr, 10) || 0;
-                    const usdTextKm = d > 0 && c > 0 ? `${d} ដុល្លារ ${c} សេន` : (d > 0 ? `${d} ដុល្លារ` : `${c} សេន`);
+                    const totalCents = Math.round(num * 100);
+                    const d = Math.floor(totalCents / 100);
+                    const c = totalCents % 100;
+                    const dWords = d > 0 ? `${this.numberToKhmerWords(d)} ដុល្លារ` : '';
+                    const cWords = c > 0 ? `${this.numberToKhmerWords(c)} សេន` : '';
+                    const usdTextKm = dWords && cWords
+                        ? `${dWords} ${cWords}`
+                        : (dWords || cWords || 'សូន្យ ដុល្លារ');
                     return `បានទទួលប្រាក់ចំនួន ${usdTextKm} ដោយជោគជ័យ។ សូមអរគុណ!`;
                 }
-                return `បានទទួលប្រាក់ចំនួន ${Math.round(num).toLocaleString('en-US')} រៀល ដោយជោគជ័យ។ សូមអរគុណ!`;
+                const khrWords = this.numberToKhmerWords(Math.round(num));
+                return `បានទទួលប្រាក់ចំនួន ${khrWords} រៀល ដោយជោគជ័យ។ សូមអរគុណ!`;
+            },
+
+            splitIntoTtsChunks(text, maxChars = 150) {
+                const clean = String(text || '').trim();
+                if (!clean) return [];
+                if (clean.length <= maxChars) return [clean];
+
+                const chunks = [];
+                const words = clean.split(/\s+/);
+                let current = '';
+                for (const word of words) {
+                    if (!word) continue;
+                    const candidate = current ? `${current} ${word}` : word;
+                    if (candidate.length <= maxChars) {
+                        current = candidate;
+                    } else {
+                        if (current) chunks.push(current);
+                        current = word.length <= maxChars ? word : word.slice(0, maxChars);
+                    }
+                }
+                if (current) chunks.push(current);
+                return chunks;
             },
 
             playCloudTTS(text, langCode = 'km', fallbackAmountObj = null) {
                 const token = this._playbackToken;
                 const tl = langCode === 'en' ? 'en' : 'km';
-                const q = encodeURIComponent(text);
-                const urls = [
-                    `https://translate.googleapis.com/translate_tts?ie=UTF-8&client=gtx&tl=${tl}&q=${q}`,
-                    `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${tl}&q=${q}`
-                ];
+                const chunks = this.splitIntoTtsChunks(text, 150);
+                if (chunks.length === 0) return false;
 
-                const tryUrl = (idx) => {
-                    if (token !== this._playbackToken) return;
-                    if (idx >= urls.length) {
-                        if (langCode !== 'en' && fallbackAmountObj) {
-                            this.speakNative(this.buildAnnouncementText(fallbackAmountObj, 'en'), 'en');
+                const playChunk = (chunkIdx) => {
+                    if (token !== this._playbackToken || chunkIdx >= chunks.length) return;
+                    const q = encodeURIComponent(chunks[chunkIdx]);
+                    const urls = [
+                        `https://translate.googleapis.com/translate_tts?ie=UTF-8&client=gtx&tl=${tl}&q=${q}`,
+                        `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${tl}&q=${q}`
+                    ];
+
+                    const tryUrl = (idx) => {
+                        if (token !== this._playbackToken) return;
+                        if (idx >= urls.length) {
+                            if (chunkIdx === 0 && langCode !== 'en' && fallbackAmountObj) {
+                                this.speakNative(this.buildAnnouncementText(fallbackAmountObj, 'en'), 'en');
+                            }
+                            return;
                         }
-                        return;
-                    }
-                    try {
-                        const audio = this._ensureAudioEl();
-                        audio.onended = null;
-                        audio.onerror = () => { if (token === this._playbackToken) tryUrl(idx + 1); };
-                        audio.src = urls[idx];
-                        audio.volume = 1.0;
-                        const p = audio.play();
-                        if (p && typeof p.catch === 'function') {
-                            p.catch((err) => {
-                                if (token !== this._playbackToken) return;
-                                if (err && err.name === 'NotAllowedError') {
-                                    if (typeof this._onAutoplayBlocked === 'function') this._onAutoplayBlocked();
-                                    return;
-                                }
-                                tryUrl(idx + 1);
-                            });
-                        }
-                    } catch (e) { tryUrl(idx + 1); }
+                        try {
+                            const audio = this._ensureAudioEl();
+                            audio.onended = chunkIdx + 1 < chunks.length
+                                ? () => { if (token === this._playbackToken) playChunk(chunkIdx + 1); }
+                                : null;
+                            audio.onerror = () => { if (token === this._playbackToken) tryUrl(idx + 1); };
+                            audio.src = urls[idx];
+                            audio.volume = 1.0;
+                            const p = audio.play();
+                            if (p && typeof p.catch === 'function') {
+                                p.catch((err) => {
+                                    if (token !== this._playbackToken) return;
+                                    if (err && err.name === 'NotAllowedError') {
+                                        if (typeof this._onAutoplayBlocked === 'function') this._onAutoplayBlocked();
+                                        return;
+                                    }
+                                    tryUrl(idx + 1);
+                                });
+                            }
+                        } catch (e) { tryUrl(idx + 1); }
+                    };
+                    tryUrl(0);
                 };
-                tryUrl(0);
+
+                playChunk(0);
                 return true;
             },
 
@@ -702,7 +825,7 @@
 
             testVoice(lang = 'km') {
                 this.unlockAudio();
-                const sample = { currency: 'KHR', amount: 10000 };
+                const sample = { currency: 'KHR', amount: 11550 };
                 this.speakText(this.buildAnnouncementText(sample, lang), lang, sample);
             }
         };
@@ -770,8 +893,8 @@
         const Modal = ({ children, show, maxWidth = 'max-w-md' }) => {
             if (!show) return null;
             return (
-                <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/80 backdrop-blur-sm animate-fade-scale">
-                    <div className={`bg-slate-900 border border-slate-700 rounded-3xl shadow-2xl w-full ${maxWidth} flex flex-col overflow-hidden`}>
+                <div className="fixed inset-0 z-50 flex items-center justify-center p-4 safe-screen bg-black/80 backdrop-blur-sm animate-fade-scale overflow-y-auto">
+                    <div className={`bg-slate-900 border border-slate-700 rounded-3xl shadow-2xl w-full ${maxWidth} flex flex-col overflow-hidden my-auto`}>
                         {children}
                     </div>
                 </div>
@@ -1487,19 +1610,21 @@
             // LOCKED / REVOKED SCREEN
             if (currentStatus === 'REVOKED') {
                 return (
-                    <div className="h-screen w-screen bg-red-950 flex items-center justify-center p-6 text-center select-none">
-                        <div className="max-w-md w-full bg-slate-950/90 border-2 border-red-500 rounded-3xl p-8 shadow-2xl space-y-4 animate-fade-scale">
-                            <div className="w-20 h-20 rounded-full bg-red-600/20 border-2 border-red-500 text-red-400 flex items-center justify-center mx-auto">
-                                <i className="fas fa-shield-halved text-4xl"></i>
+                    <div className="flex-1 w-full h-full min-h-0 bg-red-950 overflow-y-auto safe-screen select-none">
+                        <div className="min-h-full flex items-center justify-center p-6 text-center">
+                            <div className="max-w-md w-full bg-slate-950/90 border-2 border-red-500 rounded-3xl p-8 shadow-2xl space-y-4 animate-fade-scale">
+                                <div className="w-20 h-20 rounded-full bg-red-600/20 border-2 border-red-500 text-red-400 flex items-center justify-center mx-auto">
+                                    <i className="fas fa-shield-halved text-4xl"></i>
+                                </div>
+                                <h1 className="text-2xl font-black text-white uppercase tracking-wide">Display Locked</h1>
+                                <p className="text-sm text-red-200 leading-relaxed">{lockReasonText}</p>
+                                <div className="bg-slate-900 border border-slate-800 rounded-xl p-3 font-mono text-xs text-slate-400">
+                                    Device ID: <strong className="text-red-400">{deviceId}</strong>
+                                </div>
+                                <p className="text-[11px] text-slate-500">
+                                    Contact an administrator to restore this device from Settings &rarr; KHR Display Security.
+                                </p>
                             </div>
-                            <h1 className="text-2xl font-black text-white uppercase tracking-wide">Display Locked</h1>
-                            <p className="text-sm text-red-200 leading-relaxed">{lockReasonText}</p>
-                            <div className="bg-slate-900 border border-slate-800 rounded-xl p-3 font-mono text-xs text-slate-400">
-                                Device ID: <strong className="text-red-400">{deviceId}</strong>
-                            </div>
-                            <p className="text-[11px] text-slate-500">
-                                Contact an administrator to restore this device from Settings &rarr; KHR Display Security.
-                            </p>
                         </div>
                     </div>
                 );
@@ -1508,165 +1633,167 @@
             // INITIAL BRANCH PAIRING SETUP SCREEN
             if (!selectedShopId || showSetupModal || (firestoreAuthError === 'PERMISSION_DENIED' && !sessionData)) {
                 return (
-                    <div className="h-screen w-screen bg-slate-950 flex items-center justify-center p-4 overflow-y-auto">
-                        <div className="bg-slate-900 border border-slate-700 rounded-3xl max-w-md w-full p-6 sm:p-7 shadow-2xl space-y-5 animate-fade-scale my-auto">
-                            <div className="text-center">
-                                <div className="w-14 h-14 rounded-2xl bg-gradient-to-br from-blue-600 to-emerald-500 text-white flex items-center justify-center mx-auto mb-3 shadow-lg">
-                                    <i className="fas fa-tv text-2xl"></i>
+                    <div className="flex-1 w-full h-full min-h-0 bg-slate-950 overflow-y-auto safe-screen">
+                        <div className="min-h-full flex items-center justify-center p-4">
+                            <div className="bg-slate-900 border border-slate-700 rounded-3xl max-w-md w-full p-6 sm:p-7 shadow-2xl space-y-5 animate-fade-scale my-auto">
+                                <div className="text-center">
+                                    <div className="w-14 h-14 rounded-2xl bg-gradient-to-br from-blue-600 to-emerald-500 text-white flex items-center justify-center mx-auto mb-3 shadow-lg">
+                                        <i className="fas fa-tv text-2xl"></i>
+                                    </div>
+                                    <h1 className="text-xl sm:text-2xl font-black text-white">Customer Display Setup</h1>
+                                    <p className="text-xs text-slate-400 mt-1">Pair this screen with your POS Terminal branch.</p>
                                 </div>
-                                <h1 className="text-xl sm:text-2xl font-black text-white">Customer Display Setup</h1>
-                                <p className="text-xs text-slate-400 mt-1">Pair this screen with your POS Terminal branch.</p>
-                            </div>
 
-                            <div className="bg-slate-950/80 border border-slate-800 rounded-2xl p-3 flex items-center justify-between gap-2 text-xs">
-                                <div className="min-w-0">
-                                    <span className="text-slate-400 font-semibold block">Hardware Device ID:</span>
-                                    {urlDeviceId && (
-                                        <span className="text-[10px] text-sky-400 font-bold">
-                                            <i className="fas fa-link mr-1"></i>Assigned via Admin Link
-                                        </span>
-                                    )}
+                                <div className="bg-slate-950/80 border border-slate-800 rounded-2xl p-3 flex items-center justify-between gap-2 text-xs">
+                                    <div className="min-w-0">
+                                        <span className="text-slate-400 font-semibold block">Hardware Device ID:</span>
+                                        {urlDeviceId && (
+                                            <span className="text-[10px] text-sky-400 font-bold">
+                                                <i className="fas fa-link mr-1"></i>Assigned via Admin Link
+                                            </span>
+                                        )}
+                                    </div>
+                                    <span className="font-mono font-black text-emerald-400 bg-emerald-500/10 px-2.5 py-1 rounded-lg border border-emerald-500/30 shrink-0">
+                                        {deviceId}
+                                    </span>
                                 </div>
-                                <span className="font-mono font-black text-emerald-400 bg-emerald-500/10 px-2.5 py-1 rounded-lg border border-emerald-500/30 shrink-0">
-                                    {deviceId}
-                                </span>
-                            </div>
 
-                            <div className="bg-slate-950/80 border border-slate-800 rounded-2xl p-3.5 space-y-2.5">
-                                <div className="flex items-center justify-between gap-2">
+                                <div className="bg-slate-950/80 border border-slate-800 rounded-2xl p-3.5 space-y-2.5">
+                                    <div className="flex items-center justify-between gap-2">
+                                        <div className="flex items-center gap-2">
+                                            <span className="w-7 h-7 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-400 flex items-center justify-center">
+                                                <i className="fas fa-bullhorn text-xs"></i>
+                                            </span>
+                                            <div>
+                                                <div className="text-xs font-black text-white">Payment Voice Announcement</div>
+                                                <div className="text-[10px] text-slate-400">Announces received bill amount automatically</div>
+                                            </div>
+                                        </div>
+                                        <button
+                                            type="button"
+                                            onClick={() => handleToggleVoiceEnabled()}
+                                            className={`px-2.5 py-1 rounded-lg text-[10px] font-black uppercase border transition ${
+                                                voiceEnabled
+                                                    ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                                                    : 'bg-slate-800 text-slate-400 border-slate-700'
+                                            }`}
+                                        >
+                                            {voiceEnabled ? 'ON' : 'OFF'}
+                                        </button>
+                                    </div>
+
                                     <div className="flex items-center gap-2">
-                                        <span className="w-7 h-7 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-400 flex items-center justify-center">
-                                            <i className="fas fa-bullhorn text-xs"></i>
-                                        </span>
-                                        <div>
-                                            <div className="text-xs font-black text-white">Payment Voice Announcement</div>
-                                            <div className="text-[10px] text-slate-400">Announces received bill amount automatically</div>
+                                        <div className="grid grid-cols-2 gap-1.5 flex-1 bg-slate-900 p-1 rounded-xl border border-slate-800">
+                                            <button
+                                                type="button"
+                                                onClick={() => handleSetVoiceLang('km', false)}
+                                                className={`py-1.5 rounded-lg text-[11px] font-black transition ${voiceLang === 'km' ? 'bg-blue-600 text-white shadow' : 'text-slate-400 hover:text-white'}`}
+                                            >
+                                                🇰🇭 ខ្មែរ (Default)
+                                            </button>
+                                            <button
+                                                type="button"
+                                                onClick={() => handleSetVoiceLang('en', false)}
+                                                className={`py-1.5 rounded-lg text-[11px] font-black transition ${voiceLang === 'en' ? 'bg-blue-600 text-white shadow' : 'text-slate-400 hover:text-white'}`}
+                                            >
+                                                🇺🇸 English
+                                            </button>
                                         </div>
-                                    </div>
-                                    <button
-                                        type="button"
-                                        onClick={() => handleToggleVoiceEnabled()}
-                                        className={`px-2.5 py-1 rounded-lg text-[10px] font-black uppercase border transition ${
-                                            voiceEnabled
-                                                ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
-                                                : 'bg-slate-800 text-slate-400 border-slate-700'
-                                        }`}
-                                    >
-                                        {voiceEnabled ? 'ON' : 'OFF'}
-                                    </button>
-                                </div>
-
-                                <div className="flex items-center gap-2">
-                                    <div className="grid grid-cols-2 gap-1.5 flex-1 bg-slate-900 p-1 rounded-xl border border-slate-800">
                                         <button
                                             type="button"
-                                            onClick={() => handleSetVoiceLang('km', false)}
-                                            className={`py-1.5 rounded-lg text-[11px] font-black transition ${voiceLang === 'km' ? 'bg-blue-600 text-white shadow' : 'text-slate-400 hover:text-white'}`}
+                                            onClick={() => handleSetVoiceLang(voiceLang, true)}
+                                            className="px-3 py-2 rounded-xl bg-emerald-600/20 hover:bg-emerald-600 text-emerald-300 hover:text-white border border-emerald-500/40 text-[11px] font-black transition flex items-center gap-1.5 shrink-0"
                                         >
-                                            🇰🇭 ខ្មែរ (Default)
-                                        </button>
-                                        <button
-                                            type="button"
-                                            onClick={() => handleSetVoiceLang('en', false)}
-                                            className={`py-1.5 rounded-lg text-[11px] font-black transition ${voiceLang === 'en' ? 'bg-blue-600 text-white shadow' : 'text-slate-400 hover:text-white'}`}
-                                        >
-                                            🇺🇸 English
+                                            <i className="fas fa-play text-[10px]"></i>
+                                            <span>Test</span>
                                         </button>
                                     </div>
-                                    <button
-                                        type="button"
-                                        onClick={() => handleSetVoiceLang(voiceLang, true)}
-                                        className="px-3 py-2 rounded-xl bg-emerald-600/20 hover:bg-emerald-600 text-emerald-300 hover:text-white border border-emerald-500/40 text-[11px] font-black transition flex items-center gap-1.5 shrink-0"
-                                    >
-                                        <i className="fas fa-play text-[10px]"></i>
-                                        <span>Test</span>
-                                    </button>
-                                </div>
-                            </div>
-
-                            {(firestoreAuthError === 'PERMISSION_DENIED' || (shops.length === 0 && !shopsLoading)) && (
-                                <form onSubmit={handleDisplayStaffLogin} className="bg-slate-950/90 border border-amber-500/40 rounded-2xl p-4 space-y-3">
-                                    <div className="flex items-start gap-2.5">
-                                        <i className="fas fa-shield-halved text-amber-400 mt-0.5"></i>
-                                        <div>
-                                            <div className="text-xs font-black text-amber-300 uppercase tracking-wider">1-Time Cloud Authorization</div>
-                                            <p className="text-[11px] text-slate-400 mt-0.5">Sign in once with your POS account to unlock live cross-device sync.</p>
-                                        </div>
-                                    </div>
-                                    {loginError && (
-                                        <div className="p-2 rounded-xl bg-red-500/15 border border-red-500/40 text-red-300 text-[11px] font-bold">
-                                            <i className="fas fa-exclamation-circle mr-1"></i>{loginError}
-                                        </div>
-                                    )}
-                                    <div className="space-y-2">
-                                        <input type="email" required value={loginEmail} onChange={e => setLoginEmail(e.target.value)} placeholder="POS Staff / Admin Email" className="w-full bg-slate-900 text-white px-3.5 py-2.5 rounded-xl border border-slate-700 focus:border-blue-500 outline-none text-xs font-semibold" />
-                                        <input type="password" required value={loginPassword} onChange={e => setLoginPassword(e.target.value)} placeholder="Password" className="w-full bg-slate-900 text-white px-3.5 py-2.5 rounded-xl border border-slate-700 focus:border-blue-500 outline-none text-xs font-semibold" />
-                                    </div>
-                                    <button type="submit" disabled={loginLoading} className="w-full py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-xs shadow-lg transition flex items-center justify-center gap-2 disabled:opacity-50">
-                                        {loginLoading ? <i className="fas fa-spinner fa-spin"></i> : <i className="fas fa-unlock-keyhole"></i>}
-                                        <span>{loginLoading ? 'Authorizing...' : 'Sign In & Load Branches'}</span>
-                                    </button>
-                                </form>
-                            )}
-
-                            <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
-                                <div className="flex items-center justify-between">
-                                    <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-400">
-                                        Select Branch ({shops.length})
-                                    </label>
-                                    {authUser && !authUser.isAnonymous && (
-                                        <span className="text-[10px] text-emerald-400 font-semibold truncate max-w-[170px]">
-                                            <i className="fas fa-check-circle mr-1"></i>{authUser.email}
-                                        </span>
-                                    )}
                                 </div>
 
-                                {isDetectingLocation ? (
-                                    <div className="text-center py-6 text-slate-400 text-xs bg-slate-950/50 rounded-2xl border border-slate-800">
-                                        <i className="fas fa-location-crosshairs fa-spin mr-2 text-emerald-400"></i> Detecting nearest branch...
-                                    </div>
-                                ) : shopsLoading && shops.length === 0 ? (
-                                    <div className="text-center py-6 text-slate-400 text-xs bg-slate-950/50 rounded-2xl border border-slate-800">
-                                        <i className="fas fa-spinner fa-spin mr-2 text-blue-400"></i> Connecting to cloud branches...
-                                    </div>
-                                ) : shops.length > 0 ? (
-                                    <>
-                                        {nearestShopOutsideRadius && (
-                                            <div className="bg-emerald-500/10 border border-emerald-500/40 rounded-2xl p-3 space-y-2 mb-2">
-                                                <div className="text-xs text-emerald-200">
-                                                    Nearest branch: <strong>{nearestShopOutsideRadius.shop.name}</strong> ({nearestShopOutsideRadius.distance.toFixed(1)} km away)
-                                                </div>
-                                                <button type="button" onClick={() => handleSelectBranch(nearestShopOutsideRadius.shop.id)} className="w-full py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs">
-                                                    Pair with {nearestShopOutsideRadius.shop.name}
-                                                </button>
+                                {(firestoreAuthError === 'PERMISSION_DENIED' || (shops.length === 0 && !shopsLoading)) && (
+                                    <form onSubmit={handleDisplayStaffLogin} className="bg-slate-950/90 border border-amber-500/40 rounded-2xl p-4 space-y-3">
+                                        <div className="flex items-start gap-2.5">
+                                            <i className="fas fa-shield-halved text-amber-400 mt-0.5"></i>
+                                            <div>
+                                                <div className="text-xs font-black text-amber-300 uppercase tracking-wider">1-Time Cloud Authorization</div>
+                                                <p className="text-[11px] text-slate-400 mt-0.5">Sign in once with your POS account to unlock live cross-device sync.</p>
+                                            </div>
+                                        </div>
+                                        {loginError && (
+                                            <div className="p-2 rounded-xl bg-red-500/15 border border-red-500/40 text-red-300 text-[11px] font-bold">
+                                                <i className="fas fa-exclamation-circle mr-1"></i>{loginError}
                                             </div>
                                         )}
-                                        {shops.map(s => (
-                                            <button key={s.id} type="button" onClick={() => { handleSelectBranch(s.id); setShowSetupModal(false); }} className={`w-full p-3.5 rounded-2xl border text-left transition flex items-center justify-between ${selectedShopId === s.id ? 'bg-blue-600/20 border-blue-500 text-white shadow-lg' : 'bg-slate-800/70 hover:bg-slate-800 border-slate-700 text-slate-200'}`}>
-                                                <div>
-                                                    <div className="font-bold text-sm">{s.name}</div>
-                                                    <div className="text-[11px] text-slate-400">{s.location || `Branch ID: ${s.mappedShop || s.id}`}</div>
-                                                </div>
-                                                <i className={`fas ${selectedShopId === s.id ? 'fa-check-circle text-blue-400' : 'fa-chevron-right text-slate-500'}`}></i>
-                                            </button>
-                                        ))}
-                                    </>
-                                ) : (
-                                    <div className="bg-slate-950/60 border border-slate-800 rounded-2xl p-3.5 space-y-2">
-                                        <div className="text-[11px] text-slate-400">Enter your <strong>Branch ID</strong> directly (or open POS Terminal on this device to auto-pair):</div>
-                                        <div className="flex gap-2">
-                                            <input type="text" value={manualShopIdInput} onChange={e => setManualShopIdInput(e.target.value.trim())} placeholder="Paste Shop ID..." className="flex-1 bg-slate-900 text-white px-3 py-2 rounded-xl border border-slate-700 text-xs font-mono outline-none focus:border-blue-500" />
-                                            <button type="button" onClick={() => { if (manualShopIdInput) { handleSelectBranch(manualShopIdInput); setShowSetupModal(false); } }} className="px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-black text-xs">Pair</button>
+                                        <div className="space-y-2">
+                                            <input type="email" required value={loginEmail} onChange={e => setLoginEmail(e.target.value)} placeholder="POS Staff / Admin Email" className="w-full bg-slate-900 text-white px-3.5 py-2.5 rounded-xl border border-slate-700 focus:border-blue-500 outline-none text-xs font-semibold" />
+                                            <input type="password" required value={loginPassword} onChange={e => setLoginPassword(e.target.value)} placeholder="Password" className="w-full bg-slate-900 text-white px-3.5 py-2.5 rounded-xl border border-slate-700 focus:border-blue-500 outline-none text-xs font-semibold" />
                                         </div>
+                                        <button type="submit" disabled={loginLoading} className="w-full py-2.5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-xs shadow-lg transition flex items-center justify-center gap-2 disabled:opacity-50">
+                                            {loginLoading ? <i className="fas fa-spinner fa-spin"></i> : <i className="fas fa-unlock-keyhole"></i>}
+                                            <span>{loginLoading ? 'Authorizing...' : 'Sign In & Load Branches'}</span>
+                                        </button>
+                                    </form>
+                                )}
+
+                                <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
+                                    <div className="flex items-center justify-between">
+                                        <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                                            Select Branch ({shops.length})
+                                        </label>
+                                        {authUser && !authUser.isAnonymous && (
+                                            <span className="text-[10px] text-emerald-400 font-semibold truncate max-w-[170px]">
+                                                <i className="fas fa-check-circle mr-1"></i>{authUser.email}
+                                            </span>
+                                        )}
                                     </div>
+
+                                    {isDetectingLocation ? (
+                                        <div className="text-center py-6 text-slate-400 text-xs bg-slate-950/50 rounded-2xl border border-slate-800">
+                                            <i className="fas fa-location-crosshairs fa-spin mr-2 text-emerald-400"></i> Detecting nearest branch...
+                                        </div>
+                                    ) : shopsLoading && shops.length === 0 ? (
+                                        <div className="text-center py-6 text-slate-400 text-xs bg-slate-950/50 rounded-2xl border border-slate-800">
+                                            <i className="fas fa-spinner fa-spin mr-2 text-blue-400"></i> Connecting to cloud branches...
+                                        </div>
+                                    ) : shops.length > 0 ? (
+                                        <>
+                                            {nearestShopOutsideRadius && (
+                                                <div className="bg-emerald-500/10 border border-emerald-500/40 rounded-2xl p-3 space-y-2 mb-2">
+                                                    <div className="text-xs text-emerald-200">
+                                                        Nearest branch: <strong>{nearestShopOutsideRadius.shop.name}</strong> ({nearestShopOutsideRadius.distance.toFixed(1)} km away)
+                                                    </div>
+                                                    <button type="button" onClick={() => handleSelectBranch(nearestShopOutsideRadius.shop.id)} className="w-full py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs">
+                                                        Pair with {nearestShopOutsideRadius.shop.name}
+                                                    </button>
+                                                </div>
+                                            )}
+                                            {shops.map(s => (
+                                                <button key={s.id} type="button" onClick={() => { handleSelectBranch(s.id); setShowSetupModal(false); }} className={`w-full p-3.5 rounded-2xl border text-left transition flex items-center justify-between ${selectedShopId === s.id ? 'bg-blue-600/20 border-blue-500 text-white shadow-lg' : 'bg-slate-800/70 hover:bg-slate-800 border-slate-700 text-slate-200'}`}>
+                                                    <div>
+                                                        <div className="font-bold text-sm">{s.name}</div>
+                                                        <div className="text-[11px] text-slate-400">{s.location || `Branch ID: ${s.mappedShop || s.id}`}</div>
+                                                    </div>
+                                                    <i className={`fas ${selectedShopId === s.id ? 'fa-check-circle text-blue-400' : 'fa-chevron-right text-slate-500'}`}></i>
+                                                </button>
+                                            ))}
+                                        </>
+                                    ) : (
+                                        <div className="bg-slate-950/60 border border-slate-800 rounded-2xl p-3.5 space-y-2">
+                                            <div className="text-[11px] text-slate-400">Enter your <strong>Branch ID</strong> directly (or open POS Terminal on this device to auto-pair):</div>
+                                            <div className="flex gap-2">
+                                                <input type="text" value={manualShopIdInput} onChange={e => setManualShopIdInput(e.target.value.trim())} placeholder="Paste Shop ID..." className="flex-1 bg-slate-900 text-white px-3 py-2 rounded-xl border border-slate-700 text-xs font-mono outline-none focus:border-blue-500" />
+                                                <button type="button" onClick={() => { if (manualShopIdInput) { handleSelectBranch(manualShopIdInput); setShowSetupModal(false); } }} className="px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-black text-xs">Pair</button>
+                                            </div>
+                                        </div>
+                                    )}
+                                </div>
+
+                                {selectedShopId && (
+                                    <button type="button" onClick={() => setShowSetupModal(false)} className="w-full py-3.5 rounded-2xl bg-blue-600 hover:bg-blue-500 text-white font-black text-sm shadow-lg transition">
+                                        Launch Customer Display
+                                    </button>
                                 )}
                             </div>
-
-                            {selectedShopId && (
-                                <button type="button" onClick={() => setShowSetupModal(false)} className="w-full py-3.5 rounded-2xl bg-blue-600 hover:bg-blue-500 text-white font-black text-sm shadow-lg transition">
-                                    Launch Customer Display
-                                </button>
-                            )}
                         </div>
                     </div>
                 );
@@ -1674,146 +1801,148 @@
 
             // MAIN LIVE CUSTOMER DISPLAY INTERFACE
             return (
-                <div className="h-screen h-[100dvh] w-screen bg-slate-950 text-white flex flex-col overflow-hidden select-none">
-                    {/* TOP STATUS BAR */}
-                    <header className="h-14 sm:h-16 px-4 sm:px-6 bg-slate-900/90 border-b border-slate-800 flex items-center justify-between shrink-0 z-20">
-                        <div className="flex items-center gap-3 min-w-0">
-                            <div
-                                onDoubleClick={() => setShowSetupModal(true)}
-                                className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-gradient-to-br from-blue-600 to-indigo-700 flex items-center justify-center text-white font-black text-sm shadow-md cursor-pointer shrink-0"
-                                title="Double-tap to change branch"
-                            >
-                                POS
+                <div className="flex-1 w-full h-full min-h-0 bg-slate-950 text-white flex flex-col overflow-hidden select-none">
+                    {/* TOP STATUS BAR (Safe-Area Aware for PWA Add-to-Home-Screen & Full-Screen) */}
+                    <header className="safe-header bg-slate-900/95 border-b border-slate-800 shrink-0 sticky top-0 z-30">
+                        <div className="h-14 sm:h-16 px-3 sm:px-6 flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-3 min-w-0">
+                                <div
+                                    onDoubleClick={() => setShowSetupModal(true)}
+                                    className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-gradient-to-br from-blue-600 to-indigo-700 flex items-center justify-center text-white font-black text-sm shadow-md cursor-pointer shrink-0"
+                                    title="Double-tap to change branch"
+                                >
+                                    POS
+                                </div>
+                                <div className="min-w-0">
+                                    <div className="flex items-center gap-2">
+                                        <h1 className="text-sm sm:text-base font-black text-white truncate">{resolvedShopName}</h1>
+                                        <span className={`w-2 h-2 rounded-full shrink-0 ${isOnline ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'}`}></span>
+                                        <span className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-800 border border-slate-700 text-[10px] font-mono font-bold text-emerald-300">
+                                            <i className={`fas ${syncChannelBadge.includes('0ms') ? 'fa-bolt text-amber-400' : 'fa-cloud text-sky-400'}`}></i>
+                                            {syncChannelBadge}{syncChannelBadge !== 'Standby' ? ` (${lastLatencyMs}ms)` : ''}
+                                        </span>
+                                        <button
+                                            type="button"
+                                            onClick={() => window.SolarisKeepAwakeManager?.engage()}
+                                            className={`hidden md:inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] font-bold transition ${
+                                                keepAwakeState.isActive
+                                                    ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                                                    : 'bg-amber-500/20 text-amber-300 border-amber-500/40 animate-pulse cursor-pointer'
+                                            }`}
+                                        >
+                                            <i className={`fas ${keepAwakeState.isActive ? 'fa-sun text-amber-300' : 'fa-moon text-amber-400'}`}></i>
+                                            <span>{keepAwakeState.isActive ? 'Always Awake' : 'Tap: Keep Awake'}</span>
+                                        </button>
+                                    </div>
+                                    <div className="text-[10px] sm:text-xs text-slate-400 font-mono truncate">
+                                        {deviceId} • Rate: $1 = ៛{resolvedExchangeRate.toLocaleString()}
+                                    </div>
+                                </div>
                             </div>
-                            <div className="min-w-0">
-                                <div className="flex items-center gap-2">
-                                    <h1 className="text-sm sm:text-base font-black text-white truncate">{resolvedShopName}</h1>
-                                    <span className={`w-2 h-2 rounded-full shrink-0 ${isOnline ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'}`}></span>
-                                    <span className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-800 border border-slate-700 text-[10px] font-mono font-bold text-emerald-300">
-                                        <i className={`fas ${syncChannelBadge.includes('0ms') ? 'fa-bolt text-amber-400' : 'fa-cloud text-sky-400'}`}></i>
-                                        {syncChannelBadge}{syncChannelBadge !== 'Standby' ? ` (${lastLatencyMs}ms)` : ''}
+
+                            <div className="hidden md:flex items-center gap-2">
+                                {currentStatus === 'CART' && (
+                                    <span className="px-3.5 py-1 rounded-full bg-blue-500/20 border border-blue-500/40 text-blue-300 text-xs font-black uppercase tracking-wider flex items-center gap-2">
+                                        <span className="w-2 h-2 rounded-full bg-blue-400 animate-ping"></span>
+                                        {sessionData?.checkoutStage === 'CASH_PAYMENT' ? 'Cashier Finalizing Payment' : 'Live Order in Progress'}
                                     </span>
+                                )}
+                                {currentStatus === 'ACTIVE' && (
+                                    <span className="px-3.5 py-1 rounded-full bg-red-500/20 border border-red-500/40 text-red-300 text-xs font-black uppercase tracking-wider flex items-center gap-2">
+                                        <span className="w-2 h-2 rounded-full bg-red-400 animate-ping"></span>
+                                        {isSplitPayment ? 'Scan KHQR for Split Balance' : 'Scan ABA KHQR to Pay'}
+                                    </span>
+                                )}
+                                {currentStatus === 'PAID' && (
+                                    <span className="px-3.5 py-1 rounded-full bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 text-xs font-black uppercase tracking-wider flex items-center gap-2">
+                                        <i className="fas fa-check-circle text-emerald-400"></i>
+                                        Payment Verified
+                                    </span>
+                                )}
+                                {currentStatus === 'IDLE' && (
+                                    <span className="px-3 py-1 rounded-full bg-slate-800 border border-slate-700 text-slate-400 text-xs font-bold">
+                                        Ready for Next Customer
+                                    </span>
+                                )}
+                            </div>
+
+                            <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+                                {audioNeedsTapUnlock && (
                                     <button
                                         type="button"
-                                        onClick={() => window.SolarisKeepAwakeManager?.engage()}
-                                        className={`hidden md:inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-[10px] font-bold transition ${
-                                            keepAwakeState.isActive
-                                                ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
-                                                : 'bg-amber-500/20 text-amber-300 border-amber-500/40 animate-pulse cursor-pointer'
-                                        }`}
+                                        onClick={() => {
+                                            warmUpAudioContext();
+                                            PaymentVoiceAnnouncer.unlockAudio();
+                                            setAudioNeedsTapUnlock(false);
+                                            PaymentVoiceAnnouncer.testVoice(voiceLang);
+                                        }}
+                                        className="h-8 sm:h-9 px-3 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-[11px] flex items-center gap-1.5 animate-pulse shadow-lg"
                                     >
-                                        <i className={`fas ${keepAwakeState.isActive ? 'fa-sun text-amber-300' : 'fa-moon text-amber-400'}`}></i>
-                                        <span>{keepAwakeState.isActive ? 'Always Awake' : 'Tap: Keep Awake'}</span>
+                                        <i className="fas fa-volume-up"></i>
+                                        <span>Tap to Enable Voice</span>
                                     </button>
-                                </div>
-                                <div className="text-[10px] sm:text-xs text-slate-400 font-mono truncate">
-                                    {deviceId} • Rate: $1 = ៛{resolvedExchangeRate.toLocaleString()}
-                                </div>
-                            </div>
-                        </div>
+                                )}
 
-                        <div className="hidden md:flex items-center gap-2">
-                            {currentStatus === 'CART' && (
-                                <span className="px-3.5 py-1 rounded-full bg-blue-500/20 border border-blue-500/40 text-blue-300 text-xs font-black uppercase tracking-wider flex items-center gap-2">
-                                    <span className="w-2 h-2 rounded-full bg-blue-400 animate-ping"></span>
-                                    {sessionData?.checkoutStage === 'CASH_PAYMENT' ? 'Cashier Finalizing Payment' : 'Live Order in Progress'}
-                                </span>
-                            )}
-                            {currentStatus === 'ACTIVE' && (
-                                <span className="px-3.5 py-1 rounded-full bg-red-500/20 border border-red-500/40 text-red-300 text-xs font-black uppercase tracking-wider flex items-center gap-2">
-                                    <span className="w-2 h-2 rounded-full bg-red-400 animate-ping"></span>
-                                    {isSplitPayment ? 'Scan KHQR for Split Balance' : 'Scan ABA KHQR to Pay'}
-                                </span>
-                            )}
-                            {currentStatus === 'PAID' && (
-                                <span className="px-3.5 py-1 rounded-full bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 text-xs font-black uppercase tracking-wider flex items-center gap-2">
-                                    <i className="fas fa-check-circle text-emerald-400"></i>
-                                    Payment Verified
-                                </span>
-                            )}
-                            {currentStatus === 'IDLE' && (
-                                <span className="px-3 py-1 rounded-full bg-slate-800 border border-slate-700 text-slate-400 text-xs font-bold">
-                                    Ready for Next Customer
-                                </span>
-                            )}
-                        </div>
+                                <div className="hidden sm:flex items-center px-2.5 h-8 sm:h-9 rounded-xl bg-slate-800/80 border border-slate-700 font-mono text-xs font-bold text-slate-300">
+                                    {clockStr}
+                                </div>
 
-                        <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-                            {audioNeedsTapUnlock && (
                                 <button
                                     type="button"
-                                    onClick={() => {
-                                        warmUpAudioContext();
-                                        PaymentVoiceAnnouncer.unlockAudio();
-                                        setAudioNeedsTapUnlock(false);
-                                        PaymentVoiceAnnouncer.testVoice(voiceLang);
-                                    }}
-                                    className="h-8 sm:h-9 px-3 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-[11px] flex items-center gap-1.5 animate-pulse shadow-lg"
+                                    onClick={() => handleSetVoiceLang(voiceLang === 'km' ? 'en' : 'km', true)}
+                                    className="h-8 sm:h-9 px-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-black text-slate-200 transition flex items-center gap-1"
+                                    title="Switch payment voice language (Khmer / English)"
                                 >
-                                    <i className="fas fa-volume-up"></i>
-                                    <span>Tap to Enable Voice</span>
+                                    <span>{voiceLang === 'km' ? '🇰🇭 KM' : '🇺🇸 EN'}</span>
                                 </button>
-                            )}
 
-                            <div className="hidden sm:flex items-center px-2.5 h-8 sm:h-9 rounded-xl bg-slate-800/80 border border-slate-700 font-mono text-xs font-bold text-slate-300">
-                                {clockStr}
+                                <button
+                                    type="button"
+                                    onClick={() => setIsMuted(prev => !prev)}
+                                    className={`w-8 h-8 sm:w-9 sm:h-9 rounded-xl border flex items-center justify-center transition ${
+                                        isMuted ? 'bg-red-500/15 border-red-500/40 text-red-400' : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-emerald-400'
+                                    }`}
+                                    title={isMuted ? 'Unmute audio & voice' : 'Mute audio & voice'}
+                                >
+                                    <i className={`fas ${isMuted ? 'fa-volume-xmark' : 'fa-volume-high'} text-xs sm:text-sm`}></i>
+                                </button>
+
+                                <button
+                                    type="button"
+                                    onClick={() => setShowInstallModal(true)}
+                                    className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-400 flex items-center justify-center transition"
+                                    title="Install as Kiosk App"
+                                >
+                                    <i className="fas fa-download text-xs sm:text-sm"></i>
+                                </button>
+
+                                <button
+                                    type="button"
+                                    onClick={toggleFullScreen}
+                                    className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 flex items-center justify-center transition"
+                                    title={isFullscreen ? 'Exit Full-Screen' : 'Enter Full-Screen'}
+                                >
+                                    <i className={`fas ${isFullscreen ? 'fa-compress' : 'fa-expand'} text-xs sm:text-sm`}></i>
+                                </button>
+
+                                <button
+                                    type="button"
+                                    onClick={() => setShowSetupModal(true)}
+                                    className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 flex items-center justify-center transition"
+                                    title="Display & Branch Settings"
+                                >
+                                    <i className="fas fa-sliders text-xs sm:text-sm"></i>
+                                </button>
                             </div>
-
-                            <button
-                                type="button"
-                                onClick={() => handleSetVoiceLang(voiceLang === 'km' ? 'en' : 'km', true)}
-                                className="h-8 sm:h-9 px-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs font-black text-slate-200 transition flex items-center gap-1"
-                                title="Switch payment voice language (Khmer / English)"
-                            >
-                                <span>{voiceLang === 'km' ? '🇰🇭 KM' : '🇺🇸 EN'}</span>
-                            </button>
-
-                            <button
-                                type="button"
-                                onClick={() => setIsMuted(prev => !prev)}
-                                className={`w-8 h-8 sm:w-9 sm:h-9 rounded-xl border flex items-center justify-center transition ${
-                                    isMuted ? 'bg-red-500/15 border-red-500/40 text-red-400' : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-emerald-400'
-                                }`}
-                                title={isMuted ? 'Unmute audio & voice' : 'Mute audio & voice'}
-                            >
-                                <i className={`fas ${isMuted ? 'fa-volume-xmark' : 'fa-volume-high'} text-xs sm:text-sm`}></i>
-                            </button>
-
-                            <button
-                                type="button"
-                                onClick={() => setShowInstallModal(true)}
-                                className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-sky-400 flex items-center justify-center transition"
-                                title="Install as Kiosk App"
-                            >
-                                <i className="fas fa-download text-xs sm:text-sm"></i>
-                            </button>
-
-                            <button
-                                type="button"
-                                onClick={toggleFullScreen}
-                                className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 flex items-center justify-center transition"
-                                title={isFullscreen ? 'Exit Full-Screen' : 'Enter Full-Screen'}
-                            >
-                                <i className={`fas ${isFullscreen ? 'fa-compress' : 'fa-expand'} text-xs sm:text-sm`}></i>
-                            </button>
-
-                            <button
-                                type="button"
-                                onClick={() => setShowSetupModal(true)}
-                                className="w-8 h-8 sm:w-9 sm:h-9 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 flex items-center justify-center transition"
-                                title="Display & Branch Settings"
-                            >
-                                <i className="fas fa-sliders text-xs sm:text-sm"></i>
-                            </button>
                         </div>
                     </header>
 
                     {/* MAIN DYNAMIC CONTENT AREA */}
-                    <main className="flex-1 flex flex-col overflow-hidden relative">
+                    <main className="flex-1 min-h-0 flex flex-col overflow-hidden relative safe-bottom">
                         {/* STATE 1: LIVE CART ORDER ITEMIZATION SCREEN */}
                         {currentStatus === 'CART' && (
-                            <div className="flex-1 flex flex-col lg:flex-row gap-4 sm:gap-5 p-4 sm:p-6 overflow-hidden animate-fade-scale">
-                                <div className="flex-1 bg-slate-900/80 border border-slate-800 rounded-3xl flex flex-col overflow-hidden shadow-xl">
+                            <div className="flex-1 min-h-0 flex flex-col lg:flex-row gap-4 sm:gap-5 p-4 sm:p-6 overflow-hidden animate-fade-scale">
+                                <div className="flex-1 min-h-0 bg-slate-900/80 border border-slate-800 rounded-3xl flex flex-col overflow-hidden shadow-xl">
                                     <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between bg-slate-900/95 shrink-0">
                                         <div className="flex items-center gap-3">
                                             <div className="w-10 h-10 rounded-xl bg-blue-600/20 border border-blue-500/40 text-blue-400 flex items-center justify-center">
@@ -1834,7 +1963,7 @@
                                         )}
                                     </div>
 
-                                    <div ref={cartScrollRef} className="flex-1 overflow-y-auto p-4 space-y-2.5 no-scrollbar">
+                                    <div ref={cartScrollRef} className="flex-1 min-h-0 overflow-y-auto p-4 space-y-2.5 no-scrollbar">
                                         {cartItems.length > 0 ? (
                                             cartItems.map((item, idx) => {
                                                 const qty = Number(item.quantity) || 1;
@@ -1935,179 +2064,181 @@
 
                         {/* STATE 2: ACTIVE ABA KHQR CHECKOUT SCREEN */}
                         {currentStatus === 'ACTIVE' && (
-                            <div className="flex-1 flex flex-col lg:flex-row items-center justify-center gap-6 p-4 sm:p-6 overflow-y-auto animate-fade-scale">
-                                <div className="w-full max-w-md lg:w-80 xl:w-96 flex flex-col gap-4 shrink-0">
-                                    <div className="bg-slate-900/90 border border-slate-800 rounded-3xl p-5 space-y-4 shadow-xl">
-                                        <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+                            <div className="flex-1 min-h-0 overflow-y-auto p-4 sm:p-6 animate-fade-scale">
+                                <div className="min-h-full w-full flex flex-col lg:flex-row items-center justify-center gap-6">
+                                    <div className="w-full max-w-md lg:w-80 xl:w-96 flex flex-col gap-4 shrink-0">
+                                        <div className="bg-slate-900/90 border border-slate-800 rounded-3xl p-5 space-y-4 shadow-xl">
+                                            <div className="flex items-center justify-between border-b border-slate-800 pb-3">
+                                                <div>
+                                                    <span className="text-[11px] font-black uppercase tracking-wider text-red-400 block">Please Scan to Pay</span>
+                                                    <h2 className="text-lg font-black text-white">ស្កេន QR ដើម្បីបង់ប្រាក់</h2>
+                                                </div>
+                                                <div className={`px-3 py-1.5 rounded-xl font-mono text-xs font-black border flex items-center gap-1.5 ${remainingSec <= 30 ? 'bg-red-500/20 text-red-300 border-red-500/40 animate-pulse' : 'bg-slate-800 text-emerald-400 border-slate-700'}`}>
+                                                    <i className="far fa-clock"></i>
+                                                    <span>{remainingSec > 0 ? `${String(Math.floor(remainingSec / 60)).padStart(2, '0')}:${String(remainingSec % 60).padStart(2, '0')}` : 'EXPIRED'}</span>
+                                                </div>
+                                            </div>
+
+                                            {isSplitPayment && splitCashKhr > 0 && (
+                                                <div className="bg-purple-500/15 border border-purple-500/35 rounded-xl px-3 py-2 text-xs flex items-center justify-between">
+                                                    <span className="text-purple-200 font-bold">Cash Paid: ៛{splitCashKhr.toLocaleString()}</span>
+                                                    <span className="text-sky-300 font-black">KHQR Balance</span>
+                                                </div>
+                                            )}
+
                                             <div>
-                                                <span className="text-[11px] font-black uppercase tracking-wider text-red-400 block">Please Scan to Pay</span>
-                                                <h2 className="text-lg font-black text-white">ស្កេន QR ដើម្បីបង់ប្រាក់</h2>
-                                            </div>
-                                            <div className={`px-3 py-1.5 rounded-xl font-mono text-xs font-black border flex items-center gap-1.5 ${remainingSec <= 30 ? 'bg-red-500/20 text-red-300 border-red-500/40 animate-pulse' : 'bg-slate-800 text-emerald-400 border-slate-700'}`}>
-                                                <i className="far fa-clock"></i>
-                                                <span>{remainingSec > 0 ? `${String(Math.floor(remainingSec / 60)).padStart(2, '0')}:${String(remainingSec % 60).padStart(2, '0')}` : 'EXPIRED'}</span>
-                                            </div>
-                                        </div>
-
-                                        {isSplitPayment && splitCashKhr > 0 && (
-                                            <div className="bg-purple-500/15 border border-purple-500/35 rounded-xl px-3 py-2 text-xs flex items-center justify-between">
-                                                <span className="text-purple-200 font-bold">Cash Paid: ៛{splitCashKhr.toLocaleString()}</span>
-                                                <span className="text-sky-300 font-black">KHQR Balance</span>
-                                            </div>
-                                        )}
-
-                                        <div>
-                                            <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">Tap to Switch QR Currency (KHR / USD)</label>
-                                            <div className="grid grid-cols-2 gap-2 bg-slate-950 p-1.5 rounded-2xl border border-slate-800">
-                                                <button type="button" onClick={() => setDisplayCurrency('KHR')} className={`py-2.5 rounded-xl text-xs font-black transition ${displayCurrency === 'KHR' ? 'bg-[#004459] text-white shadow-lg border border-sky-400/30' : 'text-slate-400 hover:text-white'}`}>
-                                                    🇰🇭 KHR (៛)
-                                                </button>
-                                                <button type="button" onClick={() => setDisplayCurrency('USD')} className={`py-2.5 rounded-xl text-xs font-black transition ${displayCurrency === 'USD' ? 'bg-[#26A9C8] text-white shadow-lg' : 'text-slate-400 hover:text-white'}`}>
-                                                    🇺🇸 USD ($)
-                                                </button>
-                                            </div>
-                                        </div>
-
-                                        <div className="bg-slate-950 border border-slate-800 rounded-2xl p-4 text-center space-y-1">
-                                            <div className="text-[11px] font-bold uppercase text-slate-400">Amount to Pay ({displayCurrency})</div>
-                                            {displayCurrency === 'KHR' ? (
-                                                <>
-                                                    <div className="text-3xl sm:text-4xl font-black text-emerald-400 font-mono">៛{amountKhr.toLocaleString()}</div>
-                                                    <div className="text-xs font-mono text-sky-400 font-bold">≈ ${amountUsd} USD</div>
-                                                </>
-                                            ) : (
-                                                <>
-                                                    <div className="text-3xl sm:text-4xl font-black text-sky-400 font-mono">${amountUsd}</div>
-                                                    <div className="text-xs font-mono text-emerald-400 font-bold">≈ ៛{amountKhr.toLocaleString()} KHR</div>
-                                                </>
-                                            )}
-                                        </div>
-
-                                        {cartItems.length > 0 && (
-                                            <div className="border-t border-slate-800 pt-3">
-                                                <div className="text-[11px] font-bold uppercase text-slate-400 mb-2 flex justify-between">
-                                                    <span>Order Summary ({totalItemQty} items)</span>
-                                                    {sessionData?.invoiceNo && <span className="font-mono text-slate-500">{sessionData.invoiceNo}</span>}
-                                                </div>
-                                                <div className="max-h-36 overflow-y-auto space-y-1.5 pr-1 text-xs">
-                                                    {cartItems.map((item, i) => (
-                                                        <div key={item.productId || i} className="flex justify-between text-slate-300">
-                                                            <span className="truncate pr-2">{item.quantity}× {item.name}</span>
-                                                            <span className="font-mono font-bold text-slate-200 shrink-0">៛{((Number(item.price) || 0) * (Number(item.quantity) || 1)).toLocaleString()}</span>
-                                                        </div>
-                                                    ))}
+                                                <label className="block text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1.5">Tap to Switch QR Currency (KHR / USD)</label>
+                                                <div className="grid grid-cols-2 gap-2 bg-slate-950 p-1.5 rounded-2xl border border-slate-800">
+                                                    <button type="button" onClick={() => setDisplayCurrency('KHR')} className={`py-2.5 rounded-xl text-xs font-black transition ${displayCurrency === 'KHR' ? 'bg-[#004459] text-white shadow-lg border border-sky-400/30' : 'text-slate-400 hover:text-white'}`}>
+                                                        🇰🇭 KHR (៛)
+                                                    </button>
+                                                    <button type="button" onClick={() => setDisplayCurrency('USD')} className={`py-2.5 rounded-xl text-xs font-black transition ${displayCurrency === 'USD' ? 'bg-[#26A9C8] text-white shadow-lg' : 'text-slate-400 hover:text-white'}`}>
+                                                        🇺🇸 USD ($)
+                                                    </button>
                                                 </div>
                                             </div>
-                                        )}
-                                    </div>
-                                </div>
 
-                                {/* Official ABA PAY Standee Card (<1ms Vector SVG QR) */}
-                                <div className="w-full max-w-[360px] rounded-[26px] overflow-hidden shadow-[0_25px_70px_rgba(0,68,89,0.65)] bg-[#004459] p-[7px] relative select-none border border-[#005a75] shrink-0">
-                                    <div className="bg-white w-full h-full relative pt-5 pb-4 px-5 flex flex-col items-center overflow-hidden rounded-[19px]" style={{ clipPath: 'polygon(20px 0, 100% 0, 100% 100%, 0 100%, 0 20px)' }}>
-                                        <div className="flex items-center justify-center tracking-tight leading-none">
-                                            <span className="text-[32px] font-black text-[#004861] tracking-[0.04em]">ABA</span>
-                                            <span className="inline-block w-[5px] h-[13px] bg-[#D9232E] -mt-4 mx-[3px] rounded-[1px]"></span>
-                                            <span className="text-[32px] font-black text-[#26A9C8] tracking-[0.06em] ml-1">PAY</span>
-                                        </div>
-                                        <div className="text-[13px] italic font-medium text-stone-800 mt-1 mb-2.5 tracking-wide">Scan. Pay. Done.</div>
-
-                                        <div className="mb-2.5 px-3.5 py-1 rounded-full bg-stone-100 border border-stone-200 flex items-center gap-2 shadow-inner">
-                                            {displayCurrency === 'KHR' ? (
-                                                <>
-                                                    <span className="text-sm font-black text-[#004861]">{amountKhr.toLocaleString()} ៛</span>
-                                                    <span className="text-stone-300">•</span>
-                                                    <span className="text-xs font-bold text-[#26A9C8]">≈ ${amountUsd}</span>
-                                                </>
-                                            ) : (
-                                                <>
-                                                    <span className="text-sm font-black text-[#26A9C8]">${amountUsd}</span>
-                                                    <span className="text-stone-300">•</span>
-                                                    <span className="text-xs font-bold text-[#004861]">≈ {amountKhr.toLocaleString()} ៛</span>
-                                                </>
-                                            )}
-                                        </div>
-
-                                        <div className="relative my-1 flex flex-col items-center justify-center">
-                                            <div
-                                                role={activeQrImageUrl ? 'button' : undefined}
-                                                tabIndex={activeQrImageUrl ? 0 : undefined}
-                                                onClick={() => activeQrImageUrl && setShowEnlargedQrModal(true)}
-                                                onKeyDown={(e) => { if (activeQrImageUrl && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); setShowEnlargedQrModal(true); } }}
-                                                className={`relative w-52 h-52 sm:w-56 sm:h-56 flex items-center justify-center bg-white rounded-xl overflow-hidden ${activeQrImageUrl ? 'cursor-pointer transition-transform active:scale-[0.985]' : ''}`}
-                                            >
-                                                {activeQrImageUrl ? (
+                                            <div className="bg-slate-950 border border-slate-800 rounded-2xl p-4 text-center space-y-1">
+                                                <div className="text-[11px] font-bold uppercase text-slate-400">Amount to Pay ({displayCurrency})</div>
+                                                {displayCurrency === 'KHR' ? (
                                                     <>
-                                                        <img
-                                                            src={activeQrImageUrl}
-                                                            alt="ABA KHQR Code"
-                                                            decoding="sync"
-                                                            draggable={false}
-                                                            className="w-52 h-52 sm:w-56 sm:h-56 object-contain"
-                                                        />
-                                                        {baseEmvPayload && (
-                                                            <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
-                                                                <div className="w-7 h-7 rounded-full bg-white p-[2px] shadow-sm flex items-center justify-center">
-                                                                    <div className="w-full h-full rounded-full bg-[#E1232E] flex items-center justify-center">
-                                                                        <svg viewBox="0 0 36 36" className="w-3.5 h-3.5 text-white">
-                                                                            <rect x="9.5" y="9.5" width="17" height="17" rx="1.5" fill="none" stroke="currentColor" strokeWidth="2.4" />
-                                                                            <rect x="9.5" y="9.5" width="17" height="17" rx="1.5" fill="none" stroke="currentColor" strokeWidth="2.4" transform="rotate(45 18 18)" />
-                                                                            <path d="M20.5 14.8 A 4.2 4.2 0 1 0 20.5 21.2" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" />
-                                                                        </svg>
-                                                                    </div>
-                                                                </div>
-                                                            </div>
-                                                        )}
+                                                        <div className="text-3xl sm:text-4xl font-black text-emerald-400 font-mono">៛{amountKhr.toLocaleString()}</div>
+                                                        <div className="text-xs font-mono text-sky-400 font-bold">≈ ${amountUsd} USD</div>
                                                     </>
                                                 ) : (
-                                                    <div className="w-52 h-52 sm:w-56 sm:h-56 rounded-xl border-2 border-dashed border-stone-300 flex flex-col items-center justify-center text-stone-400 p-4 text-center text-xs">
-                                                        <i className="fas fa-qrcode text-3xl mb-2 opacity-40"></i>
-                                                        <span>KHQR Not Configured for Branch</span>
+                                                    <>
+                                                        <div className="text-3xl sm:text-4xl font-black text-sky-400 font-mono">${amountUsd}</div>
+                                                        <div className="text-xs font-mono text-emerald-400 font-bold">≈ ៛{amountKhr.toLocaleString()} KHR</div>
+                                                    </>
+                                                )}
+                                            </div>
+
+                                            {cartItems.length > 0 && (
+                                                <div className="border-t border-slate-800 pt-3">
+                                                    <div className="text-[11px] font-bold uppercase text-slate-400 mb-2 flex justify-between">
+                                                        <span>Order Summary ({totalItemQty} items)</span>
+                                                        {sessionData?.invoiceNo && <span className="font-mono text-slate-500">{sessionData.invoiceNo}</span>}
+                                                    </div>
+                                                    <div className="max-h-36 overflow-y-auto space-y-1.5 pr-1 text-xs">
+                                                        {cartItems.map((item, i) => (
+                                                            <div key={item.productId || i} className="flex justify-between text-slate-300">
+                                                                <span className="truncate pr-2">{item.quantity}× {item.name}</span>
+                                                                <span className="font-mono font-bold text-slate-200 shrink-0">៛{((Number(item.price) || 0) * (Number(item.quantity) || 1)).toLocaleString()}</span>
+                                                            </div>
+                                                        ))}
+                                                    </div>
+                                                </div>
+                                            )}
+                                        </div>
+                                    </div>
+
+                                    {/* Official ABA PAY Standee Card (<1ms Vector SVG QR) */}
+                                    <div className="w-full max-w-[360px] rounded-[26px] overflow-hidden shadow-[0_25px_70px_rgba(0,68,89,0.65)] bg-[#004459] p-[7px] relative select-none border border-[#005a75] shrink-0">
+                                        <div className="bg-white w-full h-full relative pt-5 pb-4 px-5 flex flex-col items-center overflow-hidden rounded-[19px]" style={{ clipPath: 'polygon(20px 0, 100% 0, 100% 100%, 0 100%, 0 20px)' }}>
+                                            <div className="flex items-center justify-center tracking-tight leading-none">
+                                                <span className="text-[32px] font-black text-[#004861] tracking-[0.04em]">ABA</span>
+                                                <span className="inline-block w-[5px] h-[13px] bg-[#D9232E] -mt-4 mx-[3px] rounded-[1px]"></span>
+                                                <span className="text-[32px] font-black text-[#26A9C8] tracking-[0.06em] ml-1">PAY</span>
+                                            </div>
+                                            <div className="text-[13px] italic font-medium text-stone-800 mt-1 mb-2.5 tracking-wide">Scan. Pay. Done.</div>
+
+                                            <div className="mb-2.5 px-3.5 py-1 rounded-full bg-stone-100 border border-stone-200 flex items-center gap-2 shadow-inner">
+                                                {displayCurrency === 'KHR' ? (
+                                                    <>
+                                                        <span className="text-sm font-black text-[#004861]">{amountKhr.toLocaleString()} ៛</span>
+                                                        <span className="text-stone-300">•</span>
+                                                        <span className="text-xs font-bold text-[#26A9C8]">≈ ${amountUsd}</span>
+                                                    </>
+                                                ) : (
+                                                    <>
+                                                        <span className="text-sm font-black text-[#26A9C8]">${amountUsd}</span>
+                                                        <span className="text-stone-300">•</span>
+                                                        <span className="text-xs font-bold text-[#004861]">≈ {amountKhr.toLocaleString()} ៛</span>
+                                                    </>
+                                                )}
+                                            </div>
+
+                                            <div className="relative my-1 flex flex-col items-center justify-center">
+                                                <div
+                                                    role={activeQrImageUrl ? 'button' : undefined}
+                                                    tabIndex={activeQrImageUrl ? 0 : undefined}
+                                                    onClick={() => activeQrImageUrl && setShowEnlargedQrModal(true)}
+                                                    onKeyDown={(e) => { if (activeQrImageUrl && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); setShowEnlargedQrModal(true); } }}
+                                                    className={`relative w-52 h-52 sm:w-56 sm:h-56 flex items-center justify-center bg-white rounded-xl overflow-hidden ${activeQrImageUrl ? 'cursor-pointer transition-transform active:scale-[0.985]' : ''}`}
+                                                >
+                                                    {activeQrImageUrl ? (
+                                                        <>
+                                                            <img
+                                                                src={activeQrImageUrl}
+                                                                alt="ABA KHQR Code"
+                                                                decoding="sync"
+                                                                draggable={false}
+                                                                className="w-52 h-52 sm:w-56 sm:h-56 object-contain"
+                                                            />
+                                                            {baseEmvPayload && (
+                                                                <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
+                                                                    <div className="w-7 h-7 rounded-full bg-white p-[2px] shadow-sm flex items-center justify-center">
+                                                                        <div className="w-full h-full rounded-full bg-[#E1232E] flex items-center justify-center">
+                                                                            <svg viewBox="0 0 36 36" className="w-3.5 h-3.5 text-white">
+                                                                                <rect x="9.5" y="9.5" width="17" height="17" rx="1.5" fill="none" stroke="currentColor" strokeWidth="2.4" />
+                                                                                <rect x="9.5" y="9.5" width="17" height="17" rx="1.5" fill="none" stroke="currentColor" strokeWidth="2.4" transform="rotate(45 18 18)" />
+                                                                                <path d="M20.5 14.8 A 4.2 4.2 0 1 0 20.5 21.2" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" />
+                                                                            </svg>
+                                                                        </div>
+                                                                    </div>
+                                                                </div>
+                                                            )}
+                                                        </>
+                                                    ) : (
+                                                        <div className="w-52 h-52 sm:w-56 sm:h-56 rounded-xl border-2 border-dashed border-stone-300 flex flex-col items-center justify-center text-stone-400 p-4 text-center text-xs">
+                                                            <i className="fas fa-qrcode text-3xl mb-2 opacity-40"></i>
+                                                            <span>KHQR Not Configured for Branch</span>
+                                                        </div>
+                                                    )}
+                                                </div>
+
+                                                {activeQrImageUrl && (
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => setShowEnlargedQrModal(true)}
+                                                        className="mt-2 inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-stone-100 hover:bg-sky-50 text-[#004861] hover:text-[#26A9C8] border border-stone-200 hover:border-sky-300 text-[11px] font-extrabold tracking-wide transition active:scale-95"
+                                                    >
+                                                        <i className="fas fa-expand-alt text-[10px]"></i>
+                                                        <span>Enlarge QR • ពង្រីក QR</span>
+                                                    </button>
+                                                )}
+                                            </div>
+
+                                            <div className="mt-2 text-center z-10">
+                                                <div className="text-[15px] font-extrabold text-stone-800 tracking-wide uppercase leading-snug">
+                                                    {String(accountName).toUpperCase()}
+                                                </div>
+                                                <div className="text-[10.5px] font-bold text-stone-500 mt-0.5 tracking-wider">MID: {displayMid}</div>
+                                                {(khrAccount || usdAccount) && (
+                                                    <div className="text-[10px] font-mono font-bold text-stone-400 mt-0.5">
+                                                        {displayCurrency === 'USD' ? `USD: ${usdAccount || 'N/A'}` : `KHR: ${khrAccount || 'N/A'}`}
                                                     </div>
                                                 )}
                                             </div>
 
-                                            {activeQrImageUrl && (
-                                                <button
-                                                    type="button"
-                                                    onClick={() => setShowEnlargedQrModal(true)}
-                                                    className="mt-2 inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-stone-100 hover:bg-sky-50 text-[#004861] hover:text-[#26A9C8] border border-stone-200 hover:border-sky-300 text-[11px] font-extrabold tracking-wide transition active:scale-95"
-                                                >
-                                                    <i className="fas fa-expand-alt text-[10px]"></i>
-                                                    <span>Enlarge QR • ពង្រីក QR</span>
-                                                </button>
-                                            )}
-                                        </div>
-
-                                        <div className="mt-2 text-center z-10">
-                                            <div className="text-[15px] font-extrabold text-stone-800 tracking-wide uppercase leading-snug">
-                                                {String(accountName).toUpperCase()}
-                                            </div>
-                                            <div className="text-[10.5px] font-bold text-stone-500 mt-0.5 tracking-wider">MID: {displayMid}</div>
-                                            {(khrAccount || usdAccount) && (
-                                                <div className="text-[10px] font-mono font-bold text-stone-400 mt-0.5">
-                                                    {displayCurrency === 'USD' ? `USD: ${usdAccount || 'N/A'}` : `KHR: ${khrAccount || 'N/A'}`}
+                                            <div className="w-full mt-4 pt-2.5 flex items-end justify-start gap-3 z-10 pr-10 border-t border-stone-100">
+                                                <div className="flex flex-col items-start pr-3 border-r border-stone-300">
+                                                    <span className="text-[7.5px] italic text-stone-500 leading-none mb-0.5">Member of</span>
+                                                    <span className="text-[13px] font-black tracking-wider text-[#E1232E] leading-none">KHQR</span>
                                                 </div>
-                                            )}
-                                        </div>
-
-                                        <div className="w-full mt-4 pt-2.5 flex items-end justify-start gap-3 z-10 pr-10 border-t border-stone-100">
-                                            <div className="flex flex-col items-start pr-3 border-r border-stone-300">
-                                                <span className="text-[7.5px] italic text-stone-500 leading-none mb-0.5">Member of</span>
-                                                <span className="text-[13px] font-black tracking-wider text-[#E1232E] leading-none">KHQR</span>
-                                            </div>
-                                            <div className="flex flex-col items-start">
-                                                <span className="text-[7.5px] italic text-stone-500 leading-none mb-0.5">Accepted here</span>
-                                                <div className="flex items-center gap-1">
-                                                    <div className="h-[17px] px-1.5 rounded-[3px] bg-[#26A9C8] text-white flex items-center justify-center text-[6.5px] font-black tracking-wider">ABA PAY</div>
-                                                    <div className="h-[17px] px-1.5 rounded-[3px] bg-white border border-stone-200 flex items-center justify-center text-[6.5px] font-black italic text-[#1A1F71]">all banks</div>
+                                                <div className="flex flex-col items-start">
+                                                    <span className="text-[7.5px] italic text-stone-500 leading-none mb-0.5">Accepted here</span>
+                                                    <div className="flex items-center gap-1">
+                                                        <div className="h-[17px] px-1.5 rounded-[3px] bg-[#26A9C8] text-white flex items-center justify-center text-[6.5px] font-black tracking-wider">ABA PAY</div>
+                                                        <div className="h-[17px] px-1.5 rounded-[3px] bg-white border border-stone-200 flex items-center justify-center text-[6.5px] font-black italic text-[#1A1F71]">all banks</div>
+                                                    </div>
                                                 </div>
                                             </div>
-                                        </div>
 
-                                        <div className="absolute -bottom-8 -right-8 w-24 h-24 pointer-events-none z-0">
-                                            <div className="w-full h-full rounded-[22px] border-[12px] border-[#D9232E] transform rotate-[18deg] flex items-center justify-center">
-                                                <div className="w-10 h-10 rounded-[10px] bg-[#D9232E]"></div>
+                                            <div className="absolute -bottom-8 -right-8 w-24 h-24 pointer-events-none z-0">
+                                                <div className="w-full h-full rounded-[22px] border-[12px] border-[#D9232E] transform rotate-[18deg] flex items-center justify-center">
+                                                    <div className="w-10 h-10 rounded-[10px] bg-[#D9232E]"></div>
+                                                </div>
                                             </div>
                                         </div>
                                     </div>
@@ -2116,11 +2247,11 @@
                                 {showEnlargedQrModal && activeQrImageUrl && (
                                     <div
                                         onClick={() => setShowEnlargedQrModal(false)}
-                                        className="fixed inset-0 z-50 bg-slate-950/92 backdrop-blur-md flex items-center justify-center p-4 animate-fade-scale"
+                                        className="fixed inset-0 z-50 bg-slate-950/92 backdrop-blur-md flex items-center justify-center p-4 safe-screen overflow-y-auto animate-fade-scale"
                                     >
                                         <div
                                             onClick={(e) => e.stopPropagation()}
-                                            className="bg-white text-slate-900 rounded-[28px] max-w-[400px] w-full p-5 sm:p-6 shadow-[0_30px_90px_rgba(0,0,0,0.85)] border-2 border-slate-200 flex flex-col items-center text-center relative"
+                                            className="bg-white text-slate-900 rounded-[28px] max-w-[400px] w-full p-5 sm:p-6 shadow-[0_30px_90px_rgba(0,0,0,0.85)] border-2 border-slate-200 flex flex-col items-center text-center relative my-auto"
                                         >
                                             <div className="w-full flex items-center justify-between mb-3">
                                                 <div className="flex items-center gap-2">
@@ -2184,89 +2315,94 @@
 
                         {/* STATE 3: CELEBRATORY PAID / THANK YOU SCREEN */}
                         {currentStatus === 'PAID' && (
-                            <div className="flex-1 flex items-center justify-center p-4 sm:p-6 animate-fade-scale">
-                                <div className="bg-white text-slate-900 rounded-[2.2rem] max-w-md w-full p-6 sm:p-8 shadow-[0_25px_80px_rgba(16,185,129,0.45)] border-4 border-emerald-400 text-center relative overflow-hidden">
-                                    <div className="relative w-24 h-24 mx-auto mb-4 flex items-center justify-center">
-                                        <div className="absolute inset-0 rounded-full bg-emerald-400/25 animate-ping"></div>
-                                        <div className="relative w-20 h-20 rounded-full bg-gradient-to-br from-emerald-400 to-emerald-600 text-white flex items-center justify-center shadow-lg border-4 border-white">
-                                            <i className="fas fa-check text-4xl"></i>
+                            <div className="flex-1 min-h-0 overflow-y-auto p-4 sm:p-6 animate-fade-scale">
+                                <div className="min-h-full flex items-center justify-center">
+                                    <div className="bg-white text-slate-900 rounded-[2.2rem] max-w-md w-full p-6 sm:p-8 shadow-[0_25px_80px_rgba(16,185,129,0.45)] border-4 border-emerald-400 text-center relative overflow-hidden">
+                                        <div className="relative w-24 h-24 mx-auto mb-4 flex items-center justify-center">
+                                            <div className="absolute inset-0 rounded-full bg-emerald-400/25 animate-ping"></div>
+                                            <div className="relative w-20 h-20 rounded-full bg-gradient-to-br from-emerald-400 to-emerald-600 text-white flex items-center justify-center shadow-lg border-4 border-white">
+                                                <i className="fas fa-check text-4xl"></i>
+                                            </div>
                                         </div>
-                                    </div>
-                                    <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 text-xs font-black uppercase tracking-widest mb-2">
-                                        <i className="fas fa-shield-check"></i>
-                                        <span>Payment Verified</span>
-                                    </div>
-                                    <h2 className="text-3xl sm:text-4xl font-black text-slate-900 tracking-tight">Thank You! 🙏✨</h2>
-                                    <p className="text-sm font-black text-amber-600 mt-1">សូមអរគុណចំពោះការគាំទ្រ!</p>
-
-                                    <div className="mt-5 bg-slate-50 rounded-2xl p-4 border border-slate-200 text-left space-y-2.5 text-xs sm:text-sm">
-                                        <div className="flex justify-between items-center border-b border-slate-200 pb-2.5">
-                                            <span className="font-bold text-slate-400 uppercase text-[11px]">Amount Paid</span>
-                                            <span className="text-2xl font-black text-emerald-600 font-mono">
-                                                {sessionData?.amountDisplay || `៛${amountKhr.toLocaleString()}`}
-                                            </span>
+                                        <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 text-xs font-black uppercase tracking-widest mb-2">
+                                            <i className="fas fa-shield-check"></i>
+                                            <span>Payment Verified</span>
                                         </div>
-                                        {sessionData?.payerDisplay && (
-                                            <div className="flex justify-between items-center">
-                                                <span className="text-slate-500 font-semibold">Paid By</span>
-                                                <span className="font-black text-slate-900 truncate max-w-[210px]">{sessionData.payerDisplay}</span>
-                                            </div>
-                                        )}
-                                        {sessionData?.invoiceNo && (
-                                            <div className="flex justify-between items-center">
-                                                <span className="text-slate-500 font-semibold">Invoice No.</span>
-                                                <span className="font-mono font-bold text-slate-800">{sessionData.invoiceNo}</span>
-                                            </div>
-                                        )}
-                                        {sessionData?.apv && (
-                                            <div className="flex justify-between items-center">
-                                                <span className="text-slate-500 font-semibold">ABA APV</span>
-                                                <span className="font-mono font-black text-emerald-700 bg-emerald-100 px-2 py-0.5 rounded">{sessionData.apv}</span>
-                                            </div>
-                                        )}
-                                    </div>
+                                        <h2 className="text-3xl sm:text-4xl font-black text-slate-900 tracking-tight">Thank You! 🙏✨</h2>
+                                        <p className="text-sm font-black text-amber-600 mt-1">សូមអរគុណចំពោះការគាំទ្រ!</p>
 
-                                    <button
-                                        type="button"
-                                        onClick={() => PaymentVoiceAnnouncer.announcePayment(sessionData, voiceLang, false)}
-                                        className="mt-4 inline-flex items-center gap-2 px-4 py-2 rounded-full bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 text-xs font-black transition active:scale-95"
-                                    >
-                                        <i className="fas fa-volume-high text-emerald-600"></i>
-                                        <span>{voiceLang === 'km' ? 'ស្តាប់ម្តងទៀត (ខ្មែរ)' : 'Replay Voice (EN)'}</span>
-                                    </button>
+                                        <div className="mt-5 bg-slate-50 rounded-2xl p-4 border border-slate-200 text-left space-y-2.5 text-xs sm:text-sm">
+                                            <div className="flex justify-between items-center border-b border-slate-200 pb-2.5">
+                                                <span className="font-bold text-slate-400 uppercase text-[11px]">Amount Paid</span>
+                                                <span className="text-2xl font-black text-emerald-600 font-mono">
+                                                    {sessionData?.amountDisplay || `៛${amountKhr.toLocaleString()}`}
+                                                </span>
+                                            </div>
+                                            {sessionData?.payerDisplay && (
+                                                <div className="flex justify-between items-center">
+                                                    <span className="text-slate-500 font-semibold">Paid By</span>
+                                                    <span className="font-black text-slate-900 truncate max-w-[210px]">{sessionData.payerDisplay}</span>
+                                                </div>
+                                            )}
+                                            {sessionData?.invoiceNo && (
+                                                <div className="flex justify-between items-center">
+                                                    <span className="text-slate-500 font-semibold">Invoice No.</span>
+                                                    <span className="font-mono font-bold text-slate-800">{sessionData.invoiceNo}</span>
+                                                </div>
+                                            )}
+                                            {sessionData?.apv && (
+                                                <div className="flex justify-between items-center">
+                                                    <span className="text-slate-500 font-semibold">ABA APV</span>
+                                                    <span className="font-mono font-black text-emerald-700 bg-emerald-100 px-2 py-0.5 rounded">{sessionData.apv}</span>
+                                                </div>
+                                            )}
+                                        </div>
+
+                                        <button
+                                            type="button"
+                                            onClick={() => PaymentVoiceAnnouncer.announcePayment(sessionData, voiceLang, false)}
+                                            className="mt-4 inline-flex items-center gap-2 px-4 py-2 rounded-full bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 text-xs font-black transition active:scale-95"
+                                        >
+                                            <i className="fas fa-volume-high text-emerald-600"></i>
+                                            <span>{voiceLang === 'km' ? 'ស្តាប់ម្តងទៀត (ខ្មែរ)' : 'Replay Voice (EN)'}</span>
+                                        </button>
+                                    </div>
                                 </div>
                             </div>
                         )}
 
                         {/* STATE 4: IDLE / WELCOME SCREEN */}
                         {currentStatus === 'IDLE' && (
-                            <div className="flex-1 flex flex-col items-center justify-center p-6 text-center relative overflow-hidden animate-fade-scale">
-                                <div className="absolute -top-32 -left-32 w-96 h-96 bg-blue-600/10 rounded-full blur-3xl pointer-events-none"></div>
-                                <div className="absolute -bottom-32 -right-32 w-96 h-96 bg-emerald-600/10 rounded-full blur-3xl pointer-events-none"></div>
-
-                                <div className="w-24 h-24 sm:w-28 sm:h-28 rounded-[2rem] bg-gradient-to-br from-blue-600 via-indigo-700 to-slate-900 border-2 border-blue-400/40 shadow-2xl flex flex-col items-center justify-center mb-6">
-                                    <i className="fas fa-store text-3xl sm:text-4xl text-white mb-1"></i>
-                                    <span className="text-[9px] font-black uppercase tracking-widest text-emerald-300">WELCOME</span>
+                            <div className="flex-1 min-h-0 overflow-y-auto relative animate-fade-scale">
+                                <div className="pointer-events-none absolute inset-0 overflow-hidden">
+                                    <div className="absolute -top-32 -left-32 w-96 h-96 bg-blue-600/10 rounded-full blur-3xl"></div>
+                                    <div className="absolute -bottom-32 -right-32 w-96 h-96 bg-emerald-600/10 rounded-full blur-3xl"></div>
                                 </div>
-
-                                <h2 className="text-3xl sm:text-5xl font-black text-white tracking-tight mb-2">{resolvedShopName}</h2>
-                                <p className="text-base sm:text-xl font-bold text-amber-400 mb-2">សូមស្វាគមន៍មកកាន់ហាងយើងខ្ញុំ 🙏</p>
-                                <p className="text-xs sm:text-sm text-slate-400 max-w-md leading-relaxed">
-                                    Your order items and dynamic ABA KHQR payment code will appear on this screen automatically as the cashier rings up your ticket.
-                                </p>
-
-                                <div className="mt-8 flex flex-wrap items-center justify-center gap-3">
-                                    <div className="px-4 py-2.5 rounded-2xl bg-slate-900/90 border border-slate-800 flex items-center gap-2.5 text-xs font-bold text-slate-300">
-                                        <i className="fas fa-shopping-basket text-blue-400"></i>
-                                        <span>Live Order Itemization</span>
+                                <div className="min-h-full flex flex-col items-center justify-center p-6 text-center relative z-10">
+                                    <div className="w-24 h-24 sm:w-28 sm:h-28 rounded-[2rem] bg-gradient-to-br from-blue-600 via-indigo-700 to-slate-900 border-2 border-blue-400/40 shadow-2xl flex flex-col items-center justify-center mb-6">
+                                        <i className="fas fa-store text-3xl sm:text-4xl text-white mb-1"></i>
+                                        <span className="text-[9px] font-black uppercase tracking-widest text-emerald-300">WELCOME</span>
                                     </div>
-                                    <div className="px-4 py-2.5 rounded-2xl bg-slate-900/90 border border-slate-800 flex items-center gap-2.5 text-xs font-bold text-slate-300">
-                                        <i className="fas fa-qrcode text-red-400"></i>
-                                        <span>Instant ABA KHQR Checkout</span>
-                                    </div>
-                                    <div className="px-4 py-2.5 rounded-2xl bg-slate-900/90 border border-slate-800 flex items-center gap-2.5 text-xs font-bold text-slate-300">
-                                        <i className="fas fa-crown text-amber-400"></i>
-                                        <span>Loyalty Points Rewards</span>
+
+                                    <h2 className="text-3xl sm:text-5xl font-black text-white tracking-tight mb-2">{resolvedShopName}</h2>
+                                    <p className="text-base sm:text-xl font-bold text-amber-400 mb-2">សូមស្វាគមន៍មកកាន់ហាងយើងខ្ញុំ 🙏</p>
+                                    <p className="text-xs sm:text-sm text-slate-400 max-w-md leading-relaxed">
+                                        Your order items and dynamic ABA KHQR payment code will appear on this screen automatically as the cashier rings up your ticket.
+                                    </p>
+
+                                    <div className="mt-8 flex flex-wrap items-center justify-center gap-3">
+                                        <div className="px-4 py-2.5 rounded-2xl bg-slate-900/90 border border-slate-800 flex items-center gap-2.5 text-xs font-bold text-slate-300">
+                                            <i className="fas fa-shopping-basket text-blue-400"></i>
+                                            <span>Live Order Itemization</span>
+                                        </div>
+                                        <div className="px-4 py-2.5 rounded-2xl bg-slate-900/90 border border-slate-800 flex items-center gap-2.5 text-xs font-bold text-slate-300">
+                                            <i className="fas fa-qrcode text-red-400"></i>
+                                            <span>Instant ABA KHQR Checkout</span>
+                                        </div>
+                                        <div className="px-4 py-2.5 rounded-2xl bg-slate-900/90 border border-slate-800 flex items-center gap-2.5 text-xs font-bold text-slate-300">
+                                            <i className="fas fa-crown text-amber-400"></i>
+                                            <span>Loyalty Points Rewards</span>
+                                        </div>
                                     </div>
                                 </div>
                             </div>
