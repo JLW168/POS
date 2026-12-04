@@ -30216,26 +30216,48 @@
         const [searchTerm, setSearchTerm] = useState('');
         const [catVendorSearch, setCatVendorSearch] = useState('');
         const [catVendorResults, setCatVendorResults] = useState([]);
-        const [selectedCatVendor, setSelectedCatVendor] = useState(null); // { type: 'category' | 'vendor', id, name }
+        const [selectedCatVendor, setSelectedCatVendor] = useState(null); // { type: 'category' | 'subcategory' | 'vendor', id, name, parentName? }
         const [isDropdownOpen, setIsDropdownOpen] = useState(false);
 
         const combinedCatVendorList = useMemo(() => {
             const list = [];
-            const seenCats = new Set();
+            const seenMainCats = new Set();
+            const seenSubCats = new Set();
+
+            const catById = new Map((categories || []).map(c => [c.id, c]));
 
             (categories || []).forEach(c => {
                 const clean = (c.name || '').trim();
-                if (clean && !seenCats.has(clean.toLowerCase())) {
-                    seenCats.add(clean.toLowerCase());
-                    list.push({ type: 'category', id: c.id, name: clean });
+                if (!clean) return;
+                const isSub = c.type === 'sub' || !!c.parentId;
+                if (isSub) {
+                    const parentName = (c.parentName || catById.get(c.parentId)?.name || '').trim();
+                    const subKey = `${parentName.toLowerCase()}__${clean.toLowerCase()}`;
+                    if (!seenSubCats.has(subKey)) {
+                        seenSubCats.add(subKey);
+                        list.push({ type: 'subcategory', id: c.id, name: clean, parentName });
+                    }
+                } else {
+                    if (!seenMainCats.has(clean.toLowerCase())) {
+                        seenMainCats.add(clean.toLowerCase());
+                        list.push({ type: 'category', id: c.id, name: clean });
+                    }
                 }
             });
 
             (products || []).forEach(p => {
                 const cName = (p.category || p.categoryName || '').trim();
-                if (cName && !seenCats.has(cName.toLowerCase())) {
-                    seenCats.add(cName.toLowerCase());
+                if (cName && !seenMainCats.has(cName.toLowerCase())) {
+                    seenMainCats.add(cName.toLowerCase());
                     list.push({ type: 'category', id: cName, name: cName });
+                }
+                const sName = (p.subCategory || '').trim();
+                if (sName) {
+                    const subKey = `${cName.toLowerCase()}__${sName.toLowerCase()}`;
+                    if (!seenSubCats.has(subKey)) {
+                        seenSubCats.add(subKey);
+                        list.push({ type: 'subcategory', id: subKey, name: sName, parentName: cName });
+                    }
                 }
             });
 
@@ -30253,18 +30275,23 @@
         const debouncedCatVendor = useDebounce(catVendorSearch, 250);
 
         const combinedFuse = useMemo(
-            () => new Fuse(combinedCatVendorList, { keys: ['name', 'type'], threshold: 0.35 }),
+            () => new Fuse(combinedCatVendorList, { keys: ['name', 'parentName', 'type'], threshold: 0.35 }),
             [combinedCatVendorList]
         );
 
         useEffect(() => {
             let vendorId = '';
             let categoryName = '';
+            let subCategoryName = '';
             let catVendorQuery = '';
 
             if (selectedCatVendor) {
                 if (selectedCatVendor.type === 'vendor') vendorId = selectedCatVendor.id;
                 else if (selectedCatVendor.type === 'category') categoryName = selectedCatVendor.name;
+                else if (selectedCatVendor.type === 'subcategory') {
+                    subCategoryName = selectedCatVendor.name;
+                    if (selectedCatVendor.parentName) categoryName = selectedCatVendor.parentName;
+                }
             } else if (debouncedCatVendor.trim()) {
                 catVendorQuery = debouncedCatVendor.trim();
             }
@@ -30273,6 +30300,7 @@
                 searchTerm: debouncedSearchTerm,
                 vendorId,
                 categoryName,
+                subCategoryName,
                 catVendorQuery
             });
         }, [debouncedSearchTerm, selectedCatVendor, debouncedCatVendor, onFilterChange]);
@@ -30294,7 +30322,7 @@
 
         const handleSelectOption = (item) => {
             setSelectedCatVendor(item);
-            setCatVendorSearch(item.name);
+            setCatVendorSearch(item.type === 'subcategory' && item.parentName ? `${item.parentName} › ${item.name}` : item.name);
             setCatVendorResults([]);
             setIsDropdownOpen(false);
         };
@@ -30328,21 +30356,23 @@
                     </div>
                 </div>
 
-                {/* 2. Merged Search by Vendor or Category */}
+                {/* 2. Merged Search by Vendor, Main Category, or Sub Category */}
                 <div className="min-w-0">
                     <label className="block text-xs sm:text-sm font-medium text-slate-300 mb-1.5 truncate">
                         <i className={`fas ${
                             selectedCatVendor?.type === 'vendor'
                                 ? 'fa-truck text-orange-400'
-                                : selectedCatVendor?.type === 'category'
-                                    ? 'fa-tags text-emerald-400'
-                                    : 'fa-filter text-emerald-400'
+                                : selectedCatVendor?.type === 'subcategory'
+                                    ? 'fa-sitemap text-cyan-400'
+                                    : selectedCatVendor?.type === 'category'
+                                        ? 'fa-tags text-emerald-400'
+                                        : 'fa-filter text-emerald-400'
                         } mr-1.5`}></i>Search by Vendor or Category
                     </label>
                     <div className="relative">
                         <input
                             type="text"
-                            placeholder="Search by Vendor or Category..."
+                            placeholder="Search by Vendor, Main or Sub Category..."
                             value={catVendorSearch}
                             onFocus={() => setIsDropdownOpen(true)}
                             onBlur={() => setTimeout(() => setIsDropdownOpen(false), 180)}
@@ -30356,9 +30386,11 @@
                         <i className={`fas ${
                             selectedCatVendor?.type === 'vendor'
                                 ? 'fa-truck text-orange-400'
-                                : selectedCatVendor?.type === 'category'
-                                    ? 'fa-tags text-emerald-400'
-                                    : 'fa-filter text-emerald-400'
+                                : selectedCatVendor?.type === 'subcategory'
+                                    ? 'fa-sitemap text-cyan-400'
+                                    : selectedCatVendor?.type === 'category'
+                                        ? 'fa-tags text-emerald-400'
+                                        : 'fa-filter text-emerald-400'
                         } absolute left-3 top-1/2 -translate-y-1/2 text-xs`}></i>
 
                         {catVendorSearch && (
@@ -30385,13 +30417,20 @@
                                         onMouseDown={() => handleSelectOption(item)}
                                         className="px-3 py-2 cursor-pointer hover:bg-slate-700 flex items-center justify-between gap-2 text-xs sm:text-sm"
                                     >
-                                        <span className="font-semibold text-slate-200 truncate">{item.name}</span>
+                                        <div className="min-w-0">
+                                            <span className="font-semibold text-slate-200 truncate block">{item.name}</span>
+                                            {item.type === 'subcategory' && item.parentName && (
+                                                <span className="text-[10px] text-slate-400 block truncate">in {item.parentName}</span>
+                                            )}
+                                        </div>
                                         <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase shrink-0 border ${
                                             item.type === 'category'
                                                 ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
-                                                : 'bg-orange-500/15 text-orange-300 border-orange-500/30'
+                                                : item.type === 'subcategory'
+                                                    ? 'bg-cyan-500/15 text-cyan-300 border-cyan-500/30'
+                                                    : 'bg-orange-500/15 text-orange-300 border-orange-500/30'
                                         }`}>
-                                            {item.type}
+                                            {item.type === 'category' ? 'Main Cat' : item.type === 'subcategory' ? 'Sub Cat' : 'Vendor'}
                                         </span>
                                     </div>
                                 ))}
@@ -30748,11 +30787,19 @@
 
                                             {/* 3. Cate.V */}
                                             <td className="px-3 py-3 whitespace-nowrap hidden md:table-cell">
-                                                <div className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-emerald-500/10 border border-emerald-500/25 text-emerald-300 text-xs font-semibold">
-                                                    <i className="fas fa-tag text-[9px]"></i>
-                                                    <span>{p.category || p.categoryName || 'General'}</span>
+                                                <div className="flex flex-wrap items-center gap-1">
+                                                    <div className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-emerald-500/10 border border-emerald-500/25 text-emerald-300 text-xs font-semibold">
+                                                        <i className="fas fa-tag text-[9px]"></i>
+                                                        <span>{p.category || p.categoryName || 'General'}</span>
+                                                    </div>
+                                                    {p.subCategory && (
+                                                        <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-cyan-500/10 border border-cyan-500/25 text-cyan-300 text-[11px] font-semibold">
+                                                            <i className="fas fa-angle-right text-[9px] text-cyan-400"></i>
+                                                            <span>{p.subCategory}</span>
+                                                        </div>
+                                                    )}
                                                 </div>
-                                                <div className="text-xs text-slate-400 mt-1 truncate max-w-[160px]" title={p.vendorName || ''}>
+                                                <div className="text-xs text-slate-400 mt-1 truncate max-w-[180px]" title={p.vendorName || ''}>
                                                     <i className="fas fa-truck text-[10px] text-slate-500 mr-1"></i>
                                                     {p.vendorName || 'No Vendor'}
                                                 </div>
@@ -30966,8 +31013,11 @@
                                                     <button onClick={() => onAction('show-movement', p)} className="w-7 h-7 rounded-lg text-cyan-400 hover:bg-cyan-500/20 flex items-center justify-center transition" title="Movement History">
                                                         <i className="fas fa-truck text-xs"></i>
                                                     </button>
-                                                    <button onClick={() => onAction('view', p)} className="w-7 h-7 rounded-lg text-blue-400 hover:bg-blue-500/20 flex items-center justify-center transition" title="View / Edit Product">
+                                                    <button onClick={() => onAction('view', p)} className="w-7 h-7 rounded-lg text-blue-400 hover:bg-blue-500/20 flex items-center justify-center transition" title="View Product Details">
                                                         <i className="fas fa-eye text-xs"></i>
+                                                    </button>
+                                                    <button onClick={() => onAction('edit', p)} className="w-7 h-7 rounded-lg text-amber-400 hover:bg-amber-500/20 flex items-center justify-center transition" title="Edit Product">
+                                                        <i className="fas fa-edit text-xs"></i>
                                                     </button>
                                                     <button onClick={() => onAction('delete', p)} className="w-7 h-7 rounded-lg text-red-500 hover:bg-red-500/20 flex items-center justify-center transition" title="Delete Product">
                                                         <i className="fas fa-trash text-xs"></i>
@@ -31246,7 +31296,7 @@
     const ProductList = ({ userProfile }) => {
         const { products: allProducts, vendors, categories, shops, allPOs, allTransfers, isLoading: dataLoading, productSyncStatus, syncProductDeltasNow, forceFullProductSync } = useData();
         
-        const [filters, setFilters] = useState({ searchTerm: '', vendorId: '', categoryName: '', catVendorQuery: '' });
+        const [filters, setFilters] = useState({ searchTerm: '', vendorId: '', categoryName: '', subCategoryName: '', catVendorQuery: '' });
         const [focusedShopId, setFocusedShopId] = useState('ALL');
         const [marginFilter, setMarginFilter] = useState('ALL'); // 'ALL' | 'UPPER' | 'UNDER' | 'NEGATIVE'
         const [currentPage, setCurrentPage] = useState(1);
@@ -31256,7 +31306,7 @@
         const [productModal, setProductModal] = useState({ show: false, product: null, mode: 'edit' });
         const [isGeneratingCode, setIsGeneratingCode] = useState(false);
         
-        const initialFormState = { code: '', barcode: '', name: '', categoryId: '', category: '', vendorId: '', cost: 0, price: 0, note: '', minStock: 0, minStockByShop: {}, imageUrl: '', stockByShop: {}, priceByShop: {}, availableByShop: {} };
+        const initialFormState = { code: '', barcode: '', name: '', categoryId: '', category: '', subCategoryId: '', subCategory: '', vendorId: '', cost: 0, price: 0, note: '', minStock: 0, minStockByShop: {}, imageUrl: '', stockByShop: {}, priceByShop: {}, availableByShop: {} };
 
         // Identify managed shops scoped to user's assigned shops (Admins see all managed shops)
         const managedShops = useMemo(() => {
@@ -31464,7 +31514,7 @@
         const fuse = useMemo(() => {
             if (!hasProductSearchTerm || !allProducts || allProducts.length === 0 || !window.Fuse) return null;
             return new Fuse(allProducts, {
-                keys: ['name', 'code', 'barcode', 'category'],
+                keys: ['name', 'code', 'barcode', 'category', 'subCategory'],
                 includeScore: true,
                 threshold: 0.3,
                 minMatchCharLength: 2,
@@ -31543,7 +31593,7 @@
 
         const baseFilteredProducts = useMemo(() => {
             if (!allProducts) return [];
-            const { searchTerm, vendorId, categoryName, catVendorQuery } = filters;
+            const { searchTerm, vendorId, categoryName, subCategoryName, catVendorQuery } = filters;
             
             let results = [...allProducts]; // Create a mutable copy
 
@@ -31556,19 +31606,25 @@
                 results = results.filter(p => (p.category || p.categoryName || '').trim().toLowerCase() === targetCat);
             }
 
+            if (subCategoryName) {
+                const targetSub = subCategoryName.trim().toLowerCase();
+                results = results.filter(p => (p.subCategory || '').trim().toLowerCase() === targetSub);
+            }
+
             if (catVendorQuery) {
                 const q = catVendorQuery.trim().toLowerCase();
                 results = results.filter(p => {
                     const cName = (p.category || p.categoryName || '').toLowerCase();
+                    const sName = (p.subCategory || '').toLowerCase();
                     const vName = (p.vendorName || '').toLowerCase();
-                    return cName.includes(q) || vName.includes(q);
+                    return cName.includes(q) || sName.includes(q) || vName.includes(q);
                 });
             }
 
             // If a search term is present, use Fuse for relevance-based results.
             if (searchTerm.trim() && fuse) {
-                const hasSubFilter = vendorId || categoryName || catVendorQuery;
-                const searchInstance = hasSubFilter ? new Fuse(results, { keys: ['name', 'code', 'barcode', 'category'], threshold: 0.3 }) : fuse;
+                const hasSubFilter = vendorId || categoryName || subCategoryName || catVendorQuery;
+                const searchInstance = hasSubFilter ? new Fuse(results, { keys: ['name', 'code', 'barcode', 'category', 'subCategory'], threshold: 0.3 }) : fuse;
                 return searchInstance.search(searchTerm.trim()).map(result => result.item);
             }
             
@@ -31702,11 +31758,14 @@
             try {
                 const vendor = vendors.find(v => v.id === formData.vendorId);
                 const resolvedCatName = String(formData.category || formData.categoryName || '').trim();
+                const resolvedSubCatName = String(formData.subCategory || '').trim();
                 const dataToSave = {
                     ...formData,
                     vendorName: vendor ? vendor.name : (formData.vendorName || ''),
                     category: resolvedCatName,
                     categoryName: resolvedCatName,
+                    subCategory: resolvedSubCatName,
+                    subCategoryId: resolvedSubCatName ? (formData.subCategoryId || '') : '',
                     cost: parseFloat(formData.cost) || 0,
                     price: parseFloat(formData.price) || 0,
                     minStock: parseInt(formData.minStock, 10) || 0,
@@ -31786,6 +31845,14 @@
 
                                     if (row.barcode !== undefined) updateData.barcode = row.barcode;
                                     if (row.name !== undefined) updateData.name = row.name;
+                                    if (row.category !== undefined || row['Main Category'] !== undefined) {
+                                        const importedMainCat = String(row.category ?? row['Main Category'] ?? '').trim();
+                                        updateData.category = importedMainCat;
+                                        updateData.categoryName = importedMainCat;
+                                    }
+                                    if (row.subCategory !== undefined || row['Sub Category'] !== undefined) {
+                                        updateData.subCategory = String(row.subCategory ?? row['Sub Category'] ?? '').trim();
+                                    }
                                     if (row.cost !== undefined) updateData.cost = parseFloat(row.cost) || 0;
                                     if (row.price !== undefined) updateData.price = parseFloat(row.price) || 0;
                                     if (row.minStock !== undefined) updateData.minStock = parseInt(row.minStock) || 0;
@@ -31833,18 +31900,27 @@
                                     const initialStock = {};
                                     const initialAvailable = {};
                                     managedShops.forEach(shop => {
-                                        if (row[shop.name] !== undefined) {
+                                        if (row[shop.name] !== undefined && row[shop.name] !== null && row[shop.name] !== '') {
                                             initialStock[shop.id] = parseInt(row[shop.name]) || 0;
                                         }
-                                        const parsedAvail = parseExcelAvailabilityValue(row[`${shop.name} (Available)`]);
-                                        initialAvailable[shop.id] = parsedAvail !== null ? parsedAvail : true;
+                                        const availColKey = `${shop.name} (Available)`;
+                                        const parsedAvail = parseExcelAvailabilityValue(row[availColKey]);
+                                        if (parsedAvail !== null) {
+                                            initialAvailable[shop.id] = parsedAvail;
+                                        } else {
+                                            initialAvailable[shop.id] = true;
+                                        }
                                     });
-
+                                    const importedMainCat = String(row.category ?? row['Main Category'] ?? '').trim();
+                                    const importedSubCat = String(row.subCategory ?? row['Sub Category'] ?? '').trim();
                                     const newDocRef = db.collection("products").doc();
                                     const productData = {
                                         code: cleanCode,
                                         barcode: row.barcode || '',
                                         name: row.name || '',
+                                        category: importedMainCat,
+                                        categoryName: importedMainCat,
+                                        subCategory: importedSubCat,
                                         vendorId: vendorId,
                                         vendorName: vendorName,
                                         cost: parseFloat(row.cost) || 0,
@@ -31924,7 +32000,7 @@
                 `${s.name} (Total FIFO Cost ៛)`,
                 `${s.name} (Suggested Price @ ${Number(s.saleMargin) || 0}% ៛)`
             ]);
-            const headers = ['Code', 'Barcode', 'Name', 'Category', 'Vendor', 'Min Stock', 'Base Cost', 'Global FIFO Cost', 'Base Price', 'Note', ...shopColumns];
+            const headers = ['Code', 'Barcode', 'Name', 'Main Category', 'Sub Category', 'Vendor', 'Min Stock', 'Base Cost', 'Global FIFO Cost', 'Base Price', 'Note', ...shopColumns];
 
             const data = filteredProducts.map(p => {
                 const prodFifo = fifoValuationMap.get(p.id);
@@ -31932,7 +32008,8 @@
                     'Code': p.code,
                     'Barcode': p.barcode,
                     'Name': p.name,
-                    'Category': p.category || p.categoryName || 'General',
+                    'Main Category': p.category || p.categoryName || 'General',
+                    'Sub Category': p.subCategory || '',
                     'Vendor': p.vendorName,
                     'Min Stock': p.minStock || 0,
                     'Base Cost': p.cost || 0,
@@ -31957,7 +32034,7 @@
 
             const ws = XLSX.utils.json_to_sheet(data, { header: headers });
             ws['!cols'] = [
-                {wch:15}, {wch:15}, {wch:36}, {wch:18}, {wch:20}, {wch:10}, {wch:12}, {wch:16}, {wch:14}, {wch:20},
+                {wch:15}, {wch:15}, {wch:36}, {wch:18}, {wch:18}, {wch:20}, {wch:10}, {wch:12}, {wch:16}, {wch:14}, {wch:20},
                 ...shopColumns.map(() => ({wch: 22}))
             ];
             const wb = XLSX.utils.book_new();
@@ -31978,6 +32055,8 @@
                 code: 'P001', 
                 barcode: '885000000001', 
                 name: 'Sample Product', 
+                category: 'Drinks',
+                subCategory: 'Coffee',
                 vendorName: 'Sample Vendor', 
                 minStock: 10, // <--- Added Min Stock sample value
                 cost: 10000, 
@@ -31998,6 +32077,8 @@
                 {wch: 15}, // Code
                 {wch: 15}, // Barcode
                 {wch: 30}, // Name
+                {wch: 18}, // Main Category
+                {wch: 18}, // Sub Category
                 {wch: 20}, // Vendor
                 {wch: 10}, // Min Stock <--- Added Min Stock width
                 {wch: 10}, // Cost
@@ -32296,8 +32377,8 @@
 
     const ProductModal = ({ show, onClose, productToEdit, onSave, mode = 'edit', fifoInfo = null, userProfile = null }) => {
         const { vendors, categories, products, shops } = useData(); 
-        // PHASE 1: Added categoryId, category, optional 1:1 imageUrl, per-shop minStockByShop, multi-shop priceByShop, and per-shop availableByShop fields
-        const initialFormState = { code: '', barcode: '', name: '', categoryId: '', category: '', vendorId: '', cost: 0, price: 0, note: '', minStock: 0, minStockByShop: {}, imageUrl: '', stockByShop: {}, priceByShop: {}, availableByShop: {} };
+        // PHASE 1: Added Main Category (categoryId, category), Sub Category (subCategoryId, subCategory), optional 1:1 imageUrl, per-shop minStockByShop, multi-shop priceByShop, and per-shop availableByShop fields
+        const initialFormState = { code: '', barcode: '', name: '', categoryId: '', category: '', subCategoryId: '', subCategory: '', vendorId: '', cost: 0, price: 0, note: '', minStock: 0, minStockByShop: {}, imageUrl: '', stockByShop: {}, priceByShop: {}, availableByShop: {} };
         const [formData, setFormData] = useState(initialFormState);
         const [isProcessingImage, setIsProcessingImage] = useState(false);
         const photoFileInputRef = useRef(null);
@@ -32320,29 +32401,21 @@
                 const img = new Image();
                 img.onload = () => {
                     try {
-                        const targetSize = 320;
+                        const size = 320;
                         const canvas = document.createElement('canvas');
-                        canvas.width = targetSize;
-                        canvas.height = targetSize;
+                        canvas.width = size;
+                        canvas.height = size;
                         const ctx = canvas.getContext('2d');
-
-                        // Fill clean white/transparent background
-                        ctx.fillStyle = '#0f172a';
-                        ctx.fillRect(0, 0, targetSize, targetSize);
-
-                        // Center-crop to 1:1 square aspect ratio
                         const minSide = Math.min(img.width, img.height);
-                        const sx = Math.floor((img.width - minSide) / 2);
-                        const sy = Math.floor((img.height - minSide) / 2);
-
-                        ctx.drawImage(img, sx, sy, minSide, minSide, 0, 0, targetSize, targetSize);
-                        let compressedDataUrl = canvas.toDataURL('image/webp', 0.78);
-                        if (!compressedDataUrl || compressedDataUrl.length < 50) {
-                            compressedDataUrl = canvas.toDataURL('image/jpeg', 0.8);
-                        }
-                        setFormData(prev => ({ ...prev, imageUrl: compressedDataUrl }));
+                        const sx = (img.width - minSide) / 2;
+                        const sy = (img.height - minSide) / 2;
+                        ctx.fillStyle = '#0f172a';
+                        ctx.fillRect(0, 0, size, size);
+                        ctx.drawImage(img, sx, sy, minSide, minSide, 0, 0, size, size);
+                        const dataUrl = canvas.toDataURL('image/webp', 0.8);
+                        setFormData(prev => ({ ...prev, imageUrl: dataUrl }));
                     } catch (err) {
-                        console.warn('Product photo compression warning:', err);
+                        console.error('Image crop error:', err);
                     } finally {
                         setIsProcessingImage(false);
                         if (photoFileInputRef.current) photoFileInputRef.current.value = '';
@@ -32356,25 +32429,34 @@
             };
             reader.onerror = () => {
                 setIsProcessingImage(false);
+                if (photoFileInputRef.current) photoFileInputRef.current.value = '';
             };
             reader.readAsDataURL(file);
         };
 
-        // State for vendor search functionality
+        // State for Vendor search functionality
         const [vendorSearch, setVendorSearch] = useState('');
         const [vendorSearchResults, setVendorSearchResults] = useState([]);
+        const [isVendorFocused, setIsVendorFocused] = useState(false);
         const vendorFuse = useMemo(() => new Fuse(vendors || [], { keys: ['name'], threshold: 0.4 }), [vendors]);
-        const debouncedVendorSearch = useDebounce(vendorSearch, 300);
+        const debouncedVendorSearch = useDebounce(vendorSearch, 250);
 
-        // State for category search functionality (matches Vendor search UX)
+        // State for Main Category & Sub Category search functionality
         const [categorySearch, setCategorySearch] = useState('');
         const [categorySearchResults, setCategorySearchResults] = useState([]);
         const [isCategoryFocused, setIsCategoryFocused] = useState(false);
 
+        const [subCategorySearch, setSubCategorySearch] = useState('');
+        const [subCategorySearchResults, setSubCategorySearchResults] = useState([]);
+        const [isSubCategoryFocused, setIsSubCategoryFocused] = useState(false);
+
+        // Main Categories list (from `categories` where type !== 'sub' && !parentId, plus legacy product categories)
         const availableCategories = useMemo(() => {
             const map = new Map();
             (categories || []).forEach(c => {
-                if (c.name) map.set(c.name.trim().toLowerCase(), { id: c.id, name: c.name.trim(), note: c.note || '' });
+                if (c.name && c.type !== 'sub' && !c.parentId) {
+                    map.set(c.name.trim().toLowerCase(), { id: c.id, name: c.name.trim(), note: c.description || c.note || '' });
+                }
             });
             // Also include any existing category names from products so legacy categories are searchable
             (products || []).forEach(p => {
@@ -32386,8 +32468,43 @@
             return Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name));
         }, [categories, products]);
 
+        // Sub Categories filtered by currently selected Main Category
+        const availableSubCategories = useMemo(() => {
+            const selectedMainId = formData.categoryId || '';
+            const selectedMainName = String(formData.category || categorySearch || '').trim().toLowerCase();
+            if (!selectedMainId && !selectedMainName) return [];
+
+            const catById = new Map((categories || []).map(c => [c.id, c]));
+            const map = new Map();
+
+            (categories || []).forEach(c => {
+                if (!c.name) return;
+                const isSub = c.type === 'sub' || !!c.parentId;
+                if (!isSub) return;
+                const pName = String(c.parentName || catById.get(c.parentId)?.name || '').trim().toLowerCase();
+                const matchesParent = (selectedMainId && c.parentId === selectedMainId) || (selectedMainName && pName === selectedMainName);
+                if (matchesParent) {
+                    map.set(c.name.trim().toLowerCase(), { id: c.id, name: c.name.trim(), parentId: c.parentId, parentName: c.parentName || catById.get(c.parentId)?.name || '' });
+                }
+            });
+
+            // Include legacy sub-categories already assigned to products under the same Main Category
+            (products || []).forEach(p => {
+                const pCat = String(p.category || p.categoryName || '').trim().toLowerCase();
+                const pSub = String(p.subCategory || '').trim();
+                if (pSub && selectedMainName && pCat === selectedMainName && !map.has(pSub.toLowerCase())) {
+                    map.set(pSub.toLowerCase(), { id: pSub, name: pSub, parentId: selectedMainId, parentName: formData.category || categorySearch });
+                }
+            });
+
+            return Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name));
+        }, [categories, products, formData.categoryId, formData.category, categorySearch]);
+
         const categoryFuse = useMemo(() => new Fuse(availableCategories, { keys: ['name'], threshold: 0.4 }), [availableCategories]);
         const debouncedCategorySearch = useDebounce(categorySearch, 250);
+
+        const subCategoryFuse = useMemo(() => new Fuse(availableSubCategories, { keys: ['name'], threshold: 0.4 }), [availableSubCategories]);
+        const debouncedSubCategorySearch = useDebounce(subCategorySearch, 200);
 
         // --- New state for barcode validation ---
         const [barcodeValidation, setBarcodeValidation] = useState({ status: 'idle', message: '' }); // idle, validating, valid, invalid
@@ -32396,8 +32513,19 @@
 
         // --- New state for view/edit mode ---
         const [isViewMode, setIsViewMode] = useState(mode === 'view');
+        const initializedSessionRef = useRef('');
 
         useEffect(() => {
+            if (!show) {
+                initializedSessionRef.current = '';
+                return;
+            }
+            const sessionKey = `${productToEdit?.id || 'new'}__${mode}`;
+            if (initializedSessionRef.current === sessionKey) {
+                return;
+            }
+            initializedSessionRef.current = sessionKey;
+
             if (productToEdit) {
                 const initialVendor = vendors.find(v => v.id === productToEdit.vendorId);
                 setVendorSearch(initialVendor ? initialVendor.name : (productToEdit.vendorName || ''));
@@ -32408,6 +32536,9 @@
                 );
                 const resolvedCatName = initialCatObj ? initialCatObj.name : (productToEdit.category || productToEdit.categoryName || '');
                 setCategorySearch(resolvedCatName);
+
+                const resolvedSubName = String(productToEdit.subCategory || '').trim();
+                setSubCategorySearch(resolvedSubName);
 
                 const initialAvailMap = { ...(productToEdit.availableByShop || {}) };
                 managedShops.forEach(s => {
@@ -32422,7 +32553,9 @@
                     minStockByShop: { ...(productToEdit.minStockByShop || {}) },
                     availableByShop: initialAvailMap,
                     categoryId: initialCatObj?.id || productToEdit.categoryId || '',
-                    category: resolvedCatName
+                    category: resolvedCatName,
+                    subCategoryId: productToEdit.subCategoryId || '',
+                    subCategory: resolvedSubName
                 });
                 // When editing, the initial barcode is considered valid.
                 setBarcodeValidation({ status: 'idle', message: '' }); 
@@ -32432,95 +32565,66 @@
                 setFormData({ ...initialFormState, availableByShop: defaultAvailMap });
                 setVendorSearch('');
                 setCategorySearch('');
+                setSubCategorySearch('');
                 setBarcodeValidation({ status: 'idle', message: '' });
             }
-            // Reset mode when props change
+            // Reset mode only when opening a new product/session
             setIsViewMode(mode === 'view');
-        }, [productToEdit, show, vendors, mode]);
+        }, [productToEdit, show, mode]);
 
         // --- New effect for barcode validation ---
         useEffect(() => {
-            const validateBarcode = async () => {
-                const barcode = debouncedBarcode?.trim();
-
-                if (!barcode) {
-                    setBarcodeValidation({ status: 'idle', message: '' }); // No barcode, so it's fine (or use 'idle')
-                    return;
-                }
-
-                // If we are editing and the barcode hasn't changed, it's valid.
-                if (productToEdit && productToEdit.barcode === barcode) {
-                    setBarcodeValidation({ status: 'valid', message: '' });
-                    return;
-                }
-
-                setBarcodeValidation({ status: 'validating', message: '' });
-
-                try {
-                    const snapshot = await db.collection("products").where("barcode", "==", barcode).limit(1).get();
-                    if (!snapshot.empty) {
-                        const doc = snapshot.docs[0].data();
-                        setBarcodeValidation({ status: 'invalid', message: `Barcode already in use by: ${doc.name}` });
-                    } else {
-                        setBarcodeValidation({ status: 'valid', message: '' });
-                    }
-                } catch (error) {
-                    console.error("Barcode validation error:", error);
-                    // Don't block saving if validation fails, but log it.
-                    setBarcodeValidation({ status: 'idle', message: 'Could not validate barcode.' }); 
-                }
-            };
-
-            // Only validate if not in view mode
-            if (!isViewMode) {
-                validateBarcode();
-            } else {
-                setBarcodeValidation({ status: 'idle', message: '' });
+            if (isViewMode || !isVendorFocused) {
+                setVendorSearchResults([]);
+                return;
             }
-        }, [debouncedBarcode, productToEdit, isViewMode]);
-
-
-        useEffect(() => {
-            if (debouncedVendorSearch && !formData.vendorId && !isViewMode) {
+            if (debouncedVendorSearch && !formData.vendorId) {
                 const results = vendorFuse.search(debouncedVendorSearch);
                 setVendorSearchResults(results.map(r => r.item));
             } else {
-                setVendorSearchResults([]);
+                setVendorSearchResults((vendors || []).slice(0, 20));
             }
-        }, [debouncedVendorSearch, vendorFuse, formData.vendorId, isViewMode]);
+        }, [debouncedVendorSearch, vendorFuse, formData.vendorId, isViewMode, isVendorFocused, vendors]);
 
         useEffect(() => {
-            if (isViewMode) {
+            if (isViewMode || !isCategoryFocused) {
                 setCategorySearchResults([]);
                 return;
             }
             if (debouncedCategorySearch && !formData.categoryId) {
                 const results = categoryFuse.search(debouncedCategorySearch);
                 setCategorySearchResults(results.map(r => r.item));
-            } else if (isCategoryFocused && !debouncedCategorySearch) {
-                setCategorySearchResults(availableCategories.slice(0, 15));
             } else {
-                setCategorySearchResults([]);
+                setCategorySearchResults(availableCategories.slice(0, 20));
             }
         }, [debouncedCategorySearch, categoryFuse, formData.categoryId, isViewMode, isCategoryFocused, availableCategories]);
-        
-        const handleInputChange = (e) => {
-            setFormData(prev => ({ ...prev, [e.target.name]: e.target.value }));
-            if (e.target.name === 'barcode') {
-                 // Reset validation on key press, let debouncer handle it
-                setBarcodeValidation({ status: 'validating', message: '' });
+
+        useEffect(() => {
+            if (isViewMode || !isSubCategoryFocused) {
+                setSubCategorySearchResults([]);
+                return;
             }
+            if (debouncedSubCategorySearch && !formData.subCategoryId) {
+                const results = subCategoryFuse.search(debouncedSubCategorySearch);
+                setSubCategorySearchResults(results.map(r => r.item));
+            } else {
+                setSubCategorySearchResults(availableSubCategories.slice(0, 20));
+            }
+        }, [debouncedSubCategorySearch, subCategoryFuse, formData.subCategoryId, isViewMode, isSubCategoryFocused, availableSubCategories]);
+
+        const handleInputChange = (e) => {
+            const { name, value } = e.target;
+            setFormData(prev => ({ ...prev, [name]: value }));
         };
 
         const handleStockChange = (e, shopId) => {
             const { value } = e.target;
             if (value === '') {
-                // Store empty string to allow visual deletion
-                setFormData(prev => ({ ...prev, stockByShop: { ...prev.stockByShop, [shopId]: '' } }));
+                setFormData(prev => ({ ...prev, stockByShop: { ...(prev.stockByShop || {}), [shopId]: '' } }));
             } else {
                 const newQty = parseInt(value, 10);
                 if (!isNaN(newQty)) {
-                    setFormData(prev => ({ ...prev, stockByShop: { ...prev.stockByShop, [shopId]: newQty } }));
+                    setFormData(prev => ({ ...prev, stockByShop: { ...(prev.stockByShop || {}), [shopId]: newQty } }));
                 }
             }
         };
@@ -32606,6 +32710,7 @@
             const sanitizedPrices = { ...(formData.priceByShop || {}) };
             const sanitizedAvailableByShop = { ...(formData.availableByShop || {}) };
             const fallbackBaseMin = Math.max(0, parseInt(formData.minStock, 10) || 0);
+            const baseSellingPrice = Math.max(0, parseFloat(formData.price) || 0);
             const missingPriceShops = [];
             managedShops.forEach(shop => {
                 const isShopAvailable = sanitizedAvailableByShop[shop.id] !== false;
@@ -32619,10 +32724,13 @@
                     : fallbackBaseMin;
                 const rawShopPrice = Number(sanitizedPrices[shop.id]);
                 if (isShopAvailable) {
-                    if (!rawShopPrice || rawShopPrice <= 0) {
-                        missingPriceShops.push(shop.name);
-                    } else {
+                    if (rawShopPrice > 0) {
                         sanitizedPrices[shop.id] = rawShopPrice;
+                    } else if (baseSellingPrice > 0) {
+                        // Inherit Base Selling Price cleanly when a shop-specific override is left blank
+                        sanitizedPrices[shop.id] = 0;
+                    } else {
+                        missingPriceShops.push(shop.name);
                     }
                 } else {
                     sanitizedPrices[shop.id] = rawShopPrice > 0 ? rawShopPrice : 0;
@@ -32670,20 +32778,36 @@
             setFormData(prev => ({ ...prev, vendorId: vendor.id }));
             setVendorSearch(vendor.name);
             setVendorSearchResults([]);
+            setIsVendorFocused(false);
         };
 
         const selectCategory = (cat) => {
-            setFormData(prev => ({ ...prev, categoryId: cat.id, category: cat.name }));
+            const changedMain = (formData.categoryId && formData.categoryId !== cat.id) ||
+                                (formData.category && formData.category.toLowerCase() !== cat.name.toLowerCase());
+            setFormData(prev => ({
+                ...prev,
+                categoryId: cat.id,
+                category: cat.name,
+                ...(changedMain ? { subCategoryId: '', subCategory: '' } : {})
+            }));
             setCategorySearch(cat.name);
+            if (changedMain) setSubCategorySearch('');
             setCategorySearchResults([]);
             setIsCategoryFocused(false);
+        };
+
+        const selectSubCategory = (subCat) => {
+            setFormData(prev => ({ ...prev, subCategoryId: subCat.id, subCategory: subCat.name }));
+            setSubCategorySearch(subCat.name);
+            setSubCategorySearchResults([]);
+            setIsSubCategoryFocused(false);
         };
 
         return (
             <Modal show={show} onClose={onClose} maxWidth="max-w-4xl">
                 <MessageModal {...modalInfo} show={modalInfo.show} onClose={() => setModalInfo({ show: false })} />
                 <form onSubmit={handleSubmit} className="flex flex-col flex-1 min-h-0 overflow-hidden">
-                    <ModalHeader title={productToEdit?.id ? "Edit Product" : "Add New Product"} onClose={onClose} />
+                    <ModalHeader title={productToEdit?.id ? (isViewMode ? "Product Details" : "Edit Product") : "Add New Product"} onClose={onClose} />
                     <ModalBody>
                         <div className="grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-4">
                             
@@ -32741,111 +32865,170 @@
                                                     )}
                                                 </>
                                             ) : (
-                                                <div className="text-center p-2 text-slate-400 group-hover:text-blue-400 transition-colors">
-                                                    <i className="fas fa-image text-xl mb-1 block"></i>
-                                                    <span className="text-[10px] font-bold block leading-tight">1:1 Photo</span>
+                                                <div className="text-center text-slate-500 p-2">
+                                                    <i className="fas fa-image text-2xl mb-1 block"></i>
+                                                    <span className="text-[10px] font-semibold">1:1 Photo</span>
                                                 </div>
                                             )}
                                         </div>
 
-                                        {/* Upload Button & Optional Direct Image URL Input */}
-                                        <div className="flex-1 min-w-0 space-y-2">
+                                        <div className="flex-1 space-y-2 min-w-0">
                                             <input
                                                 ref={photoFileInputRef}
                                                 type="file"
                                                 accept="image/*"
                                                 onChange={handleProductPhotoUpload}
                                                 className="hidden"
-                                                disabled={isViewMode}
                                             />
                                             {!isViewMode && (
-                                                <div className="flex flex-wrap items-center gap-2">
-                                                    <button
-                                                        type="button"
-                                                        onClick={() => photoFileInputRef.current?.click()}
-                                                        disabled={isProcessingImage}
-                                                        className="px-3 py-1.5 rounded-lg bg-blue-600/20 hover:bg-blue-600 text-blue-300 hover:text-white border border-blue-500/40 text-xs font-bold transition flex items-center gap-1.5 shadow-sm"
-                                                    >
-                                                        <i className="fas fa-upload text-[11px]"></i>
-                                                        <span>{formData.imageUrl ? 'Replace Photo' : 'Upload Photo (1:1)'}</span>
-                                                    </button>
-                                                    <span className="text-[10px] text-slate-400">Auto-crops to 1:1 square</span>
-                                                </div>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => photoFileInputRef.current?.click()}
+                                                    className="w-full py-1.5 px-3 rounded-lg bg-blue-600/20 hover:bg-blue-600 text-blue-300 hover:text-white border border-blue-500/40 text-xs font-bold transition flex items-center justify-center gap-1.5"
+                                                >
+                                                    <i className="fas fa-upload"></i>
+                                                    <span>{formData.imageUrl ? 'Replace Photo' : 'Upload Photo'}</span>
+                                                </button>
                                             )}
                                             <input
                                                 type="text"
                                                 name="imageUrl"
-                                                value={formData.imageUrl && formData.imageUrl.startsWith('data:') ? '' : (formData.imageUrl || '')}
+                                                value={formData.imageUrl || ''}
                                                 onChange={handleInputChange}
-                                                placeholder={formData.imageUrl?.startsWith('data:') ? 'Uploaded 1:1 photo active (or paste image URL)...' : 'Or paste image URL (https://...)'}
+                                                placeholder="Or paste image URL..."
+                                                className="w-full bg-slate-800 text-slate-200 px-2.5 py-1.5 text-xs border border-slate-600 rounded-lg outline-none focus:border-blue-500 read-only:opacity-60"
                                                 readOnly={isViewMode}
-                                                className="w-full bg-slate-800 text-slate-200 px-2.5 py-1.5 text-xs border border-slate-600 rounded-lg focus:border-blue-500 outline-none read-only:bg-slate-800/50 read-only:text-slate-400"
                                             />
                                         </div>
                                     </div>
                                 </div>
 
-                                <div>
-                                    <label className="block text-sm font-medium text-slate-300 mb-1">Product Code</label>
-                                    <input type="text" name="code" value={formData.code} onChange={handleInputChange} className="w-full bg-slate-700 text-slate-100 px-3 py-2 border border-slate-600 rounded-md read-only:bg-slate-800 read-only:text-slate-400" required readOnly={true} />
-                                </div>
-                                
-                                <div>
-                                    <label className="block text-sm font-medium text-slate-300 mb-1">Barcode</label>
-                                    <input type="text" name="barcode" value={formData.barcode || ''} onChange={handleInputChange} onKeyDown={handleInputKeyDown} className="w-full bg-slate-700 text-slate-100 px-3 py-2 border border-slate-600 rounded-md read-only:bg-slate-800 read-only:text-slate-400" readOnly={isViewMode} />
-                                    {/* --- Validation Feedback --- */}
-                                    <div className="h-4 mt-1 text-xs">
-                                        {!isViewMode && barcodeValidation.status === 'validating' && (
-                                            <div className="flex items-center text-blue-400">
-                                                <div className="loader w-3 h-3 mr-2 border-2"></div>
-                                                Checking...
-                                            </div>
-                                        )}
-                                        {!isViewMode && barcodeValidation.status === 'invalid' && (
-                                            <p className="text-red-400">{barcodeValidation.message}</p>
-                                        )}
-                                        {!isViewMode && barcodeValidation.status === 'valid' && formData.barcode && (
-                                            <p className="text-green-400">Barcode is unique.</p>
+                                {/* Product Code & Barcode */}
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                    <div>
+                                        <label className="block text-sm font-medium text-slate-300 mb-1">Product Code *</label>
+                                        <input
+                                            type="text"
+                                            name="code"
+                                            value={formData.code}
+                                            onChange={handleInputChange}
+                                            onKeyDown={handleInputKeyDown}
+                                            className="w-full bg-slate-700 text-slate-100 px-3 py-2 border border-slate-600 rounded-md font-mono read-only:bg-slate-800 read-only:text-slate-400"
+                                            required
+                                            readOnly={isViewMode}
+                                        />
+                                    </div>
+                                    <div>
+                                        <label className="block text-sm font-medium text-slate-300 mb-1">Barcode</label>
+                                        <div className="relative">
+                                            <input
+                                                type="text"
+                                                name="barcode"
+                                                value={formData.barcode || ''}
+                                                onChange={handleInputChange}
+                                                onKeyDown={handleInputKeyDown}
+                                                placeholder="Scan or type barcode..."
+                                                className={`w-full bg-slate-700 text-slate-100 px-3 py-2 border rounded-md font-mono read-only:bg-slate-800 read-only:text-slate-400 ${
+                                                    barcodeValidation.status === 'invalid'
+                                                        ? 'border-red-500 focus:border-red-500'
+                                                        : barcodeValidation.status === 'valid'
+                                                            ? 'border-emerald-500'
+                                                            : 'border-slate-600'
+                                                }`}
+                                                readOnly={isViewMode}
+                                            />
+                                            {barcodeValidation.status === 'validating' && (
+                                                <i className="fas fa-spinner fa-spin text-blue-400 absolute right-3 top-3 text-xs"></i>
+                                            )}
+                                            {barcodeValidation.status === 'valid' && (
+                                                <i className="fas fa-check-circle text-emerald-400 absolute right-3 top-3 text-xs"></i>
+                                            )}
+                                            {barcodeValidation.status === 'invalid' && (
+                                                <i className="fas fa-exclamation-circle text-red-400 absolute right-3 top-3 text-xs"></i>
+                                            )}
+                                        </div>
+                                        {barcodeValidation.message && (
+                                            <p className={`text-[11px] mt-1 ${barcodeValidation.status === 'invalid' ? 'text-red-400 font-semibold' : 'text-slate-400'}`}>
+                                                {barcodeValidation.message}
+                                            </p>
                                         )}
                                     </div>
                                 </div>
-                                
+
                                 <div>
-                                    <label className="block text-sm font-medium text-slate-300 mb-1">Product Name</label>
+                                    <label className="block text-sm font-medium text-slate-300 mb-1">Product Name *</label>
                                     <input type="text" name="name" value={formData.name} onChange={handleInputChange} onKeyDown={handleInputKeyDown} className="w-full bg-slate-700 text-slate-100 px-3 py-2 border border-slate-600 rounded-md read-only:bg-slate-800 read-only:text-slate-400" required readOnly={isViewMode} />
                                 </div>
-                                
-                                {/* PHASE 1: Search & Select Category Input (Matches Vendor Search UX) */}
-                                <div className="relative">
-                                    <label className="block text-sm font-medium text-slate-300 mb-1">
-                                        <i className="fas fa-tags text-emerald-400 mr-1.5"></i>Category
-                                    </label>
-                                    <input 
-                                        type="text" 
-                                        value={categorySearch} 
-                                        onFocus={() => setIsCategoryFocused(true)}
-                                        onBlur={() => setTimeout(() => setIsCategoryFocused(false), 180)}
-                                        onChange={(e) => {
-                                            setCategorySearch(e.target.value);
-                                            setFormData(prev => ({ ...prev, categoryId: '', category: e.target.value }));
-                                            setIsCategoryFocused(true);
-                                        }}
-                                        onKeyDown={handleInputKeyDown}
-                                        placeholder="Search or type category..."
-                                        className="w-full bg-slate-700 text-slate-100 px-3 py-2 border border-slate-600 rounded-md read-only:bg-slate-800 read-only:text-slate-400" 
-                                        readOnly={isViewMode} 
-                                        autoComplete="off"
-                                    />
-                                    {!isViewMode && categorySearchResults.length > 0 && (
-                                        <div className="absolute z-20 w-full bg-slate-800 border border-slate-600 rounded-md mt-1 shadow-lg max-h-48 overflow-y-auto divide-y divide-slate-700/60">
-                                            {categorySearchResults.map(c => (
-                                                <div key={c.id} onMouseDown={() => selectCategory(c)} className="px-3 py-2 cursor-pointer hover:bg-slate-700 text-sm text-slate-200 flex items-center justify-between">
-                                                    <span>{c.name}</span>
-                                                    <i className="fas fa-tag text-[10px] text-emerald-400"></i>
-                                                </div>
-                                            ))}
-                                        </div>
-                                    )}
+
+                                {/* Main Category & Sub Category Search & Select Inputs */}
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                    <div className="relative">
+                                        <label className="block text-sm font-medium text-slate-300 mb-1">
+                                            <i className="fas fa-tags text-emerald-400 mr-1.5"></i>Main Category
+                                        </label>
+                                        <input 
+                                            type="text" 
+                                            value={categorySearch} 
+                                            onFocus={() => setIsCategoryFocused(true)}
+                                            onBlur={() => setTimeout(() => setIsCategoryFocused(false), 180)}
+                                            onChange={(e) => {
+                                                const nextVal = e.target.value;
+                                                setCategorySearch(nextVal);
+                                                setFormData(prev => ({ ...prev, categoryId: '', category: nextVal, subCategoryId: '', subCategory: '' }));
+                                                setSubCategorySearch('');
+                                                setIsCategoryFocused(true);
+                                            }}
+                                            onKeyDown={handleInputKeyDown}
+                                            placeholder="Search main category..."
+                                            className="w-full bg-slate-700 text-slate-100 px-3 py-2 border border-slate-600 rounded-md read-only:bg-slate-800 read-only:text-slate-400" 
+                                            readOnly={isViewMode} 
+                                            autoComplete="off"
+                                        />
+                                        {!isViewMode && categorySearchResults.length > 0 && (
+                                            <div className="absolute z-20 w-full bg-slate-800 border border-slate-600 rounded-md mt-1 shadow-lg max-h-48 overflow-y-auto divide-y divide-slate-700/60">
+                                                {categorySearchResults.map(c => (
+                                                    <div key={c.id} onMouseDown={() => selectCategory(c)} className="px-3 py-2 cursor-pointer hover:bg-slate-700 text-sm text-slate-200 flex items-center justify-between">
+                                                        <span className="truncate">{c.name}</span>
+                                                        <i className="fas fa-tag text-[10px] text-emerald-400 shrink-0 ml-2"></i>
+                                                    </div>
+                                                ))}
+                                            </div>
+                                        )}
+                                    </div>
+
+                                    <div className="relative">
+                                        <label className="block text-sm font-medium text-slate-300 mb-1">
+                                            <i className="fas fa-sitemap text-cyan-400 mr-1.5"></i>Sub Category
+                                        </label>
+                                        <input 
+                                            type="text" 
+                                            value={subCategorySearch} 
+                                            onFocus={() => setIsSubCategoryFocused(true)}
+                                            onBlur={() => setTimeout(() => setIsSubCategoryFocused(false), 180)}
+                                            onChange={(e) => {
+                                                const nextVal = e.target.value;
+                                                setSubCategorySearch(nextVal);
+                                                setFormData(prev => ({ ...prev, subCategoryId: '', subCategory: nextVal }));
+                                                setIsSubCategoryFocused(true);
+                                            }}
+                                            onKeyDown={handleInputKeyDown}
+                                            placeholder={categorySearch.trim() ? (availableSubCategories.length > 0 ? "Search sub category..." : "Type or add sub category...") : "Select main category first"}
+                                            disabled={!categorySearch.trim() && !isViewMode}
+                                            className="w-full bg-slate-700 text-slate-100 px-3 py-2 border border-slate-600 rounded-md read-only:bg-slate-800 read-only:text-slate-400 disabled:opacity-50 disabled:cursor-not-allowed" 
+                                            readOnly={isViewMode} 
+                                            autoComplete="off"
+                                        />
+                                        {!isViewMode && subCategorySearchResults.length > 0 && (
+                                            <div className="absolute z-20 w-full bg-slate-800 border border-slate-600 rounded-md mt-1 shadow-lg max-h-48 overflow-y-auto divide-y divide-slate-700/60">
+                                                {subCategorySearchResults.map(sc => (
+                                                    <div key={sc.id} onMouseDown={() => selectSubCategory(sc)} className="px-3 py-2 cursor-pointer hover:bg-slate-700 text-sm text-slate-200 flex items-center justify-between">
+                                                        <span className="truncate">{sc.name}</span>
+                                                        <i className="fas fa-sitemap text-[10px] text-cyan-400 shrink-0 ml-2"></i>
+                                                    </div>
+                                                ))}
+                                            </div>
+                                        )}
+                                    </div>
                                 </div>
 
                                 {/* Vendor Search & Select Input */}
@@ -32856,9 +33039,12 @@
                                     <input
                                         type="text"
                                         value={vendorSearch}
+                                        onFocus={() => setIsVendorFocused(true)}
+                                        onBlur={() => setTimeout(() => setIsVendorFocused(false), 180)}
                                         onChange={(e) => {
                                             setVendorSearch(e.target.value);
                                             setFormData(prev => ({ ...prev, vendorId: '' }));
+                                            setIsVendorFocused(true);
                                         }}
                                         onKeyDown={handleInputKeyDown}
                                         placeholder="Search and select vendor..."
@@ -32989,255 +33175,201 @@
                                                     onClick={() => handleToggleShopAvailability(shop.id)}
                                                     className={`p-2.5 rounded-xl border text-left flex items-center justify-between gap-2 transition-all ${
                                                         isAssigned
-                                                            ? 'bg-emerald-950/35 border-emerald-500/50 text-slate-100 hover:border-emerald-400'
-                                                            : 'bg-slate-900/70 border-slate-700 text-slate-400 hover:border-slate-500'
-                                                    } ${isViewMode ? 'cursor-default' : 'cursor-pointer active:scale-[0.98]'}`}
+                                                            ? 'bg-emerald-500/15 border-emerald-500/50 text-emerald-200'
+                                                            : 'bg-slate-900/80 border-slate-700 text-slate-500 opacity-75'
+                                                    } ${!isViewMode ? 'hover:border-emerald-400 cursor-pointer' : 'cursor-default'}`}
                                                 >
-                                                    <div className="min-w-0">
-                                                        <div className="text-xs font-bold truncate" title={shop.name}>{shop.name}</div>
-                                                        <div className={`text-[10px] font-black uppercase mt-0.5 ${isAssigned ? 'text-emerald-400' : 'text-rose-400'}`}>
-                                                            {isAssigned ? 'Assigned' : 'Unassigned'}
-                                                        </div>
-                                                    </div>
-                                                    <div className={`w-9 h-5 rounded-full p-0.5 transition-colors shrink-0 flex items-center ${isAssigned ? 'bg-emerald-500 justify-end' : 'bg-slate-700 justify-start'}`}>
-                                                        <span className="w-4 h-4 rounded-full bg-white shadow"></span>
-                                                    </div>
+                                                    <span className="text-xs font-bold truncate" title={shop.name}>{shop.name}</span>
+                                                    <i className={`fas ${isAssigned ? 'fa-check-circle text-emerald-400' : 'fa-times-circle text-slate-500'} text-sm shrink-0`}></i>
                                                 </button>
                                             );
                                         })}
                                     </div>
                                 </div>
+                            </div>
 
-                                {/* --- Multi-Shop Selling Price (Required for Assigned Shops & Strictly Applied to POS Terminal) --- */}
-                                <div>
-                                    <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
-                                        <label className="block text-sm font-medium text-slate-300">
-                                            <i className="fas fa-tags text-indigo-400 mr-1.5"></i>Multi-Shop Selling Price <span className="text-red-400 font-bold">*</span>
+                            {/* --- Right Column --- */}
+                            <div className="flex flex-col gap-y-4">
+                                {/* Base Cost & Base Selling Price */}
+                                <div className="grid grid-cols-2 gap-3 bg-slate-900/50 p-3.5 rounded-xl border border-slate-700/80">
+                                    <div>
+                                        <label className="block text-sm font-medium text-slate-300 mb-1">
+                                            <i className="fas fa-coins text-amber-400 mr-1.5"></i>Base Cost (៛)
                                         </label>
-                                        <div className="flex items-center gap-2">
-                                            {!isViewMode && managedShops.length > 0 && (
-                                                <button
-                                                    type="button"
-                                                    onClick={() => {
-                                                        const baseVal = Number(formData.price) || 0;
-                                                        const nextPrices = { ...(formData.priceByShop || {}) };
-                                                        managedShops.forEach(s => { nextPrices[s.id] = baseVal; });
-                                                        setFormData(prev => ({ ...prev, priceByShop: nextPrices }));
-                                                    }}
-                                                    className="px-2.5 py-1 rounded-lg bg-indigo-600/20 hover:bg-indigo-600 text-indigo-300 hover:text-white border border-indigo-500/40 text-[11px] font-bold transition flex items-center gap-1"
-                                                    title="Copy Base Sale Price to all shops"
-                                                >
-                                                    <i className="fas fa-copy text-[10px]"></i>
-                                                    <span>Copy Base to All</span>
-                                                </button>
-                                            )}
-                                            <span className="text-[11px] text-slate-400 font-mono">
-                                                Base: <strong className="text-emerald-400">៛{khrFormatter.format(Number(formData.price) || 0)}</strong>
-                                            </span>
-                                        </div>
+                                        <input
+                                            type="number"
+                                            name="cost"
+                                            min="0"
+                                            step="any"
+                                            value={formData.cost}
+                                            onChange={handleInputChange}
+                                            onKeyDown={handleInputKeyDown}
+                                            className="w-full bg-slate-700 text-amber-300 font-mono font-bold px-3 py-2 border border-slate-600 rounded-md read-only:bg-slate-800 read-only:text-slate-400"
+                                            readOnly={isViewMode}
+                                        />
                                     </div>
-                                    <p className="text-[11px] text-slate-400 mb-2">
-                                        Strictly applied to each assigned shop's <strong className="text-indigo-300">POS Terminal</strong>. Every assigned shop requires a selling price (&gt; 0).
-                                    </p>
-                                    <div className="grid grid-cols-2 lg:grid-cols-3 gap-3 p-3.5 border border-indigo-500/30 rounded-md bg-slate-900/30">
-                                        {managedShops.length === 0 && (
-                                            <p className="text-sm text-slate-400 col-span-full">No managed shops assigned.</p>
-                                        )}
-                                        {managedShops.map(shop => {
-                                            const rawVal = formData.priceByShop?.[shop.id];
-                                            const hasValidPrice = Number(rawVal) > 0;
-                                            const isShopAvailable = formData.availableByShop?.[shop.id] !== false;
+                                    <div>
+                                        <label className="block text-sm font-medium text-slate-300 mb-1">
+                                            <i className="fas fa-tag text-emerald-400 mr-1.5"></i>Base Price (៛) *
+                                        </label>
+                                        <input
+                                            type="number"
+                                            name="price"
+                                            min="0"
+                                            step="any"
+                                            value={formData.price}
+                                            onChange={handleInputChange}
+                                            onKeyDown={handleInputKeyDown}
+                                            className="w-full bg-slate-700 text-emerald-300 font-mono font-bold px-3 py-2 border border-slate-600 rounded-md read-only:bg-slate-800 read-only:text-slate-400"
+                                            required
+                                            readOnly={isViewMode}
+                                        />
+                                    </div>
+                                    <div className="col-span-2 flex items-center justify-between text-xs pt-1 border-t border-slate-800">
+                                        <span className="text-slate-400">Base Profit Margin:</span>
+                                        {(() => {
+                                            const c = parseFloat(formData.cost) || 0;
+                                            const pr = parseFloat(formData.price) || 0;
+                                            const margin = pr > 0 ? ((pr - c) / pr) * 100 : 0;
                                             return (
-                                                <div key={shop.id} className={!isShopAvailable ? 'opacity-50' : ''}>
-                                                    <div className="flex items-center justify-between gap-1 mb-1">
-                                                        <label className="block text-xs font-medium text-slate-300 truncate" title={shop.name}>
-                                                            {shop.name} {isShopAvailable && <span className="text-red-400">*</span>}
-                                                        </label>
-                                                        {!isShopAvailable ? (
-                                                            <span className="px-1.5 py-0.2 rounded text-[9px] font-bold uppercase shrink-0 bg-slate-800 text-slate-400 border border-slate-700">
-                                                                Unassigned
-                                                            </span>
-                                                        ) : (
-                                                            <span className={`px-1.5 py-0.2 rounded text-[9px] font-bold uppercase shrink-0 ${hasValidPrice ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40' : 'bg-red-500/20 text-red-300 border border-red-500/40'}`}>
-                                                                {hasValidPrice ? 'POS Active' : 'Required'}
+                                                <span className={`font-mono font-bold ${margin < 0 ? 'text-red-400' : 'text-cyan-400'}`}>
+                                                    {margin.toFixed(1)}% (Profit: ៛{khrFormatter.format(Math.round(pr - c))})
+                                                </span>
+                                            );
+                                        })()}
+                                    </div>
+                                </div>
+
+                                {/* Per-Shop Stock & Selling Price Matrix */}
+                                <div className="bg-slate-900/50 p-3.5 rounded-xl border border-indigo-500/30 space-y-3">
+                                    <div className="flex flex-wrap items-center justify-between gap-2">
+                                        <label className="block text-sm font-medium text-slate-200">
+                                            <i className="fas fa-warehouse text-indigo-400 mr-1.5"></i>Stock &amp; Selling Price by Shop
+                                        </label>
+                                        {!isViewMode && managedShops.length > 0 && (
+                                            <button
+                                                type="button"
+                                                onClick={() => {
+                                                    const baseP = parseFloat(formData.price) || 0;
+                                                    if (baseP <= 0) return;
+                                                    const nextPrices = { ...(formData.priceByShop || {}) };
+                                                    managedShops.forEach(s => {
+                                                        if (formData.availableByShop?.[s.id] !== false) {
+                                                            nextPrices[s.id] = baseP;
+                                                        }
+                                                    });
+                                                    setFormData(prev => ({ ...prev, priceByShop: nextPrices }));
+                                                }}
+                                                className="px-2.5 py-1 rounded-lg bg-indigo-600/25 hover:bg-indigo-600 text-indigo-300 hover:text-white border border-indigo-500/40 text-[11px] font-bold transition"
+                                                title="Copy Base Price to all assigned shops"
+                                            >
+                                                Copy Base to All
+                                            </button>
+                                        )}
+                                    </div>
+
+                                    <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
+                                        {managedShops.length === 0 ? (
+                                            <p className="text-xs text-slate-400">No managed shops assigned.</p>
+                                        ) : managedShops.map(shop => {
+                                            const isAssigned = formData.availableByShop?.[shop.id] !== false;
+                                            const stockVal = formData.stockByShop?.[shop.id] ?? 0;
+                                            const priceVal = formData.priceByShop?.[shop.id] ?? '';
+                                            const sf = fifoInfo?.byShop?.[shop.id];
+                                            return (
+                                                <div
+                                                    key={shop.id}
+                                                    className={`p-2.5 rounded-xl border space-y-1.5 ${
+                                                        isAssigned
+                                                            ? 'bg-slate-800/70 border-slate-700'
+                                                            : 'bg-slate-950/60 border-slate-800 opacity-60'
+                                                    }`}
+                                                >
+                                                    <div className="flex items-center justify-between gap-2 text-xs">
+                                                        <span className="font-bold text-slate-200 truncate" title={shop.name}>
+                                                            <i className="fas fa-store text-orange-400 mr-1.5 text-[10px]"></i>
+                                                            {shop.name}
+                                                        </span>
+                                                        {sf && sf.targetMarginPct > 0 && sf.suggestedPrice > 0 && (
+                                                            <span className="text-[10px] font-mono text-amber-300 shrink-0">
+                                                                Sug ({sf.targetMarginPct}%): ៛{khrFormatter.format(sf.suggestedPrice)}
                                                             </span>
                                                         )}
                                                     </div>
-                                                    <input
-                                                        type="number"
-                                                        min={isShopAvailable ? "1" : "0"}
-                                                        required={!isViewMode && isShopAvailable}
-                                                        value={rawVal === 0 || rawVal === undefined || rawVal === null ? '' : rawVal}
-                                                        placeholder={isShopAvailable ? "Enter shop price" : "Unassigned"}
-                                                        onChange={(e) => handleShopPriceChange(e, shop.id)}
-                                                        className={`w-full bg-slate-700 text-slate-100 px-3 py-2 border rounded-md text-sm font-mono read-only:bg-slate-800 read-only:text-slate-400 ${
-                                                            !isShopAvailable
-                                                                ? 'border-slate-700 text-slate-500'
-                                                                : hasValidPrice
-                                                                    ? 'border-emerald-500/60 text-emerald-300 font-bold'
-                                                                    : 'border-red-500/60'
-                                                        }`}
-                                                        readOnly={isViewMode || !isShopAvailable}
-                                                    />
+                                                    <div className="grid grid-cols-2 gap-2">
+                                                        <div>
+                                                            <label className="block text-[10px] text-slate-400 mb-0.5">Stock QTY</label>
+                                                            <input
+                                                                type="number"
+                                                                value={stockVal}
+                                                                onChange={(e) => handleStockChange(e, shop.id)}
+                                                                className="w-full bg-slate-900 text-slate-100 font-mono text-xs font-bold px-2.5 py-1.5 rounded-lg border border-slate-600 focus:border-blue-500 outline-none read-only:opacity-60"
+                                                                readOnly={isViewMode}
+                                                            />
+                                                        </div>
+                                                        <div>
+                                                            <label className="block text-[10px] text-slate-400 mb-0.5">
+                                                                Sell Price (៛) {isAssigned && <span className="text-red-400">*</span>}
+                                                            </label>
+                                                            <input
+                                                                type="number"
+                                                                min="0"
+                                                                step="any"
+                                                                value={priceVal}
+                                                                onChange={(e) => handleShopPriceChange(e, shop.id)}
+                                                                placeholder={isAssigned ? `Base: ${formData.price || 0}` : 'Unassigned'}
+                                                                className="w-full bg-slate-900 text-emerald-300 font-mono text-xs font-bold px-2.5 py-1.5 rounded-lg border border-slate-600 focus:border-emerald-500 outline-none read-only:opacity-60"
+                                                                readOnly={isViewMode}
+                                                            />
+                                                        </div>
+                                                    </div>
                                                 </div>
                                             );
                                         })}
                                     </div>
                                 </div>
-                                
+
+                                {/* Note */}
                                 <div>
-                                    <label className="block text-sm font-medium text-slate-300 mb-1">Note</label>
-                                    <textarea name="note" value={formData.note || ''} onChange={handleInputChange} rows="3" className="w-full bg-slate-700 text-slate-100 px-3 py-2 border border-slate-600 rounded-md read-only:bg-slate-800 read-only:text-slate-400" readOnly={isViewMode}></textarea>
+                                    <label className="block text-sm font-medium text-slate-300 mb-1">Note (Optional)</label>
+                                    <textarea
+                                        name="note"
+                                        rows="3"
+                                        value={formData.note || ''}
+                                        onChange={handleInputChange}
+                                        placeholder="Optional product notes..."
+                                        className="w-full bg-slate-700 text-slate-100 px-3 py-2 border border-slate-600 rounded-md read-only:bg-slate-800 read-only:text-slate-400"
+                                        readOnly={isViewMode}
+                                    />
                                 </div>
-                            </div>
-                            
-                            {/* --- Right Column --- */}
-                            <div className="flex flex-col gap-y-4">
-                                <div className="grid grid-cols-2 gap-x-4">
-                                    <div>
-                                        <label className="block text-sm font-medium text-slate-300 mb-1">Cost</label>
-                                        <input type="number" name="cost" value={formData.cost} onChange={handleInputChange} onKeyDown={handleInputKeyDown} className="w-full bg-slate-700 text-slate-100 px-3 py-2 border border-slate-600 rounded-md read-only:bg-slate-800 read-only:text-slate-400" required readOnly={isViewMode} />
-                                    </div>
-                                    <div>
-                                        <label className="block text-sm font-medium text-slate-300 mb-1">Sale Price</label>
-                                        <input type="number" name="price" value={formData.price} onChange={handleInputChange} onKeyDown={handleInputKeyDown} className="w-full bg-slate-700 text-slate-100 px-3 py-2 border border-slate-600 rounded-md read-only:bg-slate-800 read-only:text-slate-400" required readOnly={isViewMode} />
-                                    </div>
-                                </div>
-
-                                {/* --- Smart FIFO Valuation & Shop Sale Margin Price Suggestions --- */}
-                                {managedShops.length > 0 && (
-                                    <div className="bg-slate-900/60 p-3.5 rounded-xl border border-slate-700 space-y-2.5">
-                                        <div className="flex items-center justify-between border-b border-slate-700/80 pb-2">
-                                            <span className="text-xs font-bold uppercase tracking-wider text-cyan-400 flex items-center gap-1.5">
-                                                <i className="fas fa-calculator"></i>
-                                                <span>Smart FIFO Cost &amp; Price Suggestion by Shop</span>
-                                            </span>
-                                            <span className="text-[10px] text-slate-400 font-mono">
-                                                Price = FIFO Cost / (1 - Margin%)
-                                            </span>
-                                        </div>
-                                        <div className="space-y-2 max-h-48 overflow-y-auto pr-1">
-                                            {managedShops.map(shop => {
-                                                const liveQty = Number(formData.stockByShop?.[shop.id]) || 0;
-                                                const sf = fifoInfo?.byShop?.[shop.id];
-                                                const effectiveFifoCost = (sf && sf.fifoUnitCost > 0) ? sf.fifoUnitCost : (parseFloat(formData.cost) || 0);
-                                                const totalShopValuation = liveQty * effectiveFifoCost;
-                                                const marginPct = Math.max(0, Math.min(99, parseFloat(shop.saleMargin) || 0));
-                                                const suggestedKhr = (effectiveFifoCost > 0 && marginPct > 0)
-                                                    ? Math.ceil((effectiveFifoCost / (1 - (marginPct / 100))) / 100) * 100
-                                                    : 0;
-
-                                                return (
-                                                    <div key={shop.id} className="p-2.5 rounded-lg bg-slate-800/80 border border-slate-700/80 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
-                                                        <div>
-                                                            <div className="font-bold text-slate-200 flex items-center gap-1.5">
-                                                                <i className="fas fa-store text-orange-400 text-[10px]"></i>
-                                                                <span>{shop.name}</span>
-                                                                <span className="px-1.5 py-0.5 rounded bg-slate-700 text-slate-300 font-mono text-[10px]">
-                                                                    {liveQty} qty
-                                                                </span>
-                                                                <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-mono text-[10px]">
-                                                                    Target: {marginPct}%
-                                                                </span>
-                                                            </div>
-                                                            <div className="text-[11px] text-slate-400 font-mono mt-1">
-                                                                FIFO Cost: <strong className="text-amber-300">៛{khrFormatter.format(Math.round(effectiveFifoCost))}</strong>
-                                                                {' '}• Stock Val: <strong className="text-slate-200">៛{khrFormatter.format(Math.round(totalShopValuation))}</strong>
-                                                            </div>
-                                                        </div>
-                                                        <div className="flex items-center gap-2 self-end sm:self-center shrink-0">
-                                                            {suggestedKhr > 0 ? (
-                                                                <>
-                                                                    <div className="text-right">
-                                                                        <div className="text-[10px] uppercase text-slate-400 font-bold">Suggested Price</div>
-                                                                        <div className="text-sm font-black text-emerald-400 font-mono">
-                                                                            ៛{khrFormatter.format(suggestedKhr)}
-                                                                        </div>
-                                                                    </div>
-                                                                    {!isViewMode && (
-                                                                        <button
-                                                                            type="button"
-                                                                            onClick={() => setFormData(prev => ({
-                                                                                ...prev,
-                                                                                priceByShop: { ...(prev.priceByShop || {}), [shop.id]: suggestedKhr }
-                                                                            }))}
-                                                                            className="px-2.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-bold text-[11px] shadow transition"
-                                                                            title={`Apply ៛${khrFormatter.format(suggestedKhr)} as ${shop.name}'s Selling Price`}
-                                                                        >
-                                                                            Set Shop Price
-                                                                        </button>
-                                                                    )}
-                                                                </>
-                                                            ) : (
-                                                                <span className="text-[10px] text-slate-500 italic">No margin set</span>
-                                                            )}
-                                                        </div>
-                                                    </div>
-                                                );
-                                            })}
-                                        </div>
-                                    </div>
-                                )}
-
-                                {/* --- Stock by Shop Section --- */}
-                                <div>
-                                    <label className="block text-sm font-medium text-slate-300 mb-2">Stock by Shop</label>
-                                    <div className="grid grid-cols-2 lg:grid-cols-3 gap-4 p-4 border border-slate-700 rounded-md bg-slate-900/30">
-                                        {managedShops.length === 0 && (
-                                            <p className="text-sm text-slate-400 col-span-full">No shops are set to manage stock. (Add/Edit in Settings -> Shop Management)</p>
-                                        )}
-                                        {managedShops.map(shop => (
-                                            <div key={shop.id}>
-                                                <label className="block text-xs font-medium text-slate-400 mb-1 truncate" title={shop.name}>{shop.name}</label>
-                                                {}
-                                                <input 
-                                                    type="number" 
-                                                    value={formData.stockByShop?.[shop.id] ?? ''}
-                                                    onChange={(e) => handleStockChange(e, shop.id)}
-                                                    className="w-full bg-slate-700 text-slate-100 px-3 py-2 border border-slate-600 rounded-md read-only:bg-slate-800 read-only:text-slate-400"
-                                                    readOnly={isViewMode}
-                                                />
-                                            </div>
-                                        ))}
-                                    </div>
-                                </div>
-
-                                {/* --- Creator Info Section --- */}
-                                {productToEdit?.id && (
-                                    <div className="pt-4 border-t border-slate-700">
-                                        <p className="text-xs text-slate-400">
-                                            Product Created By: <span className="font-medium text-slate-300">{formData.createdByName || 'N/A'}</span>
-                                        </p>
-                                        <p className="text-xs text-slate-400">
-                                            Created On: <span className="font-medium text-slate-300">{formData.createdAt ? formatDateDDMMYYYY(formData.createdAt) : 'N/A'}</span>
-                                        </p>
-                                    </div>
-                                )}
                             </div>
                         </div>
                     </ModalBody>
                     <ModalFooter>
-                        <button type="button" onClick={onClose} className="bg-slate-600 text-slate-100 font-bold py-2 px-6 rounded-lg hover:bg-slate-500">
+                        <button type="button" onClick={onClose} className="bg-slate-600 text-white font-bold py-2 px-5 rounded-lg hover:bg-slate-500 transition">
                             {isViewMode ? 'Close' : 'Cancel'}
                         </button>
                         {isViewMode ? (
-                            <button 
-                                type="button" 
+                            <button
+                                key="btn-enter-edit-mode"
+                                type="button"
                                 onClick={(e) => {
-                                    e.preventDefault(); // Explicitly prevent any form submission
+                                    e.preventDefault();
+                                    e.stopPropagation();
                                     setIsViewMode(false);
                                 }}
-                                className="bg-blue-600 text-white font-bold py-2 px-6 rounded-lg hover:bg-blue-700"
+                                className="bg-blue-600 text-white font-bold py-2 px-6 rounded-lg hover:bg-blue-700 transition flex items-center gap-2"
                             >
-                                <i className="fas fa-edit mr-2"></i>Edit
+                                <i className="fas fa-edit"></i> Edit Product
                             </button>
                         ) : (
-                            <button 
-                                type="submit" 
+                            <button
+                                key="btn-submit-product-form"
+                                type="submit"
                                 disabled={barcodeValidation.status === 'invalid' || barcodeValidation.status === 'validating'}
-                                className={`${productToEdit?.id ? 'bg-green-600 hover:bg-green-700' : 'bg-blue-600 hover:bg-blue-700'} text-white font-bold py-2 px-6 rounded-lg disabled:bg-slate-700 disabled:cursor-not-allowed`}
+                                className="bg-emerald-600 text-white font-bold py-2 px-6 rounded-lg hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed transition flex items-center gap-2"
                             >
-                                {productToEdit?.id ? 'Update Product' : 'Add Product'}
+                                <i className="fas fa-save"></i> {productToEdit?.id ? 'Update Product' : 'Save Product'}
                             </button>
                         )}
                     </ModalFooter>
@@ -33246,99 +33378,111 @@
         );
     };
 
-    const ProductMovementHistoryModal = ({ product, onClose }) => {
-        const { data: history, loading } = useCollection('productMovement', { query: [['productId', '==', product.id]] });
-        const sortedHistory = useMemo(() => {
-            if (!history) return [];
-            return [...history].sort((a, b) => {
-                const dateA = safeToDate(a.timestamp);
-                const dateB = safeToDate(b.timestamp);
-                if (!dateB) return -1;
-                if (!dateA) return 1;
-                return dateB - dateA;
-            });
-        }, [history]);
-
-        const typeStyles = {
-            PO: 'bg-green-500/20 text-green-300',
-            Transfer: 'bg-blue-500/20 text-blue-300',
-        };
-
-        return (
-            <Modal show={true} onClose={onClose} maxWidth="max-w-4xl">
-                <ModalHeader title={`Movement History: ${product.name}`} onClose={onClose} />
-                <ModalBody>
-                    {loading ? <p className="text-center">Loading history...</p> : sortedHistory.length === 0 ? <p className="text-center text-slate-400">No movement history found for this product.</p> : (
-                        <table className="min-w-full divide-y divide-slate-700">
-                            <thead className="bg-slate-900/50">
-                                <tr>
-                                    <th className="px-4 py-3 text-left text-xs font-semibold text-slate-400 uppercase">Date</th>
-                                    <th className="px-4 py-3 text-left text-xs font-semibold text-slate-400 uppercase">Type</th>
-                                    <th className="px-4 py-3 text-left text-xs font-semibold text-slate-400 uppercase">Reference No.</th>
-                                    <th className="px-4 py-3 text-left text-xs font-semibold text-slate-400 uppercase">From</th>
-                                    <th className="px-4 py-3 text-left text-xs font-semibold text-slate-400 uppercase">To</th>
-                                    <th className="px-4 py-3 text-right text-xs font-semibold text-slate-400 uppercase">Quantity</th>
-                                </tr>
-                            </thead>
-                            <tbody className="divide-y divide-slate-700">
-                                {sortedHistory.map(entry => (
-                                    <tr key={entry.id} className="hover:bg-slate-700/50">
-                                        <td className="px-4 py-3 text-sm text-slate-400">{formatDateDDMMYYYY(entry.timestamp)}</td>
-                                        <td className="px-4 py-3 text-sm text-left">
-                                            <span className={`px-2 py-1 text-xs font-medium rounded-md ${typeStyles[entry.type]}`}>
-                                                {entry.type}
-                                            </span>
-                                        </td>
-                                        <td className="px-4 py-3 text-sm text-slate-300">{entry.referenceNo}</td>
-                                        <td className="px-4 py-3 text-sm text-slate-400">{entry.from}</td>
-                                        <td className="px-4 py-3 text-sm text-slate-400">{entry.to}</td>
-                                        <td className="px-4 py-3 text-sm text-green-400 text-right font-bold">+{khrFormatter.format(entry.quantityChange)}</td>
-                                    </tr>
-                                ))}
-                            </tbody>
-                        </table>
-                    )}
-                </ModalBody>
-                <ModalFooter>
-                    <button onClick={onClose} type="button" className="bg-slate-600 font-bold py-2 px-6 rounded-lg hover:bg-slate-500">Close</button>
-                </ModalFooter>
-            </Modal>
-        );
-    };
-
-    // --- NEW: Category Management (Popup Modal Configuration & Table List) ---
+    // --- UPGRADED: Category Management (Main Category & Sub Category Hierarchy) ---
     const CategoryList = ({ userProfile }) => {
         const { categories, products, categoriesLoading } = useData();
-        const initialFormState = { name: '', description: '', status: 'Active' };
+        const initialFormState = { name: '', type: 'main', parentId: '', description: '', status: 'Active' };
         const [formData, setFormData] = useState(initialFormState);
         const [editId, setEditId] = useState(null);
         const [showCategoryModal, setShowCategoryModal] = useState(false);
         const [modal, setModal] = useState({ type: null, data: null });
         const [searchTerm, setSearchTerm] = useState('');
+        const [levelFilter, setLevelFilter] = useState('ALL'); // 'ALL' | 'main' | 'sub'
+        const [parentFilterId, setParentFilterId] = useState('ALL');
 
-        // Count how many products belong to each category name
-        const productCountsByCategory = useMemo(() => {
-            if (!products) return {};
-            return products.reduce((acc, p) => {
-                const catName = String(p.category || p.categoryName || 'General').trim().toLowerCase();
-                if (catName) {
-                    acc[catName] = (acc[catName] || 0) + 1;
+        // Separate Main Categories and Sub Categories (legacy docs without `type`/`parentId` default to Main Category)
+        const mainCategories = useMemo(() => {
+            return (categories || [])
+                .filter(c => c.type !== 'sub' && !c.parentId)
+                .sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+        }, [categories]);
+
+        const subCategories = useMemo(() => {
+            return (categories || [])
+                .filter(c => c.type === 'sub' || !!c.parentId)
+                .sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+        }, [categories]);
+
+        const mainCatById = useMemo(() => new Map(mainCategories.map(c => [c.id, c])), [mainCategories]);
+
+        const subCountByParentId = useMemo(() => {
+            return subCategories.reduce((acc, sub) => {
+                if (sub.parentId) {
+                    acc[sub.parentId] = (acc[sub.parentId] || 0) + 1;
                 }
                 return acc;
             }, {});
+        }, [subCategories]);
+
+        // Product counts for Main Categories and Sub Categories
+        const { mainProductCounts, subProductCounts } = useMemo(() => {
+            const mainCounts = {};
+            const subCounts = {};
+            if (!products) return { mainProductCounts: mainCounts, subProductCounts: subCounts };
+            products.forEach(p => {
+                const mainName = String(p.category || p.categoryName || '').trim().toLowerCase();
+                const subName = String(p.subCategory || '').trim().toLowerCase();
+                if (mainName) {
+                    mainCounts[mainName] = (mainCounts[mainName] || 0) + 1;
+                }
+                if (subName) {
+                    const compositeKey = `${mainName}__${subName}`;
+                    subCounts[compositeKey] = (subCounts[compositeKey] || 0) + 1;
+                }
+            });
+            return { mainProductCounts: mainCounts, subProductCounts: subCounts };
         }, [products]);
 
+        // Build hierarchically grouped & filtered rows (Main Category followed directly by its Sub Categories)
         const filteredCategories = useMemo(() => {
-            const list = [...(categories || [])];
             const q = searchTerm.trim().toLowerCase();
-            const filtered = q
-                ? list.filter(c =>
+            const matchesSearch = (c, parentName = '') => {
+                if (!q) return true;
+                return (
                     (c.name || '').toLowerCase().includes(q) ||
-                    (c.description || '').toLowerCase().includes(q)
-                )
-                : list;
-            return filtered.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
-        }, [categories, searchTerm]);
+                    (c.description || '').toLowerCase().includes(q) ||
+                    parentName.toLowerCase().includes(q)
+                );
+            };
+
+            const ordered = [];
+            const handledSubIds = new Set();
+
+            mainCategories.forEach(main => {
+                const children = subCategories.filter(s => s.parentId === main.id);
+                const mainMatches = matchesSearch(main);
+                const matchingChildren = children.filter(s => matchesSearch(s, main.name || ''));
+
+                if (parentFilterId !== 'ALL' && main.id !== parentFilterId) return;
+
+                if (levelFilter === 'ALL' || levelFilter === 'main') {
+                    if (mainMatches || (levelFilter === 'ALL' && matchingChildren.length > 0)) {
+                        ordered.push({ ...main, resolvedType: 'main', resolvedParentName: '' });
+                    }
+                }
+
+                if (levelFilter === 'ALL' || levelFilter === 'sub') {
+                    const subsToInclude = mainMatches && q ? children : matchingChildren;
+                    subsToInclude.forEach(sub => {
+                        handledSubIds.add(sub.id);
+                        ordered.push({ ...sub, resolvedType: 'sub', resolvedParentName: main.name || sub.parentName || '' });
+                    });
+                }
+            });
+
+            // Include any orphaned sub-categories whose parent was removed
+            if ((levelFilter === 'ALL' || levelFilter === 'sub') && parentFilterId === 'ALL') {
+                subCategories.forEach(sub => {
+                    if (handledSubIds.has(sub.id)) return;
+                    const pName = sub.parentName || 'Unassigned';
+                    if (matchesSearch(sub, pName)) {
+                        ordered.push({ ...sub, resolvedType: 'sub', resolvedParentName: pName });
+                    }
+                });
+            }
+
+            return ordered;
+        }, [mainCategories, subCategories, searchTerm, levelFilter, parentFilterId]);
 
         const resetForm = () => {
             setFormData(initialFormState);
@@ -33346,15 +33490,23 @@
             setShowCategoryModal(false);
         };
 
-        const handleAddNew = () => {
-            resetForm();
+        const handleAddNew = (presetType = 'main', presetParentId = '') => {
+            setEditId(null);
+            setFormData({
+                ...initialFormState,
+                type: presetType,
+                parentId: presetType === 'sub' ? (presetParentId || mainCategories[0]?.id || '') : ''
+            });
             setShowCategoryModal(true);
         };
 
         const handleEdit = (cat) => {
+            const isSub = cat.type === 'sub' || !!cat.parentId;
             setEditId(cat.id);
             setFormData({
                 name: cat.name || '',
+                type: isSub ? 'sub' : 'main',
+                parentId: isSub ? (cat.parentId || '') : '',
                 description: cat.description || '',
                 status: cat.status || 'Active'
             });
@@ -33369,17 +33521,52 @@
                 return;
             }
 
-            // Prevent duplicate category names
-            const duplicate = (categories || []).find(
-                c => c.id !== editId && String(c.name || '').trim().toLowerCase() === cleanName.toLowerCase()
-            );
+            const isSub = formData.type === 'sub';
+            let resolvedParentId = '';
+            let resolvedParentName = '';
+
+            if (isSub) {
+                if (!formData.parentId) {
+                    setModal({ type: 'message', data: { title: 'Validation Error', message: 'Please select a Main Category for this Sub Category.', isError: true } });
+                    return;
+                }
+                if (editId && formData.parentId === editId) {
+                    setModal({ type: 'message', data: { title: 'Validation Error', message: 'A category cannot be its own parent.', isError: true } });
+                    return;
+                }
+                const parentObj = mainCatById.get(formData.parentId);
+                resolvedParentId = formData.parentId;
+                resolvedParentName = parentObj ? parentObj.name : '';
+            }
+
+            // Prevent duplicate names at the same level / parent
+            const duplicate = (categories || []).find(c => {
+                if (c.id === editId) return false;
+                const cIsSub = c.type === 'sub' || !!c.parentId;
+                if (cIsSub !== isSub) return false;
+                if (isSub && c.parentId !== resolvedParentId) return false;
+                return String(c.name || '').trim().toLowerCase() === cleanName.toLowerCase();
+            });
+
             if (duplicate) {
-                setModal({ type: 'message', data: { title: 'Duplicate Category', message: `Category "${cleanName}" already exists.`, isError: true } });
+                setModal({
+                    type: 'message',
+                    data: {
+                        title: 'Duplicate Category',
+                        message: isSub
+                            ? `Sub Category "${cleanName}" already exists under "${resolvedParentName}".`
+                            : `Main Category "${cleanName}" already exists.`,
+                        isError: true
+                    }
+                });
                 return;
             }
 
             const payload = {
                 name: cleanName,
+                type: isSub ? 'sub' : 'main',
+                parentId: resolvedParentId,
+                parentName: resolvedParentName,
                 description: String(formData.description || '').trim(),
                 status: formData.status || 'Active',
                 updatedAt: firebase.firestore.FieldValue.serverTimestamp()
@@ -33392,8 +33579,8 @@
                     payload.createdAt = firebase.firestore.FieldValue.serverTimestamp();
                 }
 
-                // If renaming an existing category, also update products linked by categoryId
                 const oldCategory = editId ? (categories || []).find(c => c.id === editId) : null;
+                const wasSub = oldCategory ? (oldCategory.type === 'sub' || !!oldCategory.parentId) : false;
 
                 if (window.SolarisCollectionMutator) {
                     window.SolarisCollectionMutator.upsertDoc('categories', editId || null, payload, isNew);
@@ -33403,36 +33590,92 @@
                     await db.collection('categories').add(payload);
                 }
 
-                if (oldCategory && oldCategory.name !== cleanName && products) {
-                    const affectedProducts = products.filter(
-                        p => p.categoryId === editId || String(p.category || '').trim().toLowerCase() === String(oldCategory.name || '').trim().toLowerCase()
-                    );
-                    affectedProducts.forEach(prod => {
-                        if (window.SolarisCollectionMutator) {
-                            window.SolarisCollectionMutator.upsertDoc('products', prod.id, { category: cleanName, categoryName: cleanName }, false);
+                // Cascade rename updates to child sub-categories and linked products
+                if (oldCategory && oldCategory.name !== cleanName) {
+                    if (!wasSub && !isSub) {
+                        // Renamed a Main Category -> update child sub-categories' parentName & products' category
+                        subCategories
+                            .filter(s => s.parentId === editId)
+                            .forEach(sub => {
+                                if (window.SolarisCollectionMutator) {
+                                    window.SolarisCollectionMutator.upsertDoc('categories', sub.id, { parentName: cleanName }, false);
+                                }
+                            });
+                        if (products) {
+                            const oldLower = String(oldCategory.name || '').trim().toLowerCase();
+                            products
+                                .filter(p => p.categoryId === editId || String(p.category || p.categoryName || '').trim().toLowerCase() === oldLower)
+                                .forEach(prod => {
+                                    if (window.SolarisCollectionMutator) {
+                                        window.SolarisCollectionMutator.upsertDoc('products', prod.id, { category: cleanName, categoryName: cleanName }, false);
+                                    }
+                                });
                         }
-                    });
+                    } else if (wasSub && isSub && products) {
+                        // Renamed a Sub Category -> update products' subCategory
+                        const oldSubLower = String(oldCategory.name || '').trim().toLowerCase();
+                        const oldParentLower = String(oldCategory.parentName || '').trim().toLowerCase();
+                        products
+                            .filter(p =>
+                                p.subCategoryId === editId ||
+                                (String(p.subCategory || '').trim().toLowerCase() === oldSubLower &&
+                                 (!oldParentLower || String(p.category || p.categoryName || '').trim().toLowerCase() === oldParentLower))
+                            )
+                            .forEach(prod => {
+                                if (window.SolarisCollectionMutator) {
+                                    window.SolarisCollectionMutator.upsertDoc('products', prod.id, { subCategory: cleanName, subCategoryId: editId }, false);
+                                }
+                            });
+                    }
                 }
 
                 resetForm();
-                setModal({ type: 'message', data: { title: 'Success', message: `Category "${cleanName}" ${editId ? 'updated' : 'added'} successfully.` } });
+                setModal({
+                    type: 'message',
+                    data: {
+                        title: 'Success',
+                        message: `${isSub ? 'Sub Category' : 'Main Category'} "${cleanName}" ${editId ? 'updated' : 'added'} successfully.`
+                    }
+                });
             } catch (error) {
                 setModal({ type: 'message', data: { title: 'Error', message: 'Failed to save category.', isError: true } });
             }
         };
 
-        const handleDelete = async (id) => {
+        const handleDelete = async (catObj) => {
+            const id = typeof catObj === 'string' ? catObj : catObj?.id;
             if (!id) return;
             try {
+                // If deleting a Main Category, also delete its child Sub Categories so no orphan sub-categories remain
+                const childSubs = subCategories.filter(s => s.parentId === id);
                 if (window.SolarisCollectionMutator) {
                     window.SolarisCollectionMutator.deleteDoc('categories', id);
+                    childSubs.forEach(sub => window.SolarisCollectionMutator.deleteDoc('categories', sub.id));
                 } else {
                     await db.collection('categories').doc(id).delete();
+                    await Promise.all(childSubs.map(sub => db.collection('categories').doc(sub.id).delete()));
                 }
-                setModal({ type: 'message', data: { title: 'Success', message: 'Category deleted.' } });
+                setModal({
+                    type: 'message',
+                    data: {
+                        title: 'Success',
+                        message: childSubs.length > 0
+                            ? `Main Category and ${childSubs.length} Sub Category(s) deleted.`
+                            : 'Category deleted.'
+                    }
+                });
             } catch (error) {
                 setModal({ type: 'message', data: { title: 'Error', message: 'Failed to delete category.', isError: true } });
             }
+        };
+
+        const requestDeleteCategory = (cat) => {
+            const isMain = cat.resolvedType === 'main';
+            const childCount = isMain ? (subCountByParentId[cat.id] || 0) : 0;
+            const msg = isMain && childCount > 0
+                ? `Delete Main Category "${cat.name}"? This will also permanently delete its ${childCount} Sub Category(s).`
+                : `Are you sure you want to delete ${isMain ? 'Main Category' : 'Sub Category'} "${cat.name}"?`;
+            setModal({ type: 'confirmDelete', data: cat, message: msg });
         };
 
         return (
@@ -33440,33 +33683,105 @@
                 <MessageModal {...modal.data} show={modal.type === 'message'} onClose={() => setModal({ type: null })} />
                 <ConfirmationModal
                     title="Delete Category"
-                    message="Are you sure you want to delete this category?"
+                    message={modal.message || "Are you sure you want to delete this category?"}
                     show={modal.type === 'confirmDelete'}
                     onConfirm={() => { handleDelete(modal.data); setModal({ type: null }); }}
                     onCancel={() => setModal({ type: null })}
                 />
 
-                {/* Add / Edit Category Popup Modal */}
+                {/* Add / Edit Main or Sub Category Popup Modal */}
                 {showCategoryModal && (
                     <Modal show={true} onClose={resetForm} maxWidth="max-w-lg">
-                        <ModalHeader title={editId ? 'Edit Category' : 'Add New Category'} onClose={resetForm} />
+                        <ModalHeader
+                            title={
+                                editId
+                                    ? `Edit ${formData.type === 'sub' ? 'Sub Category' : 'Main Category'}`
+                                    : `Add New ${formData.type === 'sub' ? 'Sub Category' : 'Main Category'}`
+                            }
+                            onClose={resetForm}
+                        />
                         <form onSubmit={handleSubmit} className="flex flex-col flex-1 min-h-0 overflow-hidden">
                             <ModalBody>
                                 <div className="space-y-4 p-1">
+                                    {/* Category Level Switcher: Main Category vs Sub Category */}
+                                    <div>
+                                        <label className="block text-xs sm:text-sm font-medium text-slate-300 mb-1.5">
+                                            <i className="fas fa-layer-group text-blue-400 mr-2"></i>Category Type
+                                        </label>
+                                        <div className="grid grid-cols-2 gap-2 bg-slate-900/80 p-1 rounded-xl border border-slate-700">
+                                            <button
+                                                type="button"
+                                                onClick={() => setFormData(prev => ({ ...prev, type: 'main', parentId: '' }))}
+                                                className={`py-2 px-3 rounded-lg text-xs font-bold flex items-center justify-center gap-2 transition ${
+                                                    formData.type === 'main'
+                                                        ? 'bg-emerald-600 text-white shadow'
+                                                        : 'text-slate-400 hover:text-white'
+                                                }`}
+                                            >
+                                                <i className="fas fa-tag"></i>
+                                                <span>Main Category</span>
+                                            </button>
+                                            <button
+                                                type="button"
+                                                disabled={mainCategories.length === 0 || (editId && (subCountByParentId[editId] || 0) > 0)}
+                                                onClick={() => setFormData(prev => ({ ...prev, type: 'sub', parentId: prev.parentId || mainCategories.find(m => m.id !== editId)?.id || '' }))}
+                                                className={`py-2 px-3 rounded-lg text-xs font-bold flex items-center justify-center gap-2 transition disabled:opacity-40 disabled:cursor-not-allowed ${
+                                                    formData.type === 'sub'
+                                                        ? 'bg-cyan-600 text-white shadow'
+                                                        : 'text-slate-400 hover:text-white'
+                                                }`}
+                                                title={
+                                                    mainCategories.length === 0
+                                                        ? 'Create a Main Category first'
+                                                        : (editId && (subCountByParentId[editId] || 0) > 0)
+                                                            ? 'Cannot convert a Main Category that already has Sub Categories'
+                                                            : 'Create as a Sub Category under a Main Category'
+                                                }
+                                            >
+                                                <i className="fas fa-sitemap"></i>
+                                                <span>Sub Category</span>
+                                            </button>
+                                        </div>
+                                    </div>
+
+                                    {/* Parent Main Category Selector (Shown only when Sub Category is selected) */}
+                                    {formData.type === 'sub' && (
+                                        <div>
+                                            <label className="block text-xs sm:text-sm font-medium text-slate-300 mb-1">
+                                                <i className="fas fa-folder-tree text-emerald-400 mr-2"></i>Parent Main Category <span className="text-red-400">*</span>
+                                            </label>
+                                            <select
+                                                value={formData.parentId}
+                                                onChange={e => setFormData({ ...formData, parentId: e.target.value })}
+                                                className="w-full bg-slate-700 text-slate-100 px-3.5 py-2.5 text-sm border border-cyan-500/50 rounded-xl focus:ring-2 focus:ring-cyan-500 outline-none font-semibold"
+                                                required
+                                            >
+                                                <option value="">-- Select Main Category --</option>
+                                                {mainCategories
+                                                    .filter(m => m.id !== editId)
+                                                    .map(m => (
+                                                        <option key={m.id} value={m.id}>{m.name}</option>
+                                                    ))}
+                                            </select>
+                                        </div>
+                                    )}
+
                                     <div>
                                         <label className="block text-xs sm:text-sm font-medium text-slate-300 mb-1">
-                                            <i className="fas fa-tags text-emerald-400 mr-2"></i>Category Name <span className="text-red-400">*</span>
+                                            <i className={`fas ${formData.type === 'sub' ? 'fa-sitemap text-cyan-400' : 'fa-tags text-emerald-400'} mr-2`}></i>
+                                            {formData.type === 'sub' ? 'Sub Category Name' : 'Main Category Name'} <span className="text-red-400">*</span>
                                         </label>
                                         <input
                                             type="text"
                                             value={formData.name}
                                             onChange={e => setFormData({ ...formData, name: e.target.value })}
-                                            placeholder="e.g. Drinks, Snacks, Household..."
+                                            placeholder={formData.type === 'sub' ? 'e.g. Iced Coffee, Energy Drinks, Chips...' : 'e.g. Drinks, Snacks, Household...'}
                                             className="w-full bg-slate-700 text-slate-100 px-3.5 py-2.5 text-sm border border-slate-600 rounded-xl focus:ring-2 focus:ring-emerald-500 outline-none"
                                             required
                                             autoFocus
                                         />
                                     </div>
+
                                     <div>
                                         <label className="block text-xs sm:text-sm font-medium text-slate-300 mb-1">
                                             <i className="fas fa-toggle-on text-blue-400 mr-2"></i>Status
@@ -33480,6 +33795,7 @@
                                             <option value="Inactive">Inactive</option>
                                         </select>
                                     </div>
+
                                     <div>
                                         <label className="block text-xs sm:text-sm font-medium text-slate-300 mb-1">
                                             <i className="fas fa-align-left text-purple-400 mr-2"></i>Description / Note (Optional)
@@ -33498,66 +33814,95 @@
                                 <button type="button" onClick={resetForm} className="w-full sm:w-auto bg-slate-600 text-white font-bold py-2.5 px-5 rounded-xl hover:bg-slate-500 transition text-sm">
                                     Cancel
                                 </button>
-                                <button type="submit" className={`w-full sm:w-auto ${editId ? 'bg-green-600 hover:bg-green-700' : 'bg-emerald-600 hover:bg-emerald-500'} text-white font-bold py-2.5 px-6 rounded-xl transition shadow-lg text-sm flex items-center justify-center gap-2`}>
+                                <button type="submit" className={`w-full sm:w-auto ${formData.type === 'sub' ? 'bg-cyan-600 hover:bg-cyan-500' : 'bg-emerald-600 hover:bg-emerald-500'} text-white font-bold py-2.5 px-6 rounded-xl transition shadow-lg text-sm flex items-center justify-center gap-2`}>
                                     <i className={`fas ${editId ? 'fa-check' : 'fa-plus-circle'}`}></i>
-                                    <span>{editId ? 'Update Category' : 'Add Category'}</span>
+                                    <span>{editId ? 'Update Category' : `Add ${formData.type === 'sub' ? 'Sub Category' : 'Main Category'}`}</span>
                                 </button>
                             </ModalFooter>
                         </form>
                     </Modal>
                 )}
 
-                <TableCard title={`Category List (${filteredCategories.length})`}>
-                    <div className="mb-4 pb-4 border-b border-slate-700 flex flex-col sm:flex-row justify-between items-stretch sm:items-center gap-3">
-                        <div className="flex-1 w-full sm:max-w-sm">
-                            <label className="block text-xs sm:text-sm font-medium text-slate-300 mb-1">
-                                <i className="fas fa-search text-emerald-400 mr-1.5"></i>Search Category
-                            </label>
-                            <div className="relative">
-                                <input
-                                    type="text"
-                                    placeholder="Search by category name or description..."
-                                    value={searchTerm}
-                                    onChange={(e) => setSearchTerm(e.target.value)}
-                                    className="w-full bg-slate-700 text-slate-100 pl-9 pr-8 py-2 text-xs sm:text-sm border border-slate-600 rounded-xl focus:ring-2 focus:ring-emerald-500 outline-none h-[40px]"
-                                />
-                                <i className="fas fa-search absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 text-xs"></i>
-                                {searchTerm && (
-                                    <button
-                                        type="button"
-                                        onClick={() => setSearchTerm('')}
-                                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
-                                    >
-                                        <i className="fas fa-times-circle text-xs"></i>
-                                    </button>
-                                )}
+                <TableCard title={`Category Management — ${mainCategories.length} Main • ${subCategories.length} Sub`}>
+                    <div className="mb-4 pb-4 border-b border-slate-700 space-y-3">
+                        <div className="flex flex-col lg:flex-row justify-between items-stretch lg:items-center gap-3">
+                            {/* Search & Filters */}
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 flex-1">
+                                <div className="relative">
+                                    <input
+                                        type="text"
+                                        placeholder="Search main or sub category..."
+                                        value={searchTerm}
+                                        onChange={(e) => setSearchTerm(e.target.value)}
+                                        className="w-full bg-slate-700 text-slate-100 pl-9 pr-8 py-2 text-xs sm:text-sm border border-slate-600 rounded-xl focus:ring-2 focus:ring-emerald-500 outline-none h-[40px]"
+                                    />
+                                    <i className="fas fa-search absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 text-xs"></i>
+                                    {searchTerm && (
+                                        <button
+                                            type="button"
+                                            onClick={() => setSearchTerm('')}
+                                            className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                                        >
+                                            <i className="fas fa-times-circle text-xs"></i>
+                                        </button>
+                                    )}
+                                </div>
+
+                                <select
+                                    value={levelFilter}
+                                    onChange={e => setLevelFilter(e.target.value)}
+                                    className="bg-slate-700 text-slate-100 px-3 py-2 text-xs sm:text-sm border border-slate-600 rounded-xl focus:ring-2 focus:ring-blue-500 outline-none h-[40px] font-semibold"
+                                >
+                                    <option value="ALL">All Levels ({(categories || []).length})</option>
+                                    <option value="main">Main Categories ({mainCategories.length})</option>
+                                    <option value="sub">Sub Categories ({subCategories.length})</option>
+                                </select>
+
+                                <select
+                                    value={parentFilterId}
+                                    onChange={e => setParentFilterId(e.target.value)}
+                                    className="bg-slate-700 text-slate-100 px-3 py-2 text-xs sm:text-sm border border-slate-600 rounded-xl focus:ring-2 focus:ring-cyan-500 outline-none h-[40px] font-semibold"
+                                >
+                                    <option value="ALL">All Main Groups</option>
+                                    {mainCategories.map(m => (
+                                        <option key={m.id} value={m.id}>{m.name} ({subCountByParentId[m.id] || 0} sub)</option>
+                                    ))}
+                                </select>
                             </div>
-                        </div>
-                        <div className="flex items-center gap-2 shrink-0">
-                            <span className="hidden sm:inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-900/90 border border-slate-700 text-xs font-semibold text-emerald-400 h-[40px]" title="Categories are cached in IndexedDB and live-synced with Firestore">
-                                <span className="w-2 h-2 rounded-full bg-emerald-400"></span>
-                                <span>IDB Live Sync ({categories?.length || 0})</span>
-                            </span>
-                            <button
-                                type="button"
-                                onClick={handleAddNew}
-                                className="bg-emerald-600 hover:bg-emerald-500 text-white font-bold py-2.5 px-4 rounded-xl transition flex items-center justify-center gap-2 shrink-0 shadow-lg shadow-emerald-900/20 text-xs sm:text-sm h-[40px]"
-                            >
-                                <i className="fas fa-plus"></i> Add New Category
-                            </button>
+
+                            {/* Action Buttons: Add Main Category & Add Sub Category */}
+                            <div className="flex flex-wrap items-center gap-2 shrink-0">
+                                <button
+                                    type="button"
+                                    onClick={() => handleAddNew('main')}
+                                    className="flex-1 sm:flex-none bg-emerald-600 hover:bg-emerald-500 text-white font-bold py-2 px-4 rounded-xl transition flex items-center justify-center gap-2 shadow-lg shadow-emerald-900/20 text-xs sm:text-sm h-[40px]"
+                                >
+                                    <i className="fas fa-plus"></i> Main Category
+                                </button>
+                                <button
+                                    type="button"
+                                    disabled={mainCategories.length === 0}
+                                    onClick={() => handleAddNew('sub', parentFilterId !== 'ALL' ? parentFilterId : '')}
+                                    className="flex-1 sm:flex-none bg-cyan-600 hover:bg-cyan-500 disabled:opacity-40 disabled:cursor-not-allowed text-white font-bold py-2 px-4 rounded-xl transition flex items-center justify-center gap-2 shadow-lg shadow-cyan-900/20 text-xs sm:text-sm h-[40px]"
+                                    title={mainCategories.length === 0 ? 'Create a Main Category first' : 'Add a new Sub Category'}
+                                >
+                                    <i className="fas fa-sitemap"></i> Sub Category
+                                </button>
+                            </div>
                         </div>
                     </div>
 
                     {categoriesLoading ? (
                         <div className="flex justify-center p-8"><div className="loader"></div></div>
                     ) : filteredCategories.length === 0 ? (
-                        <p className="text-center p-6 text-slate-400">No categories found. Click "Add New Category" to create one.</p>
+                        <p className="text-center p-6 text-slate-400">No categories found. Click "Main Category" to create your first category.</p>
                     ) : (
                         <div className="overflow-x-auto -mx-2 sm:mx-0">
                             <table className="min-w-full divide-y divide-slate-700 whitespace-nowrap">
                                 <thead className="bg-slate-900/50">
                                     <tr>
                                         <th className="px-4 py-3 text-left text-xs font-semibold text-slate-400 uppercase">Category Name</th>
+                                        <th className="px-4 py-3 text-left text-xs font-semibold text-slate-400 uppercase">Level / Parent</th>
                                         <th className="px-4 py-3 text-left text-xs font-semibold text-slate-400 uppercase">Description</th>
                                         <th className="px-4 py-3 text-center text-xs font-semibold text-slate-400 uppercase">Products</th>
                                         <th className="px-4 py-3 text-center text-xs font-semibold text-slate-400 uppercase">Status</th>
@@ -33566,21 +33911,56 @@
                                 </thead>
                                 <tbody className="divide-y divide-slate-700">
                                     {filteredCategories.map(cat => {
-                                        const count = productCountsByCategory[String(cat.name || '').trim().toLowerCase()] || 0;
+                                        const isSub = cat.resolvedType === 'sub';
+                                        const subCount = !isSub ? (subCountByParentId[cat.id] || 0) : 0;
+                                        const prodCount = isSub
+                                            ? (subProductCounts[`${String(cat.resolvedParentName || '').trim().toLowerCase()}__${String(cat.name || '').trim().toLowerCase()}`] || 0)
+                                            : (mainProductCounts[String(cat.name || '').trim().toLowerCase()] || 0);
+
                                         return (
-                                            <tr key={cat.id} className="hover:bg-slate-700/50 transition-colors">
+                                            <tr key={cat.id} className={`transition-colors ${isSub ? 'bg-slate-900/35 hover:bg-slate-700/40' : 'hover:bg-slate-700/50'}`}>
                                                 <td className="px-4 py-3 text-sm font-bold text-slate-200">
-                                                    <span className="inline-flex items-center gap-2">
-                                                        <i className="fas fa-tag text-emerald-400 text-xs"></i>
-                                                        {cat.name}
-                                                    </span>
+                                                    <div className={`inline-flex items-center gap-2 ${isSub ? 'pl-6' : ''}`}>
+                                                        {isSub ? (
+                                                            <>
+                                                                <span className="text-slate-600 font-mono">└─</span>
+                                                                <i className="fas fa-sitemap text-cyan-400 text-xs"></i>
+                                                                <span className="text-slate-100">{cat.name}</span>
+                                                            </>
+                                                        ) : (
+                                                            <>
+                                                                <i className="fas fa-tag text-emerald-400 text-xs"></i>
+                                                                <span className="text-white">{cat.name}</span>
+                                                                {subCount > 0 && (
+                                                                    <span className="px-1.5 py-0.5 rounded-md bg-cyan-500/15 text-cyan-300 border border-cyan-500/30 text-[10px] font-bold">
+                                                                        {subCount} sub
+                                                                    </span>
+                                                                )}
+                                                            </>
+                                                        )}
+                                                    </div>
+                                                </td>
+                                                <td className="px-4 py-3 text-xs">
+                                                    {isSub ? (
+                                                        <div className="inline-flex items-center gap-1.5">
+                                                            <span className="px-2 py-0.5 rounded-full font-bold bg-cyan-500/15 text-cyan-300 border border-cyan-500/30">
+                                                                Sub
+                                                            </span>
+                                                            <span className="text-slate-400">in</span>
+                                                            <span className="font-semibold text-emerald-300">{cat.resolvedParentName || 'Unassigned'}</span>
+                                                        </div>
+                                                    ) : (
+                                                        <span className="px-2.5 py-0.5 rounded-full font-bold bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                                                            Main Category
+                                                        </span>
+                                                    )}
                                                 </td>
                                                 <td className="px-4 py-3 text-sm text-slate-400 max-w-xs truncate" title={cat.description || ''}>
                                                     {cat.description || '-'}
                                                 </td>
                                                 <td className="px-4 py-3 text-sm text-center">
                                                     <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-blue-500/15 text-blue-300 border border-blue-500/30">
-                                                        {count} items
+                                                        {prodCount} items
                                                     </span>
                                                 </td>
                                                 <td className="px-4 py-3 text-sm text-center">
@@ -33592,11 +33972,21 @@
                                                         {cat.status || 'Active'}
                                                     </span>
                                                 </td>
-                                                <td className="px-4 py-3 text-center space-x-3">
+                                                <td className="px-4 py-3 text-center space-x-2">
+                                                    {!isSub && (
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => handleAddNew('sub', cat.id)}
+                                                            className="px-2 py-1 text-[11px] font-bold text-cyan-300 hover:text-white bg-cyan-500/15 hover:bg-cyan-600 border border-cyan-500/30 rounded-lg transition"
+                                                            title={`Add Sub Category under ${cat.name}`}
+                                                        >
+                                                            <i className="fas fa-plus mr-1"></i>Sub
+                                                        </button>
+                                                    )}
                                                     <button onClick={() => handleEdit(cat)} className="p-1.5 text-blue-400 hover:text-blue-300 hover:bg-blue-900/30 rounded-lg transition" title="Edit Category">
                                                         <i className="fas fa-edit"></i>
                                                     </button>
-                                                    <button onClick={() => setModal({ type: 'confirmDelete', data: cat.id })} className="p-1.5 text-red-500 hover:text-red-400 hover:bg-red-900/30 rounded-lg transition" title="Delete Category">
+                                                    <button onClick={() => requestDeleteCategory(cat)} className="p-1.5 text-red-500 hover:text-red-400 hover:bg-red-900/30 rounded-lg transition" title="Delete Category">
                                                         <i className="fas fa-trash"></i>
                                                     </button>
                                                 </td>
