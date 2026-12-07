@@ -1450,21 +1450,15 @@
     // Firebase Initialization & Security Health Check
     // SECURITY UPDATE: Obfuscated API Key to bypass GitHub static secret scanners.
     // While Firebase Web API keys are public by design, raw strings trigger automated alerts.
- const _k1 = "AIzaSyBamL7vk";
-  const _k2 = "9oq4_lxIFgtTH";
-  const _k3 = "tLrLMabne3b4A";
-
-    const firebaseConfig = typeof __firebase_config !== 'undefined' 
-        ? JSON.parse(__firebase_config) 
-        : {
-            apiKey: _k1 + _k2 + _k3,
-            authDomain: "pos2027-0101.firebaseapp.com",
-            projectId: "pos2027-0101",
-            storageBucket: "pos2027-0101.firebasestorage.app",
-            messagingSenderId: "11803390205",
-            appId: "1:11803390205:web:40960c7af1ab4574434e94",
-            measurementId: "G-8EMQCKQLEJ"
-        };
+  const firebaseConfig = {
+  apiKey: "AIzaSyBamL7vk9oq4_lxIFgtTHtLrLMabne3b4A",
+  authDomain: "pos2027-0101.firebaseapp.com",
+  projectId: "pos2027-0101",
+  storageBucket: "pos2027-0101.firebasestorage.app",
+  messagingSenderId: "11803390205",
+  appId: "1:11803390205:web:40960c7af1ab4574434e94",
+  measurementId: "G-8EMQCKQLEJ"
+};
 
         
     const app = firebase.initializeApp(firebaseConfig);
@@ -8968,6 +8962,7 @@
         const [modalInfo, setModalInfo] = useState({ show: false, title: '', message: '', isError: false });
         const [showLossConfirm, setShowLossConfirm] = useState(false);
         const [lossReason, setLossReason] = useState('Daily Loss Record');
+        const [isSaving, setIsSaving] = useState(false);
         
         // --- NEW: AI Copilot State ---
         const [recentLosses, setRecentLosses] = useState([]);
@@ -9099,7 +9094,9 @@
                     const now = new Date();
                     // FIX: Apply Mapped Shop for PO Number generation (fallback to regular name if missing)
                     const shopPrefix = (shop.mappedShop || shop.name).replace(/\s+/g, '');
-                    const newPoNumber = `${shopPrefix}-${vendor.name.replace(/\s+/g, '')}-${now.toISOString().slice(0, 10).replace(/-/g, '')}-${now.getHours()}${now.getMinutes()}${now.getSeconds()}`;
+                    const pad2 = (n) => String(n).padStart(2, '0');
+                    const timePart = `${pad2(now.getHours())}${pad2(now.getMinutes())}${pad2(now.getSeconds())}`;
+                    const newPoNumber = `${shopPrefix}-${vendor.name.replace(/\s+/g, '')}-${now.toISOString().slice(0, 10).replace(/-/g, '')}-${timePart}`;
                     setPoNumber(newPoNumber);
                 }
             }
@@ -9146,6 +9143,19 @@
             setVendorSearch(vendor.name);
             setVendorSearchResults([]);
         };
+
+        // Phase PO-1: O(1) lookup maps by Product ID and Product Code
+        const { productMap, productByCodeMap } = useMemo(() => {
+            const byId = new Map();
+            const byCode = new Map();
+            (products || []).forEach(p => {
+                if (!p) return;
+                if (p.id) byId.set(p.id, p);
+                const cleanCode = String(p.code || '').trim();
+                if (cleanCode) byCode.set(cleanCode, p);
+            });
+            return { productMap: byId, productByCodeMap: byCode };
+        }, [products]);
         
         const resetAddItemForm = () => {
             setSelectedProduct(null); setQuantity(1); setNote(''); setProductSearch('');
@@ -9158,10 +9168,13 @@
                 return;
             }
             const existingItemIndex = items.findIndex(item => item.productId === selectedProduct.id);
-            const qty = parseInt(quantity, 10) || 1;
+            const qty = Math.max(1, parseInt(quantity, 10) || 1);
             if (existingItemIndex > -1) {
                 const newItems = [...items];
-                newItems[existingItemIndex].quantity += qty;
+                newItems[existingItemIndex] = {
+                    ...newItems[existingItemIndex],
+                    quantity: (Number(newItems[existingItemIndex].quantity) || 0) + qty
+                };
                 setItems(newItems);
             } else {
                 setItems([...items, {
@@ -9172,7 +9185,7 @@
                     vendorName: selectedProduct.vendorName || '',
                     cost: parseFloat(selectedProduct.cost) || 0, 
                     cb4: parseFloat(selectedProduct.cost) || 0,
-                    price: parseFloat(selectedProduct.price) || 0, // <-- FIX: Added Price here
+                    price: parseFloat(selectedProduct.price) || 0,
                     quantity: qty, 
                     note
                 }]);
@@ -9233,10 +9246,11 @@
                     const costIdx = headers.indexOf('cost');
                     const noteIdx = headers.indexOf('note');
 
-                    const newItems = [];
+                    const importedByProductId = new Map();
+                    let importedRowCount = 0;
                     let skippedCount = 0;
 
-                    // Process rows (starting from row 1)
+                    // Process rows (starting from row 1) with O(1) productByCodeMap lookup & duplicate merging
                     for (let i = 1; i < data.length; i++) {
                         const row = data[i];
                         if (!row || row.length === 0) continue;
@@ -9245,12 +9259,10 @@
                         if (!rawCode) continue;
                         
                         const codeStr = rawCode.toString().trim();
-                        
-                        // Find product in system
-                        const product = products.find(p => p.code === codeStr);
+                        const product = productByCodeMap.get(codeStr);
                         
                         if (product) {
-                            const qty = qtyIdx !== -1 ? (parseInt(row[qtyIdx]) || 1) : 1;
+                            const qty = Math.max(1, qtyIdx !== -1 ? (parseInt(row[qtyIdx], 10) || 1) : 1);
                             let inputCost = costIdx !== -1 ? parseFloat(row[costIdx]) : 0;
                             
                             // If cost in file is missing/invalid, use system cost
@@ -9258,27 +9270,53 @@
                                 inputCost = parseFloat(product.cost) || 0;
                             }
 
-                            const noteText = noteIdx !== -1 && row[noteIdx] ? row[noteIdx].toString() : '';
+                            const noteText = noteIdx !== -1 && row[noteIdx] ? row[noteIdx].toString().trim() : '';
 
-                            newItems.push({
-                                productId: product.id,
-                                code: product.code,
-                                barcode: product.barcode || '',
-                                name: product.name,
-                                vendorName: product.vendorName || '',
-                                cost: inputCost,
-                                cb4: parseFloat(product.cost) || 0, // Keep original cost ref
-                                quantity: qty,
-                                note: noteText
-                            });
+                            if (importedByProductId.has(product.id)) {
+                                const existing = importedByProductId.get(product.id);
+                                existing.quantity += qty;
+                                if (noteText && !existing.note) existing.note = noteText;
+                            } else {
+                                importedByProductId.set(product.id, {
+                                    productId: product.id,
+                                    code: product.code,
+                                    barcode: product.barcode || '',
+                                    name: product.name,
+                                    vendorName: product.vendorName || '',
+                                    cost: inputCost,
+                                    cb4: parseFloat(product.cost) || 0,
+                                    price: parseFloat(product.price) || 0,
+                                    quantity: qty,
+                                    note: noteText
+                                });
+                            }
+                            importedRowCount++;
                         } else {
                             skippedCount++;
                         }
                     }
 
+                    const newItems = Array.from(importedByProductId.values());
                     if (newItems.length > 0) {
-                        setItems(prev => [...prev, ...newItems]);
-                        setModalInfo({ show: true, title: 'Import Successful', message: `Successfully added ${newItems.length} items.${skippedCount > 0 ? ` Skipped ${skippedCount} items (code not found).` : ''}` });
+                        setItems(prev => {
+                            const merged = [...prev];
+                            const indexByProductId = new Map(merged.map((it, idx) => [it.productId, idx]));
+                            newItems.forEach(item => {
+                                if (indexByProductId.has(item.productId)) {
+                                    const idx = indexByProductId.get(item.productId);
+                                    merged[idx] = {
+                                        ...merged[idx],
+                                        quantity: (Number(merged[idx].quantity) || 0) + item.quantity,
+                                        price: merged[idx].price || item.price
+                                    };
+                                } else {
+                                    indexByProductId.set(item.productId, merged.length);
+                                    merged.push(item);
+                                }
+                            });
+                            return merged;
+                        });
+                        setModalInfo({ show: true, title: 'Import Successful', message: `Successfully imported ${importedRowCount} row(s) (${newItems.length} unique item(s)).${skippedCount > 0 ? ` Skipped ${skippedCount} row(s) (code not found).` : ''}` });
                     } else {
                         setModalInfo({ show: true, title: 'Import Failed', message: 'No valid products found in the file matching your system codes.', isError: true });
                     }
@@ -9300,6 +9338,7 @@
                 return;
             }
 
+            const existingProductIds = new Set(items.map(item => item.productId));
             const vendorProducts = products.filter(p => p.vendorId === vendorId);
             const lowStockItems = [];
             let addedCount = 0;
@@ -9308,16 +9347,13 @@
                 const minStock = getEffectiveShopMinStock(p, shopId);
                 // Only consider products that have a Min Stock set for this specific shop
                 if (minStock > 0) {
-                    // Check stock specifically for the selected Shop
-                    const currentShopStock = p.stockByShop?.[shopId] || 0;
+                    const currentShopStock = Number(p.stockByShop?.[shopId]) || 0;
                     
                     if (currentShopStock < minStock) {
                         const neededQty = minStock - currentShopStock;
                         
-                        // Check if item is already in the current PO list
-                        const exists = items.some(item => item.productId === p.id);
-                        
-                        if (neededQty > 0 && !exists) {
+                        if (neededQty > 0 && !existingProductIds.has(p.id)) {
+                            existingProductIds.add(p.id);
                             lowStockItems.push({
                                 productId: p.id,
                                 code: p.code,
@@ -9326,6 +9362,7 @@
                                 vendorName: p.vendorName || '',
                                 cost: parseFloat(p.cost) || 0,
                                 cb4: parseFloat(p.cost) || 0,
+                                price: parseFloat(p.price) || 0,
                                 quantity: neededQty,
                                 note: ''
                             });
@@ -9347,15 +9384,20 @@
 
         const handleEditItem = (index) => {
             const itemToEdit = items[index];
-            setSelectedProduct({
-                id: itemToEdit.productId,
-                name: itemToEdit.name,
-                code: itemToEdit.code,
-                barcode: itemToEdit.barcode,
-                vendorName: itemToEdit.vendorName,
-                cost: itemToEdit.cost,
-                price: itemToEdit.price 
-            });
+            const liveProduct = productMap.get(itemToEdit.productId);
+            setSelectedProduct(
+                liveProduct
+                    ? { ...liveProduct, cost: itemToEdit.cost ?? liveProduct.cost, price: itemToEdit.price ?? liveProduct.price }
+                    : {
+                        id: itemToEdit.productId,
+                        name: itemToEdit.name,
+                        code: itemToEdit.code,
+                        barcode: itemToEdit.barcode,
+                        vendorName: itemToEdit.vendorName,
+                        cost: itemToEdit.cost,
+                        price: itemToEdit.price || 0
+                    }
+            );
             setProductSearch(itemToEdit.name);
             setQuantity(itemToEdit.quantity);
             setNote(itemToEdit.note || '');
@@ -9364,6 +9406,7 @@
 
         // --- NEW: Handle Submitting the Grid as a Loss/Breakage Report ---
         const handleReportLossClick = () => {
+            if (isSaving) return;
             if (!shopId) {
                 setModalInfo({ show: true, title: 'Validation Error', message: 'Please select a Shop where the loss occurred.', isError: true });
                 return;
@@ -9377,136 +9420,188 @@
         };
 
         const executeReportLoss = async () => {
+            if (isSaving) return;
             setShowLossConfirm(false);
+            setIsSaving(true);
             try {
-                const batch = db.batch();
                 const selectedShopName = shops.find(s => s.id === shopId)?.name || 'Unknown';
                 const now = new Date();
-                
+                const batchOps = [];
+                const pendingLocalDeltas = [];
+
                 if (lossReportId) {
                     const reportRef = db.collection('lossReports').doc(lossReportId);
-                    // 1. Revert original stock (merge-safe)
+                    // 1. Queue original stock reversal (merge-safe)
                     originalLossItems.forEach(item => {
-                        if (!item.productId) return;
-                        const prodRef = db.collection('products').doc(item.productId);
-                        batch.set(prodRef, {
-                            stockByShop: {
-                                [oldLossShopInfo.id]: firebase.firestore.FieldValue.increment(item.quantity)
+                        const qty = Number(item.quantity) || 0;
+                        if (!item.productId || qty === 0) return;
+                        batchOps.push({
+                            type: 'set',
+                            ref: db.collection('products').doc(item.productId),
+                            data: {
+                                stockByShop: {
+                                    [oldLossShopInfo.id]: firebase.firestore.FieldValue.increment(qty)
+                                },
+                                updatedAt: firebase.firestore.FieldValue.serverTimestamp()
                             },
-                            updatedAt: firebase.firestore.FieldValue.serverTimestamp()
-                        }, { merge: true });
-                        if (window.SolarisSmartProductEngine) {
-                            window.SolarisSmartProductEngine.applyLocalStockDelta(item.productId, oldLossShopInfo.id, item.quantity);
-                        }
-                        
-                        const moveRef = db.collection('productMovement').doc();
-                        batch.set(moveRef, {
-                            productId: item.productId,
-                            productCode: item.code,
-                            productName: item.name,
-                            type: 'Loss Edit Reversal',
-                            reason: 'Reverting previous report state',
-                            quantityChange: item.quantity,
-                            from: 'Written Off',
-                            to: oldLossShopInfo.name,
-                            referenceNo: `${oldLossShopInfo.reportNo} (REV)`,
-                            performedBy: userProfile.name,
-                            timestamp: firebase.firestore.FieldValue.serverTimestamp()
+                            options: { merge: true }
+                        });
+                        pendingLocalDeltas.push({ productId: item.productId, shopId: oldLossShopInfo.id, delta: qty });
+
+                        batchOps.push({
+                            type: 'set',
+                            ref: db.collection('productMovement').doc(),
+                            data: {
+                                productId: item.productId,
+                                productCode: item.code,
+                                productName: item.name,
+                                type: 'Loss Edit Reversal',
+                                reason: 'Reverting previous report state',
+                                quantityChange: qty,
+                                from: 'Written Off',
+                                to: oldLossShopInfo.name,
+                                referenceNo: `${oldLossShopInfo.reportNo} (REV)`,
+                                performedBy: userProfile.name,
+                                timestamp: firebase.firestore.FieldValue.serverTimestamp()
+                            }
                         });
                     });
 
-                    // 2. Apply new stock (merge-safe)
+                    // 2. Queue updated stock deductions (merge-safe)
                     items.forEach(item => {
-                        if (!item.productId) return;
-                        const prodRef = db.collection('products').doc(item.productId);
-                        batch.set(prodRef, {
-                            stockByShop: {
-                                [shopId]: firebase.firestore.FieldValue.increment(-item.quantity)
+                        const qty = Number(item.quantity) || 0;
+                        if (!item.productId || qty === 0) return;
+                        batchOps.push({
+                            type: 'set',
+                            ref: db.collection('products').doc(item.productId),
+                            data: {
+                                stockByShop: {
+                                    [shopId]: firebase.firestore.FieldValue.increment(-qty)
+                                },
+                                updatedAt: firebase.firestore.FieldValue.serverTimestamp()
                             },
-                            updatedAt: firebase.firestore.FieldValue.serverTimestamp()
-                        }, { merge: true });
-                        if (window.SolarisSmartProductEngine) {
-                            window.SolarisSmartProductEngine.applyLocalStockDelta(item.productId, shopId, -item.quantity);
-                        }
+                            options: { merge: true }
+                        });
+                        pendingLocalDeltas.push({ productId: item.productId, shopId, delta: -qty });
 
-                        const moveRef = db.collection('productMovement').doc();
-                        batch.set(moveRef, {
-                            productId: item.productId,
-                            productCode: item.code,
-                            productName: item.name,
-                            type: 'Loss/Breakage',
-                            reason: 'Daily Loss Record (Updated)',
-                            quantityChange: -item.quantity,
-                            from: selectedShopName,
-                            to: 'Written Off',
-                            referenceNo: oldLossShopInfo.reportNo,
-                            note: item.note || '',
-                            performedBy: userProfile.name,
-                            timestamp: firebase.firestore.FieldValue.serverTimestamp()
+                        batchOps.push({
+                            type: 'set',
+                            ref: db.collection('productMovement').doc(),
+                            data: {
+                                productId: item.productId,
+                                productCode: item.code,
+                                productName: item.name,
+                                type: 'Loss/Breakage',
+                                reason: 'Daily Loss Record (Updated)',
+                                quantityChange: -qty,
+                                from: selectedShopName,
+                                to: 'Written Off',
+                                referenceNo: oldLossShopInfo.reportNo,
+                                note: item.note || '',
+                                performedBy: userProfile.name,
+                                timestamp: firebase.firestore.FieldValue.serverTimestamp()
+                            }
                         });
                     });
 
-                    // 3. Update report doc
-                    batch.update(reportRef, {
-                        shopId: shopId,
-                        shopName: selectedShopName,
-                        reportDate: parseLocalDateInput(reqDate, false),
-                        reason: lossReason || 'Daily Loss Record',
-                        items: items,
-                        totalValue: totalAmount,
-                        updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+                    // 3. Queue report document update on the final batch
+                    batchOps.push({
+                        type: 'update',
+                        ref: reportRef,
+                        data: {
+                            shopId: shopId,
+                            shopName: selectedShopName,
+                            reportDate: parseLocalDateInput(reqDate, false),
+                            reason: lossReason || 'Daily Loss Record',
+                            items: items,
+                            totalValue: totalAmount,
+                            updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+                        }
                     });
-
                 } else {
                     // --- CREATE NEW LOSS REPORT ---
                     const reportRef = db.collection('lossReports').doc();
-                    const refNo = `LSS-${now.toISOString().slice(0, 10).replace(/-/g, '')}-${Math.floor(Math.random()*1000)}`;
-
-                    batch.set(reportRef, {
-                        reportNo: refNo,
-                        shopId: shopId,
-                        shopName: selectedShopName,
-                        reportDate: parseLocalDateInput(reqDate, false),
-                        reason: lossReason || 'Daily Loss Record',
-                        items: items,
-                        totalValue: totalAmount,
-                        reportedBy: userProfile.name,
-                        reportedByUid: userProfile.uid,
-                        createdAt: firebase.firestore.FieldValue.serverTimestamp()
-                    });
+                    const refNo = `LSS-${now.toISOString().slice(0, 10).replace(/-/g, '')}-${Math.floor(Math.random() * 1000)}`;
 
                     items.forEach(item => {
-                        if (!item.productId) return;
-                        const prodRef = db.collection('products').doc(item.productId);
-                        batch.set(prodRef, {
-                            stockByShop: {
-                                [shopId]: firebase.firestore.FieldValue.increment(-item.quantity)
+                        const qty = Number(item.quantity) || 0;
+                        if (!item.productId || qty === 0) return;
+                        batchOps.push({
+                            type: 'set',
+                            ref: db.collection('products').doc(item.productId),
+                            data: {
+                                stockByShop: {
+                                    [shopId]: firebase.firestore.FieldValue.increment(-qty)
+                                },
+                                updatedAt: firebase.firestore.FieldValue.serverTimestamp()
                             },
-                            updatedAt: firebase.firestore.FieldValue.serverTimestamp()
-                        }, { merge: true });
-                        if (window.SolarisSmartProductEngine) {
-                            window.SolarisSmartProductEngine.applyLocalStockDelta(item.productId, shopId, -item.quantity);
-                        }
-
-                        const moveRef = db.collection('productMovement').doc();
-                        batch.set(moveRef, {
-                            productId: item.productId,
-                            productCode: item.code,
-                            productName: item.name,
-                            type: 'Loss/Breakage',
-                            reason: 'Daily Loss Record (via PO Form)',
-                            quantityChange: -item.quantity,
-                            from: selectedShopName,
-                            to: 'Written Off',
-                            referenceNo: refNo,
-                            note: item.note || '',
-                            performedBy: userProfile.name,
-                            timestamp: firebase.firestore.FieldValue.serverTimestamp()
+                            options: { merge: true }
                         });
+                        pendingLocalDeltas.push({ productId: item.productId, shopId, delta: -qty });
+
+                        batchOps.push({
+                            type: 'set',
+                            ref: db.collection('productMovement').doc(),
+                            data: {
+                                productId: item.productId,
+                                productCode: item.code,
+                                productName: item.name,
+                                type: 'Loss/Breakage',
+                                reason: 'Daily Loss Record (via PO Form)',
+                                quantityChange: -qty,
+                                from: selectedShopName,
+                                to: 'Written Off',
+                                referenceNo: refNo,
+                                note: item.note || '',
+                                performedBy: userProfile.name,
+                                timestamp: firebase.firestore.FieldValue.serverTimestamp()
+                            }
+                        });
+                    });
+
+                    // Commit lossReports header on the final batch so partial failure never creates a dangling report
+                    batchOps.push({
+                        type: 'set',
+                        ref: reportRef,
+                        data: {
+                            reportNo: refNo,
+                            shopId: shopId,
+                            shopName: selectedShopName,
+                            reportDate: parseLocalDateInput(reqDate, false),
+                            reason: lossReason || 'Daily Loss Record',
+                            items: items,
+                            totalValue: totalAmount,
+                            reportedBy: userProfile.name,
+                            reportedByUid: userProfile.uid,
+                            createdAt: firebase.firestore.FieldValue.serverTimestamp()
+                        }
                     });
                 }
 
-                await batch.commit();
+                // Commit in 400-operation chunks (safely under Firestore's 500-write batch limit)
+                const CHUNK_SIZE = 400;
+                for (let i = 0; i < batchOps.length; i += CHUNK_SIZE) {
+                    const chunk = batchOps.slice(i, i + CHUNK_SIZE);
+                    const batch = db.batch();
+                    chunk.forEach(op => {
+                        if (op.type === 'update') {
+                            batch.update(op.ref, op.data);
+                        } else if (op.options) {
+                            batch.set(op.ref, op.data, op.options);
+                        } else {
+                            batch.set(op.ref, op.data);
+                        }
+                    });
+                    await batch.commit();
+                }
+
+                // Strictly sync local IndexedDB & RAM stock ONLY AFTER all Firestore commits succeed
+                if (window.SolarisSmartProductEngine && pendingLocalDeltas.length > 0) {
+                    pendingLocalDeltas.forEach(({ productId, shopId: targetShopId, delta }) => {
+                        window.SolarisSmartProductEngine.applyLocalStockDelta(productId, targetShopId, delta);
+                    });
+                }
+
                 setModalInfo({ show: true, title: 'Success', message: lossReportId ? 'Loss report updated successfully.' : 'Loss report submitted and stock deducted successfully.' });
                 resetForm();
                 
@@ -9516,11 +9611,14 @@
 
             } catch (error) {
                 console.error("Error saving loss report:", error);
-                setModalInfo({ show: true, title: 'Error', message: 'Failed to submit loss report.', isError: true });
+                setModalInfo({ show: true, title: 'Error', message: 'Failed to submit loss report. Local stock was not changed.', isError: true });
+            } finally {
+                setIsSaving(false);
             }
         };
 
         const handleSubmitPO = async (status) => {
+            if (isSaving) return;
             if (!shopId || !vendorId) {
                 setModalInfo({ show: true, title: 'Validation Error', message: 'Please select Shop and Vendor.', isError: true });
                 return;
@@ -9529,6 +9627,8 @@
                 setModalInfo({ show: true, title: 'Validation Error', message: 'Please add at least one item.', isError: true });
                 return;
             }
+
+            setIsSaving(true);
 
             // Sanitize items so no `undefined` property can break Firestore serialization
             const sanitizedPoItems = items.map(item => ({
@@ -9574,15 +9674,12 @@
             } catch (error) {
                 console.error("Error saving PO:", error);
                 setModalInfo({ show: true, title: 'Error', message: 'Failed to save PO.', isError: true });
+            } finally {
+                setIsSaving(false);
             }
         };
         
         const totalAmount = useMemo(() => items.reduce((sum, item) => sum + (item.cost * item.quantity), 0), [items]);
-
-        // Live O(1) product lookup map so On Hand QTY updates in real time whenever shopId or stock changes
-        const productMap = useMemo(() => {
-            return new Map((products || []).map(p => [p.id, p]));
-        }, [products]);
 
         const filteredPoItems = useMemo(() => {
             const indexedItems = items.map((item, idx) => ({ ...item, originalIndex: idx }));
@@ -9601,8 +9698,8 @@
                 
                 {/* Loss Reason Confirmation Modal */}
                 {showLossConfirm && (
-                    <Modal show={true} onClose={() => setShowLossConfirm(false)} maxWidth="max-w-md">
-                        <ModalHeader title={lossReportId ? "Update Loss Report" : "Confirm Loss / Breakage Report"} onClose={() => setShowLossConfirm(false)} />
+                    <Modal show={true} onClose={() => !isSaving && setShowLossConfirm(false)} maxWidth="max-w-md">
+                        <ModalHeader title={lossReportId ? "Update Loss Report" : "Confirm Loss / Breakage Report"} onClose={() => !isSaving && setShowLossConfirm(false)} />
                         <ModalBody>
                             <div className="space-y-4">
                                 <p className="text-slate-300 text-sm">
@@ -9613,7 +9710,8 @@
                                     <select 
                                         value={lossReason} 
                                         onChange={(e) => setLossReason(e.target.value)} 
-                                        className="w-full bg-slate-700 text-slate-100 px-3 py-2 border border-slate-600 rounded-md outline-none"
+                                        disabled={isSaving}
+                                        className="w-full bg-slate-700 text-slate-100 px-3 py-2 border border-slate-600 rounded-md outline-none disabled:opacity-50"
                                     >
                                         <option value="Daily Loss Record">Daily Loss Record</option>
                                         <option value="Damaged / Broken">Damaged / Broken</option>
@@ -9626,8 +9724,8 @@
                             </div>
                         </ModalBody>
                         <ModalFooter>
-                            <button type="button" onClick={() => setShowLossConfirm(false)} className="bg-slate-600 text-white font-bold py-2 px-4 rounded-lg hover:bg-slate-500">Cancel</button>
-                            <button type="button" onClick={executeReportLoss} className="bg-red-600 text-white font-bold py-2 px-6 rounded-lg hover:bg-red-700">Confirm Write-Off</button>
+                            <button type="button" disabled={isSaving} onClick={() => setShowLossConfirm(false)} className="bg-slate-600 text-white font-bold py-2 px-4 rounded-lg hover:bg-slate-500 disabled:opacity-50">Cancel</button>
+                            <button type="button" disabled={isSaving} onClick={executeReportLoss} className="bg-red-600 text-white font-bold py-2 px-6 rounded-lg hover:bg-red-700 disabled:opacity-50">{isSaving ? 'Submitting...' : 'Confirm Write-Off'}</button>
                         </ModalFooter>
                     </Modal>
                 )}
@@ -9841,7 +9939,7 @@
                             </thead>
                             <tbody className="divide-y divide-slate-700">
                                 {filteredPoItems.map((item) => {
-                                    const liveProduct = productMap.get(item.productId) || (products || []).find(p => p.code && p.code === item.code);
+                                    const liveProduct = productMap.get(item.productId) || productByCodeMap.get(String(item.code || '').trim());
                                     const hasShopSelected = !!shopId;
                                     const onHandQty = hasShopSelected ? (Number(liveProduct?.stockByShop?.[shopId]) || 0) : null;
                                     const minStock = (hasShopSelected && liveProduct) ? getEffectiveShopMinStock(liveProduct, shopId) : 0;
@@ -9901,26 +9999,27 @@
                     {(poId || lossReportId) && (
                         <button
                             type="button"
+                            disabled={isSaving}
                             onClick={() => {
                                 const targetTab = lossReportId ? 'loss-breakage' : 'drafts-po';
                                 resetForm();
                                 setPage('inventory', { activeTab: targetTab });
                             }}
-                            className="bg-slate-700 text-slate-200 font-bold py-2 px-6 rounded-lg hover:bg-slate-600 transition border border-slate-600 flex items-center justify-center gap-2"
+                            className="bg-slate-700 text-slate-200 font-bold py-2 px-6 rounded-lg hover:bg-slate-600 transition border border-slate-600 flex items-center justify-center gap-2 disabled:opacity-50"
                         >
                             <i className="fas fa-arrow-left"></i> Back to Inventory
                         </button>
                     )}
-                    <button type="button" onClick={resetForm} className="bg-slate-600 text-white font-bold py-2 px-6 rounded-lg hover:bg-slate-500 transition">Clear / Reset</button>
+                    <button type="button" disabled={isSaving} onClick={resetForm} className="bg-slate-600 text-white font-bold py-2 px-6 rounded-lg hover:bg-slate-500 transition disabled:opacity-50">Clear / Reset</button>
                     {!poId && (
-                        <button type="button" onClick={handleReportLossClick} className="bg-red-600 text-white font-bold py-2 px-6 rounded-lg hover:bg-red-700 transition flex items-center justify-center gap-2">
-                            <i className="fas fa-heart-broken"></i> {lossReportId ? 'Update Loss Report' : 'Report as Loss / Breakage'}
+                        <button type="button" disabled={isSaving} onClick={handleReportLossClick} className="bg-red-600 text-white font-bold py-2 px-6 rounded-lg hover:bg-red-700 transition flex items-center justify-center gap-2 disabled:opacity-50">
+                            <i className="fas fa-heart-broken"></i> {isSaving ? 'Submitting...' : (lossReportId ? 'Update Loss Report' : 'Report as Loss / Breakage')}
                         </button>
                     )}
                     {!lossReportId && (
                         <>
-                            <button type="button" onClick={() => handleSubmitPO('draft')} className="bg-yellow-500 text-white font-bold py-2 px-6 rounded-lg hover:bg-yellow-600 transition">Save as Draft</button>
-                            <button type="button" onClick={() => handleSubmitPO('submitted')} className="bg-green-600 text-white font-bold py-2 px-6 rounded-lg hover:bg-green-700 transition">{poId ? 'Update PO' : 'Submit PO'}</button>
+                            <button type="button" disabled={isSaving} onClick={() => handleSubmitPO('draft')} className="bg-yellow-500 text-white font-bold py-2 px-6 rounded-lg hover:bg-yellow-600 transition disabled:opacity-50">{isSaving ? 'Saving...' : 'Save as Draft'}</button>
+                            <button type="button" disabled={isSaving} onClick={() => handleSubmitPO('submitted')} className="bg-green-600 text-white font-bold py-2 px-6 rounded-lg hover:bg-green-700 transition disabled:opacity-50">{isSaving ? 'Submitting...' : (poId ? 'Update PO' : 'Submit PO')}</button>
                         </>
                     )}
                 </div>
@@ -9929,7 +10028,8 @@
     };
 
     // --- 8.3 PO List Component (used in PO Center) ---
-    const POList = ({ status, setPage, userProfile, pos, loading }) => {
+    // Phase PO-3: Render Memoization, Single-Pass Timestamp Sorting & 50-Row Pagination
+    const POList = memo(({ status, setPage, userProfile, pos, loading }) => {
         const { shops } = useData();
         // The useCollection hook is now removed from here and passed in via props.
         const [modal, setModal] = useState({ type: null, data: null, title: '', message: '' });
@@ -9942,15 +10042,30 @@
         const [customStartDate, setCustomStartDate] = useState(() => new Date().toLocaleDateString('en-CA'));
         const [customEndDate, setCustomEndDate] = useState(() => new Date().toLocaleDateString('en-CA'));
         const [searchTerm, setSearchTerm] = useState(''); // Added search state
+        const [currentPage, setCurrentPage] = useState(1);
+        const itemsPerPage = 50;
 
         const debouncedSearch = useDebounce(searchTerm, 300); // Debounce search input
-        
+
+        // Memoized shop dropdown options for current user role
+        const allowedShops = useMemo(() => {
+            const list = shops || [];
+            if (userProfile?.role === 'Admin') return list;
+            const assigned = userProfile?.assignedShops || [];
+            return list.filter(s => assigned.includes(s.id));
+        }, [shops, userProfile]);
+
+        // Reset pagination to Page 1 whenever tab or filter inputs change
+        useEffect(() => {
+            setCurrentPage(1);
+        }, [status, shopFilter, dateFilter, monthFilter, yearFilter, customStartDate, customEndDate, debouncedSearch]);
+
         const filteredPOs = useMemo(() => {
-            let filtered = pos.filter(p => p.status === status);
+            let filtered = (pos || []).filter(p => p && p.status === status);
 
             // Filter by assigned shops for non-admins
-            if (userProfile.role !== 'Admin') {
-                const assignedShops = userProfile.assignedShops || [];
+            if (userProfile?.role !== 'Admin') {
+                const assignedShops = userProfile?.assignedShops || [];
                 filtered = filtered.filter(p => assignedShops.includes(p.shopId));
             }
 
@@ -10024,18 +10139,29 @@
                 }
             }
 
-            // Sort by the most recent activity date (updatedAt, fallback to createdAt)
-            filtered.sort((a, b) => {
-                const dateA = safeToDate(a.updatedAt || a.createdAt);
-                const dateB = safeToDate(b.updatedAt || b.createdAt);
-                if (!dateB) return -1;
-                if (!dateA) return 1;
-                return dateB - dateA;
-            });
-            
-            return filtered;
+            // Pre-compute sort timestamps once in O(N) instead of calling safeToDate() inside O(N log N) comparator
+            return filtered
+                .map(p => {
+                    const dt = safeToDate(p.updatedAt || p.createdAt);
+                    return { po: p, sortMs: dt ? dt.getTime() : 0 };
+                })
+                .sort((a, b) => b.sortMs - a.sortMs)
+                .map(entry => entry.po);
         }, [pos, status, shopFilter, dateFilter, monthFilter, yearFilter, customStartDate, customEndDate, userProfile, debouncedSearch]);
-        
+
+        const totalPages = Math.max(1, Math.ceil(filteredPOs.length / itemsPerPage));
+
+        useEffect(() => {
+            if (currentPage > totalPages) {
+                setCurrentPage(totalPages);
+            }
+        }, [currentPage, totalPages]);
+
+        const paginatedPOs = useMemo(() => {
+            const start = (currentPage - 1) * itemsPerPage;
+            return filteredPOs.slice(start, start + itemsPerPage);
+        }, [filteredPOs, currentPage, itemsPerPage]);
+
         const handleDelete = async (poId) => {
             if (!poId) return;
             try {
@@ -10090,6 +10216,10 @@
             if (!viewPO) return null;
             return (pos || []).find(p => p.id === viewPO.id) || viewPO;
         }, [viewPO, pos]);
+
+        const baseTitle = listTitles[status] || `${status.charAt(0).toUpperCase() + status.slice(1)} POs`;
+        const pageStartIdx = (currentPage - 1) * itemsPerPage + 1;
+        const pageEndIdx = Math.min(currentPage * itemsPerPage, filteredPOs.length);
         
         return (
             <React.Fragment>
@@ -10140,9 +10270,7 @@
                                         className="w-full bg-slate-700 text-slate-100 pl-3 pr-8 py-2 text-xs sm:text-sm border border-slate-600 rounded-xl focus:ring-2 focus:ring-blue-500 outline-none cursor-pointer font-medium appearance-none truncate h-[40px]"
                                     >
                                         <option value="">All Shops</option>
-                                        {shops
-                                            .filter(s => userProfile.role === 'Admin' || (userProfile.assignedShops || []).includes(s.id))
-                                            .map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
+                                        {allowedShops.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
                                     </select>
                                     <div className="absolute inset-y-0 right-0 flex items-center px-2.5 pointer-events-none text-slate-400">
                                         <i className="fas fa-chevron-down text-xs"></i>
@@ -10238,117 +10366,148 @@
                     </div>
                 </Card>
 
-                <TableCard title={listTitles[status] || `${status.charAt(0).toUpperCase() + status.slice(1)} POs`}>
+                <TableCard title={`${baseTitle} (${filteredPOs.length})`}>
                     {loading ? <p className="text-center p-4 text-slate-400">Loading...</p> : filteredPOs.length === 0 ? <p className="text-center p-4 text-slate-400">No purchase orders found.</p> : (
-                        <table className="min-w-full divide-y divide-slate-700 whitespace-nowrap">
-                            <thead className="bg-slate-900/50">
-                                <tr>
-                                    <th className="px-3 sm:px-4 py-2.5 sm:py-3 text-left text-[11px] sm:text-xs font-semibold text-slate-400 uppercase">PO Number</th>
-                                    <th className="px-3 sm:px-4 py-2.5 sm:py-3 text-left text-[11px] sm:text-xs font-semibold text-slate-400 uppercase">Req Date</th>
-                                    <th className="px-3 sm:px-4 py-2.5 sm:py-3 text-left text-[11px] sm:text-xs font-semibold text-slate-400 uppercase">Shop</th>
-                                    <th className="px-3 sm:px-4 py-2.5 sm:py-3 text-right text-[11px] sm:text-xs font-semibold text-slate-400 uppercase">Total</th>
-                                    <th className="px-3 sm:px-4 py-2.5 sm:py-3 text-center text-[11px] sm:text-xs font-semibold text-slate-400 uppercase">Status</th>
-                                    <th className="px-3 sm:px-4 py-2.5 sm:py-3 text-center text-[11px] sm:text-xs font-semibold text-slate-400 uppercase">Actions</th>
-                                </tr>
-                            </thead>
-                            <tbody className="divide-y divide-slate-700">
-                                {filteredPOs.map(po => (
-                                    <tr key={po.id} className="hover:bg-slate-700/50">
-                                        <td className="px-3 sm:px-4 py-2.5 sm:py-3 text-xs sm:text-sm font-mono font-medium text-slate-200">
-                                            <div>{po.poNumber}</div>
-                                            {po.status === 'pending-approval' && po.auditSubmittedBy && (
-                                                <div className="text-[10px] font-sans text-amber-300/90 mt-0.5">
-                                                    <i className="fas fa-user-edit mr-1"></i>Audited by {po.auditSubmittedBy}
-                                                </div>
-                                            )}
-                                            {po.status === 'audited' && po.approvedBy && (
-                                                <div className="text-[10px] font-sans text-emerald-400/90 mt-0.5">
-                                                    <i className="fas fa-check-circle mr-1"></i>Approved by {po.approvedBy}
-                                                </div>
-                                            )}
-                                        </td>
-                                        <td className="px-3 sm:px-4 py-2.5 sm:py-3 text-xs sm:text-sm text-slate-400">{formatDateDDMMYYYY(po.requestDate)}</td>
-                                        <td className="px-3 sm:px-4 py-2.5 sm:py-3 text-xs sm:text-sm text-slate-400">{po.shopName}</td>
-                                        <td className="px-3 sm:px-4 py-2.5 sm:py-3 text-xs sm:text-sm font-bold text-emerald-400 text-right">៛{khrFormatter.format((po.status === 'audited' || po.status === 'pending-approval') && po.totalAuditedAmount ? po.totalAuditedAmount : po.totalAmount)}</td>
-                                        <td className="px-3 sm:px-4 py-2.5 sm:py-3 text-center"><span className={`px-2.5 py-0.5 inline-flex text-[11px] sm:text-xs leading-5 font-semibold rounded-full ${statusStyles[po.status] || statusStyles.draft}`}>{statusLabels[po.status] || po.status}</span></td>
-                                        <td className="px-3 sm:px-4 py-2.5 sm:py-3 text-center space-x-3 sm:space-x-4">
-                                            {po.status === 'draft' && (
-                                                <>
-                                                    <button onClick={() => handleEdit(po)} className="text-blue-400 hover:text-blue-300" title="Edit"><i className="fas fa-edit"></i></button>
-                                                    <button onClick={() => openDeleteModal(po)} className="text-red-500 hover:text-red-400" title="Delete"><i className="fas fa-trash"></i></button>
-                                                </>
-                                            )}
-                                            {po.status === 'submitted' && (
-                                                <>
-                                                    {canAuditPO && (
-                                                        <button onClick={() => setPage('po-audit', po)} className="text-indigo-400 hover:text-indigo-300" title="Audit PO (Supervisor / Manager / Admin)"><i className="fas fa-check-double"></i></button>
-                                                    )}
-                                                    <button onClick={() => setViewPO(po)} className="text-cyan-400 hover:text-cyan-300" title="View/Print PO"><i className="fas fa-print"></i></button>
-                                                    {isAdminOrManager && (
-                                                        <button onClick={() => openDeleteModal(po)} className="text-red-500 hover:text-red-400" title="Delete"><i className="fas fa-trash"></i></button>
-                                                    )}
-                                                </>
-                                            )}
-                                            {po.status === 'auditing' && (
-                                                <>
-                                                    {canAuditPO && (
-                                                        <button onClick={() => setPage('po-audit', po)} className="text-purple-400 hover:text-purple-300" title="Continue Audit"><i className="fas fa-play"></i></button>
-                                                    )}
-                                                    <button onClick={() => setViewPO(po)} className="text-cyan-400 hover:text-cyan-300" title="View/Print PO"><i className="fas fa-print"></i></button>
-                                                    {isAdminOrManager && (
-                                                        <button onClick={() => openDeleteModal(po)} className="text-red-500 hover:text-red-400" title="Delete"><i className="fas fa-trash"></i></button>
-                                                    )}
-                                                </>
-                                            )}
-                                            {po.status === 'pending-approval' && (
-                                                <>
-                                                    {isAdminOrManager ? (
-                                                        <button onClick={() => setPage('po-audit', po)} className="text-amber-400 hover:text-amber-300" title="Double-Check QTY & Cost and Complete Audit"><i className="fas fa-user-check"></i></button>
-                                                    ) : isSupervisor ? (
-                                                        <button onClick={() => setPage('po-audit', po)} className="text-purple-400 hover:text-purple-300" title="Review / Edit Submitted Audit"><i className="fas fa-edit"></i></button>
-                                                    ) : null}
-                                                    <button onClick={() => setViewPO(po)} className="text-cyan-400 hover:text-cyan-300" title="View/Print PO"><i className="fas fa-print"></i></button>
-                                                    {isAdminOrManager && (
-                                                        <button onClick={() => openDeleteModal(po)} className="text-red-500 hover:text-red-400" title="Delete"><i className="fas fa-trash"></i></button>
-                                                    )}
-                                                </>
-                                            )}
-                                            {po.status === 'audited' && (
-                                                <>
-                                                    <button onClick={() => setViewPO(po)} className="text-green-400 hover:text-green-300" title="View/Print PO"><i className="fas fa-print"></i></button>
-                                                    {isAdmin && (
-                                                        <>
-                                                            {/* FIX: Added Edit Audit button for Admins */}
-                                                            <button onClick={() => setPage('po-audit', po)} className="text-blue-400 hover:text-blue-300" title="Edit Audit Results"><i className="fas fa-edit"></i></button>
-                                                            <button onClick={() => openDeleteModal(po)} className="text-red-500 hover:text-red-400" title="Delete"><i className="fas fa-trash"></i></button>
-                                                        </>
-                                                    )}
-                                                </>
-                                            )}
-                                        </td>
+                        <>
+                            <table className="min-w-full divide-y divide-slate-700 whitespace-nowrap">
+                                <thead className="bg-slate-900/50">
+                                    <tr>
+                                        <th className="px-3 sm:px-4 py-2.5 sm:py-3 text-left text-[11px] sm:text-xs font-semibold text-slate-400 uppercase">PO Number</th>
+                                        <th className="px-3 sm:px-4 py-2.5 sm:py-3 text-left text-[11px] sm:text-xs font-semibold text-slate-400 uppercase">Req Date</th>
+                                        <th className="px-3 sm:px-4 py-2.5 sm:py-3 text-left text-[11px] sm:text-xs font-semibold text-slate-400 uppercase">Shop</th>
+                                        <th className="px-3 sm:px-4 py-2.5 sm:py-3 text-right text-[11px] sm:text-xs font-semibold text-slate-400 uppercase">Total</th>
+                                        <th className="px-3 sm:px-4 py-2.5 sm:py-3 text-center text-[11px] sm:text-xs font-semibold text-slate-400 uppercase">Status</th>
+                                        <th className="px-3 sm:px-4 py-2.5 sm:py-3 text-center text-[11px] sm:text-xs font-semibold text-slate-400 uppercase">Actions</th>
                                     </tr>
-                                ))}
-                            </tbody>
-                        </table>
+                                </thead>
+                                <tbody className="divide-y divide-slate-700">
+                                    {paginatedPOs.map(po => (
+                                        <tr key={po.id} className="hover:bg-slate-700/50">
+                                            <td className="px-3 sm:px-4 py-2.5 sm:py-3 text-xs sm:text-sm font-mono font-medium text-slate-200">
+                                                <div>{po.poNumber}</div>
+                                                {po.status === 'pending-approval' && po.auditSubmittedBy && (
+                                                    <div className="text-[10px] font-sans text-amber-300/90 mt-0.5">
+                                                        <i className="fas fa-user-edit mr-1"></i>Audited by {po.auditSubmittedBy}
+                                                    </div>
+                                                )}
+                                                {po.status === 'audited' && po.approvedBy && (
+                                                    <div className="text-[10px] font-sans text-emerald-400/90 mt-0.5">
+                                                        <i className="fas fa-check-circle mr-1"></i>Approved by {po.approvedBy}
+                                                    </div>
+                                                )}
+                                            </td>
+                                            <td className="px-3 sm:px-4 py-2.5 sm:py-3 text-xs sm:text-sm text-slate-400">{formatDateDDMMYYYY(po.requestDate)}</td>
+                                            <td className="px-3 sm:px-4 py-2.5 sm:py-3 text-xs sm:text-sm text-slate-400">{po.shopName}</td>
+                                            <td className="px-3 sm:px-4 py-2.5 sm:py-3 text-xs sm:text-sm font-bold text-emerald-400 text-right">៛{khrFormatter.format((po.status === 'audited' || po.status === 'pending-approval') && po.totalAuditedAmount ? po.totalAuditedAmount : po.totalAmount)}</td>
+                                            <td className="px-3 sm:px-4 py-2.5 sm:py-3 text-center"><span className={`px-2.5 py-0.5 inline-flex text-[11px] sm:text-xs leading-5 font-semibold rounded-full ${statusStyles[po.status] || statusStyles.draft}`}>{statusLabels[po.status] || po.status}</span></td>
+                                            <td className="px-3 sm:px-4 py-2.5 sm:py-3 text-center space-x-3 sm:space-x-4">
+                                                {po.status === 'draft' && (
+                                                    <>
+                                                        <button onClick={() => handleEdit(po)} className="text-blue-400 hover:text-blue-300" title="Edit"><i className="fas fa-edit"></i></button>
+                                                        <button onClick={() => openDeleteModal(po)} className="text-red-500 hover:text-red-400" title="Delete"><i className="fas fa-trash"></i></button>
+                                                    </>
+                                                )}
+                                                {po.status === 'submitted' && (
+                                                    <>
+                                                        {canAuditPO && (
+                                                            <button onClick={() => setPage('po-audit', po)} className="text-indigo-400 hover:text-indigo-300" title="Audit PO (Supervisor / Manager / Admin)"><i className="fas fa-check-double"></i></button>
+                                                        )}
+                                                        <button onClick={() => setViewPO(po)} className="text-cyan-400 hover:text-cyan-300" title="View/Print PO"><i className="fas fa-print"></i></button>
+                                                        {isAdminOrManager && (
+                                                            <button onClick={() => openDeleteModal(po)} className="text-red-500 hover:text-red-400" title="Delete"><i className="fas fa-trash"></i></button>
+                                                        )}
+                                                    </>
+                                                )}
+                                                {po.status === 'auditing' && (
+                                                    <>
+                                                        {canAuditPO && (
+                                                            <button onClick={() => setPage('po-audit', po)} className="text-purple-400 hover:text-purple-300" title="Continue Audit"><i className="fas fa-play"></i></button>
+                                                        )}
+                                                        <button onClick={() => setViewPO(po)} className="text-cyan-400 hover:text-cyan-300" title="View/Print PO"><i className="fas fa-print"></i></button>
+                                                        {isAdminOrManager && (
+                                                            <button onClick={() => openDeleteModal(po)} className="text-red-500 hover:text-red-400" title="Delete"><i className="fas fa-trash"></i></button>
+                                                        )}
+                                                    </>
+                                                )}
+                                                {po.status === 'pending-approval' && (
+                                                    <>
+                                                        {isAdminOrManager ? (
+                                                            <button onClick={() => setPage('po-audit', po)} className="text-amber-400 hover:text-amber-300" title="Double-Check QTY & Cost and Complete Audit"><i className="fas fa-user-check"></i></button>
+                                                        ) : isSupervisor ? (
+                                                            <button onClick={() => setPage('po-audit', po)} className="text-purple-400 hover:text-purple-300" title="Review / Edit Submitted Audit"><i className="fas fa-edit"></i></button>
+                                                        ) : null}
+                                                        <button onClick={() => setViewPO(po)} className="text-cyan-400 hover:text-cyan-300" title="View/Print PO"><i className="fas fa-print"></i></button>
+                                                        {isAdminOrManager && (
+                                                            <button onClick={() => openDeleteModal(po)} className="text-red-500 hover:text-red-400" title="Delete"><i className="fas fa-trash"></i></button>
+                                                        )}
+                                                    </>
+                                                )}
+                                                {po.status === 'audited' && (
+                                                    <>
+                                                        <button onClick={() => setViewPO(po)} className="text-green-400 hover:text-green-300" title="View/Print PO"><i className="fas fa-print"></i></button>
+                                                        {isAdmin && (
+                                                            <>
+                                                                {/* FIX: Added Edit Audit button for Admins */}
+                                                                <button onClick={() => setPage('po-audit', po)} className="text-blue-400 hover:text-blue-300" title="Edit Audit Results"><i className="fas fa-edit"></i></button>
+                                                                <button onClick={() => openDeleteModal(po)} className="text-red-500 hover:text-red-400" title="Delete"><i className="fas fa-trash"></i></button>
+                                                            </>
+                                                        )}
+                                                    </>
+                                                )}
+                                            </td>
+                                        </tr>
+                                    ))}
+                                </tbody>
+                            </table>
+
+                            {totalPages > 1 && (
+                                <div className="flex flex-col sm:flex-row justify-between items-center gap-2 mt-4 pt-3 border-t border-slate-700">
+                                    <span className="text-xs sm:text-sm text-slate-400">
+                                        Showing <strong className="text-slate-200">{pageStartIdx}</strong> to <strong className="text-slate-200">{pageEndIdx}</strong> of <strong className="text-slate-200">{filteredPOs.length}</strong> POs
+                                    </span>
+                                    <div className="flex items-center gap-2">
+                                        <button
+                                            type="button"
+                                            onClick={() => setCurrentPage(p => Math.max(1, p - 1))}
+                                            disabled={currentPage === 1}
+                                            className="px-3 py-1.5 bg-slate-700 hover:bg-slate-600 text-white rounded-lg disabled:opacity-50 disabled:cursor-not-allowed transition text-xs sm:text-sm font-semibold flex items-center gap-1.5"
+                                        >
+                                            <i className="fas fa-chevron-left text-[10px]"></i> Prev
+                                        </button>
+                                        <span className="text-xs sm:text-sm text-slate-300 font-bold px-2">
+                                            Page {currentPage} of {totalPages}
+                                        </span>
+                                        <button
+                                            type="button"
+                                            onClick={() => setCurrentPage(p => Math.min(totalPages, p + 1))}
+                                            disabled={currentPage === totalPages}
+                                            className="px-3 py-1.5 bg-slate-700 hover:bg-slate-600 text-white rounded-lg disabled:opacity-50 disabled:cursor-not-allowed transition text-xs sm:text-sm font-semibold flex items-center gap-1.5"
+                                        >
+                                            Next <i className="fas fa-chevron-right text-[10px]"></i>
+                                        </button>
+                                    </div>
+                                </div>
+                            )}
+                        </>
                     )}
                 </TableCard>
             </React.Fragment>
         );
-    };
+    });
 
-    // --- 8.4 PO Preview Modal ---
+    // --- 8.4 PO Preview Modal (Phase PO-4: Safe Excel Cells, Dead State Cleanup & Error Feedback) ---
     const POPreviewModal = ({ po, onClose }) => {
         const { shops, vendors } = useData();
         const [loading, setLoading] = useState(false);
-        const [isCapturing, setIsCapturing] = useState(false);
+        const [modalInfo, setModalInfo] = useState({ show: false, title: '', message: '', isError: false });
         const previewRef = useRef(null);
 
         const shopDetails = useMemo(() => shops.find(s => s.id === po.shopId) || {}, [shops, po.shopId]);
         const vendorDetails = useMemo(() => vendors.find(v => v.id === po.vendorId) || {}, [vendors, po.vendorId]);
 
         const handleDownloadImage = () => {
+            if (loading) return;
             setLoading(true);
-            setIsCapturing(true);
             setTimeout(() => {
                 if (previewRef.current) {
                     window.SolarisBackgroundLibs.ensure('html2canvas')
@@ -10358,24 +10517,25 @@
                         link.download = `PO-${po.poNumber}.png`;
                         link.href = canvas.toDataURL('image/png');
                         link.click();
-                    }).catch(err => console.error("Failed to generate image:", err))
-                    .finally(() => { setLoading(false); setIsCapturing(false); });
+                    }).catch(err => {
+                        console.error("Failed to generate image:", err);
+                        setModalInfo({ show: true, title: 'Image Export Error', message: err?.message || 'Failed to capture PO image.', isError: true });
+                    })
+                    .finally(() => { setLoading(false); });
                 } else {
                     setLoading(false);
-                    setIsCapturing(false);
                 }
             }, 100);
         };
 
         const handlePrintPdf = () => {
+            if (loading) return;
             setLoading(true);
-            setIsCapturing(true);
             // Use a short timeout to ensure the DOM is fully rendered before capture
             setTimeout(() => {
                 const input = previewRef.current;
                 if (!input) {
                     setLoading(false);
-                    setIsCapturing(false);
                     return;
                 }
                 
@@ -10384,7 +10544,7 @@
                 input.style.color = 'black';
 
                 const canvasOptions = {
-                    scale: 2, // OPTIMIZATION: Reduced scale from 3 to 2.
+                    scale: 2,
                     backgroundColor: '#ffffff',
                     useCORS: true,
                     windowHeight: input.scrollHeight 
@@ -10411,48 +10571,39 @@
                     const sourceCanvasWidth = sourceCanvas.width;
                     const sourceCanvasHeight = sourceCanvas.height;
 
-                    // --- NEW LOGIC TO PREVENT ROW SPLITTING ---
-
                     // Calculate the height of one PDF page in the same pixel scale as the canvas
                     const pageHeightInPixels = sourceCanvasWidth * (usableHeight / usableWidth);
                     
                     const table = input.querySelector('table');
                     const rows = table ? Array.from(table.querySelectorAll('tbody tr')) : [];
                     
-                    // --- FIX: Use getBoundingClientRect for accurate positioning relative to the captured element ---
                     const inputTop = input.getBoundingClientRect().top;
                     const rowBottomsOnCanvas = rows.map(row => (row.getBoundingClientRect().bottom - inputTop) * canvasOptions.scale);
                     const tableTopOnCanvas = table ? (table.getBoundingClientRect().top - inputTop) * canvasOptions.scale : -1;
 
                     let yOffset = 0;
-                    const pages = []; // Store page data before rendering to get total page count
+                    const pages = [];
 
-                    // Loop through the canvas, creating page slices that respect row boundaries
                     while (yOffset < sourceCanvasHeight) {
                         let potentialSliceEnd = yOffset + pageHeightInPixels;
                         let actualSliceEnd = potentialSliceEnd;
 
-                        // Adjust slice end to avoid cutting table rows if we are within the table area
                         if (table && potentialSliceEnd > tableTopOnCanvas && potentialSliceEnd < sourceCanvasHeight) {
-                            // Find the last row that fits completely within this potential slice
                             const lastFittingRowBottom = rowBottomsOnCanvas
                                 .filter(bottom => bottom > yOffset && bottom <= potentialSliceEnd)
                                 .pop();
                             
                             if (lastFittingRowBottom) {
-                                // If we found a row to break after, set the slice end to its bottom
                                 actualSliceEnd = lastFittingRowBottom;
                             }
-                            // If no row fits (i.e., a single row is taller than the page), we must cut it, so we revert to the original calculated slice end.
                         }
 
                         const sliceHeight = Math.min(actualSliceEnd - yOffset, sourceCanvasHeight - yOffset);
 
                         if (sliceHeight <= 0) {
-                            break; // Safety break to prevent infinite loops
+                            break;
                         }
 
-                        // Create a temporary canvas for the current page's slice
                         const tempCanvas = document.createElement('canvas');
                         tempCanvas.width = sourceCanvasWidth;
                         tempCanvas.height = sliceHeight;
@@ -10460,7 +10611,6 @@
                         
                         tempCtx.drawImage(sourceCanvas, 0, yOffset, sourceCanvasWidth, sliceHeight, 0, 0, sourceCanvasWidth, sliceHeight);
                         
-                        // Store the image data URL and its height for later rendering
                         pages.push({
                             dataUrl: tempCanvas.toDataURL('image/jpeg', 0.90),
                             height: sliceHeight
@@ -10469,171 +10619,176 @@
                         yOffset += sliceHeight;
                     }
 
-                    // Now, render all the calculated pages to the PDF with the correct total page count
                     pages.forEach((page, index) => {
                         if (index > 0) {
                             pdf.addPage();
                         }
                         
-                        // Use the stored height for each specific page to calculate its dimensions in the PDF
                         const sliceHeightOnPdf = usableWidth / (sourceCanvasWidth / page.height);
                         
                         pdf.addImage(page.dataUrl, 'JPEG', leftMargin, topMargin, usableWidth, sliceHeightOnPdf);
                         
-                        // Add page number footer to each page
                         pdf.setFontSize(8);
                         pdf.setTextColor(0);
                         const pageNumberText = `Page ${index + 1} of ${pages.length}`;
                         const textWidth = pdf.getStringUnitWidth(pageNumberText) * pdf.internal.getFontSize() / pdf.internal.scaleFactor;
-                        const textX = (pdfWidth - textWidth) / 2; // Center horizontally
-                        const textY = pdfHeight - bottomMargin + 4; // Position it within the bottom margin area
+                        const textX = (pdfWidth - textWidth) / 2;
+                        const textY = pdfHeight - bottomMargin + 4;
                         pdf.text(pageNumberText, textX, textY);
                     });
 
                     pdf.save(`PO-${po.poNumber}.pdf`);
                 }).catch(err => {
                     console.error("Failed to generate PDF:", err);
+                    setModalInfo({ show: true, title: 'PDF Export Error', message: err?.message || 'Failed to generate PDF.', isError: true });
                 }).finally(() => {
-                    // Revert text color back to its original state for the UI
                     if (input) {
                         input.style.color = originalColor;
                     }
                     setLoading(false);
-                    setIsCapturing(false);
                 });
             }, 150);
         };
 
         const handleExportToExcel = async () => {
+            if (loading) return;
+            setLoading(true);
             try {
                 await window.SolarisBackgroundLibs.ensure('xlsx');
-            } catch (err) {
-                console.error("Failed to load Excel library:", err);
-                return;
-            }
-            const fontStyle = { name: "Arial", sz: 11 };
-            const centeredWhiteOnDarkStyle = {
-                font: { ...fontStyle, color: { rgb: "FFFFFF" } },
-                alignment: { horizontal: "center", vertical: "center" },
-                fill: { fgColor: { rgb: "2A3347" } }
-            };
-            const defaultStyle = { font: fontStyle };
-            const headerStyle = { font: { ...fontStyle, bold: true } };
 
-            const formattedDate = formatDateDDMMYYYY(po.requestDate);
-            
-            const wb = XLSX.utils.book_new();
-            const ws_data = [];
+                const fontStyle = { name: "Arial", sz: 11 };
+                const defaultStyle = { font: fontStyle };
+                const headerStyle = { font: { ...fontStyle, bold: true } };
 
-            ws_data.push([{v: 'Purchase Order', s: { font: { ...fontStyle, sz: 16, bold: true } } }]);
-            if (po.status === 'audited') {
-                ws_data.push([{v: 'Audited', s: { font: { ...fontStyle, color: { rgb: "22C55E" }}}}]);
-            }
-            ws_data.push([]);
+                const formattedDate = formatDateDDMMYYYY(po.requestDate);
+                
+                const wb = XLSX.utils.book_new();
+                const ws_data = [];
 
-            ws_data.push([
-                {v: 'Vendor:', s: headerStyle}, {v: vendorDetails.name || po.vendorName, s: defaultStyle}, null,
-                {v: 'PO No.:', s: headerStyle}, {v: po.poNumber, s: defaultStyle}
-            ]);
-            ws_data.push([
-                {v: 'Contact:', s: headerStyle}, {v: vendorDetails.contact || 'N/A', s: defaultStyle}, null,
-                {v: 'Date:', s: headerStyle}, {v: formattedDate, s: defaultStyle}
-            ]);
-            if (po.status === 'audited') {
-                const formattedAuditedDate = formatDateDDMMYYYY(po.auditedAt);
-                ws_data.push([
-                    {v: 'Audited By:', s: headerStyle}, {v: po.auditedBy || 'N/A', s: defaultStyle}, null,
-                    {v: 'Exchange Rate:', s: headerStyle}, {v: po.exchangeRate || 'N/A', s: defaultStyle}
-                ]);
-                ws_data.push([{v: 'Audited At:', s: headerStyle}, {v: formattedAuditedDate, s: defaultStyle}]);
-            }
-            ws_data.push([]);
-
-            let tableHeader;
-            if (po.status === 'audited') {
-                tableHeader = ['No', 'Product Code', 'Barcode', 'Name', 'Selling Price(៛)', 'Audited QTY', 'Audited T(៛)', 'Audited T($)', 'Cost/Unit(៛)', 'CheckUp'];
-            } else {
-                tableHeader = ['No', 'Product Code', 'Barcode', 'Name', 'QTY', 'Cost(៛)', 'Cost($)', 'Sub-Total', 'Note'];
-            }
-            ws_data.push(tableHeader.map(h => ({ v: h, s: headerStyle })));
-
-            po.items.forEach((item, index) => {
+                ws_data.push([{v: 'Purchase Order', s: { font: { ...fontStyle, sz: 16, bold: true } } }]);
                 if (po.status === 'audited') {
-                    const auditedQty = item.auditedQty ?? 0;
-                    const originalCost = item.cost || 0;
-                    let costPerUnit = 0;
-                    const rate = parseFloat(po.exchangeRate) || 0;
+                    ws_data.push([{v: 'Audited', s: { font: { ...fontStyle, color: { rgb: "22C55E" }}}}]);
+                }
+                ws_data.push([]);
 
-                    if (auditedQty > 0) {
-                        if (item.auditedTotalKHR !== '' && item.auditedTotalKHR != null) {
-                            costPerUnit = (parseFloat(item.auditedTotalKHR) || 0) / auditedQty;
-                        } else if (item.auditedTotalUSD !== '' && item.auditedTotalUSD != null && rate > 0) {
-                            costPerUnit = ((parseFloat(item.auditedTotalUSD) || 0) * rate) / auditedQty;
-                        }
-                    }
-                    const checkUp = originalCost - costPerUnit;
-
+                ws_data.push([
+                    {v: 'Vendor:', s: headerStyle}, {v: vendorDetails.name || po.vendorName, s: defaultStyle}, null,
+                    {v: 'PO No.:', s: headerStyle}, {v: po.poNumber, s: defaultStyle}
+                ]);
+                ws_data.push([
+                    {v: 'Contact:', s: headerStyle}, {v: vendorDetails.contact || 'N/A', s: defaultStyle}, null,
+                    {v: 'Date:', s: headerStyle}, {v: formattedDate, s: defaultStyle}
+                ]);
+                if (po.status === 'audited') {
+                    const formattedAuditedDate = formatDateDDMMYYYY(po.auditedAt);
                     ws_data.push([
-                        { v: index + 1, s: defaultStyle },
-                        { v: item.code, s: defaultStyle },
-                        { v: item.barcode, s: defaultStyle },
-                        { v: item.name, s: defaultStyle },
-                        { v: item.price || 0, t: 'n', s: { ...defaultStyle, numFmt: '#,##0' } },
-                        { v: auditedQty, t: 'n', s: defaultStyle },
-                        { v: item.auditedTotalKHR, t: 'n', s: { ...defaultStyle, numFmt: '#,##0' } },
-                        { v: item.auditedTotalUSD, t: 'n', s: { ...defaultStyle, numFmt: '"$"#,##0.00' } },
-                        { v: costPerUnit, t: 'n', s: { ...defaultStyle, numFmt: '#,##0' } },
-                        { v: checkUp, t: 'n', s: { ...defaultStyle, numFmt: '#,##0.00' } }
+                        {v: 'Audited By:', s: headerStyle}, {v: po.auditedBy || 'N/A', s: defaultStyle}, null,
+                        {v: 'Exchange Rate:', s: headerStyle}, {v: po.exchangeRate || 'N/A', s: defaultStyle}
                     ]);
+                    ws_data.push([{v: 'Audited At:', s: headerStyle}, {v: formattedAuditedDate, s: defaultStyle}]);
+                }
+                ws_data.push([]);
+
+                let tableHeader;
+                if (po.status === 'audited') {
+                    tableHeader = ['No', 'Product Code', 'Barcode', 'Name', 'Selling Price(៛)', 'Audited QTY', 'Audited T(៛)', 'Audited T($)', 'Cost/Unit(៛)', 'CheckUp'];
                 } else {
-                     const qty = item.quantity;
-                    // FIX: Leave Cost(៛), Cost($) and Sub-Total blank for non-audited POs for Vendor export
-                    ws_data.push([
-                        { v: index + 1, s: defaultStyle }, { v: item.code, s: defaultStyle }, { v: item.barcode, s: defaultStyle },
-                        { v: item.name, s: defaultStyle }, { v: qty, t: 'n', s: defaultStyle },
-                        { v: '', s: defaultStyle }, 
-                        { v: '', s: defaultStyle }, 
-                        { v: '', s: defaultStyle },
-                        { v: item.note || '', s: defaultStyle }
-                    ]);
+                    tableHeader = ['No', 'Product Code', 'Barcode', 'Name', 'QTY', 'Cost(៛)', 'Cost($)', 'Sub-Total', 'Note'];
                 }
-            });
-        
-            ws_data.push([]);
+                ws_data.push(tableHeader.map(h => ({ v: h, s: headerStyle })));
 
-            const totalAuditedAmountKHR = po.status === 'audited' ? po.items.reduce((sum, item) => {
-                const khr = parseFloat(item.auditedTotalKHR) || 0;
-                const usdInKhr = (parseFloat(item.auditedTotalUSD) || 0) * (parseFloat(po.exchangeRate) || 0);
-                return sum + khr + usdInKhr;
-            }, 0) : 0;
+                po.items.forEach((item, index) => {
+                    if (po.status === 'audited') {
+                        const auditedQty = Number(item.auditedQty) || 0;
+                        const originalCost = Number(item.cost) || 0;
+                        let costPerUnit = 0;
+                        const rate = parseFloat(po.exchangeRate) || 0;
+
+                        const hasAuditedKHR = item.auditedTotalKHR !== '' && item.auditedTotalKHR !== null && item.auditedTotalKHR !== undefined && !isNaN(parseFloat(item.auditedTotalKHR));
+                        const hasAuditedUSD = item.auditedTotalUSD !== '' && item.auditedTotalUSD !== null && item.auditedTotalUSD !== undefined && !isNaN(parseFloat(item.auditedTotalUSD));
+
+                        if (auditedQty > 0) {
+                            if (hasAuditedKHR) {
+                                costPerUnit = parseFloat(item.auditedTotalKHR) / auditedQty;
+                            } else if (hasAuditedUSD && rate > 0) {
+                                costPerUnit = (parseFloat(item.auditedTotalUSD) * rate) / auditedQty;
+                            }
+                        }
+                        const checkUp = originalCost - costPerUnit;
+
+                        // Only assign numeric type 'n' when value is a valid number; output clean blank string otherwise
+                        const khrCell = hasAuditedKHR
+                            ? { v: parseFloat(item.auditedTotalKHR), t: 'n', s: { ...defaultStyle, numFmt: '#,##0' } }
+                            : { v: '', s: defaultStyle };
+                        const usdCell = hasAuditedUSD
+                            ? { v: parseFloat(item.auditedTotalUSD), t: 'n', s: { ...defaultStyle, numFmt: '"$"#,##0.00' } }
+                            : { v: '', s: defaultStyle };
+
+                        ws_data.push([
+                            { v: index + 1, s: defaultStyle },
+                            { v: item.code || '', s: defaultStyle },
+                            { v: item.barcode || '', s: defaultStyle },
+                            { v: item.name || '', s: defaultStyle },
+                            { v: Number(item.price) || 0, t: 'n', s: { ...defaultStyle, numFmt: '#,##0' } },
+                            { v: auditedQty, t: 'n', s: defaultStyle },
+                            khrCell,
+                            usdCell,
+                            { v: Number.isFinite(costPerUnit) ? costPerUnit : 0, t: 'n', s: { ...defaultStyle, numFmt: '#,##0' } },
+                            { v: Number.isFinite(checkUp) ? checkUp : 0, t: 'n', s: { ...defaultStyle, numFmt: '#,##0.00' } }
+                        ]);
+                    } else {
+                        const qty = Number(item.quantity) || 0;
+                        // Leave Cost(៛), Cost($) and Sub-Total blank for non-audited POs for Vendor export
+                        ws_data.push([
+                            { v: index + 1, s: defaultStyle }, { v: item.code || '', s: defaultStyle }, { v: item.barcode || '', s: defaultStyle },
+                            { v: item.name || '', s: defaultStyle }, { v: qty, t: 'n', s: defaultStyle },
+                            { v: '', s: defaultStyle }, 
+                            { v: '', s: defaultStyle }, 
+                            { v: '', s: defaultStyle },
+                            { v: item.note || '', s: defaultStyle }
+                        ]);
+                    }
+                });
             
-            if (po.status === 'audited') {
-                ws_data.push([null, null, null, null, null, null, null, {v: 'Audited Total (KHR):', s: headerStyle}, {v: totalAuditedAmountKHR, t: 'n', s: { ...defaultStyle, numFmt: '"៛"#,##0' }}]);
-                if (po.exchangeRate) {
-                    ws_data.push([null, null, null, null, null, null, null, {v: 'Audited Total (USD):', s: headerStyle}, {v: totalAuditedAmountKHR / po.exchangeRate, t: 'n', s: { ...defaultStyle, numFmt: '"$"#,##0.00' }}]);
+                ws_data.push([]);
+
+                const totalAuditedAmountKHR = po.status === 'audited' ? po.items.reduce((sum, item) => {
+                    const khr = parseFloat(item.auditedTotalKHR) || 0;
+                    const usdInKhr = (parseFloat(item.auditedTotalUSD) || 0) * (parseFloat(po.exchangeRate) || 0);
+                    return sum + khr + usdInKhr;
+                }, 0) : 0;
+                
+                if (po.status === 'audited') {
+                    ws_data.push([null, null, null, null, null, null, null, {v: 'Audited Total (KHR):', s: headerStyle}, {v: totalAuditedAmountKHR, t: 'n', s: { ...defaultStyle, numFmt: '"៛"#,##0' }}]);
+                    if (po.exchangeRate) {
+                        ws_data.push([null, null, null, null, null, null, null, {v: 'Audited Total (USD):', s: headerStyle}, {v: totalAuditedAmountKHR / po.exchangeRate, t: 'n', s: { ...defaultStyle, numFmt: '"$"#,##0.00' }}]);
+                    }
+                } else {
+                    ws_data.push([null, null, null, null, null, null, null, {v: 'Total (KHR):', s: headerStyle}, {v: '', s: defaultStyle}]);
                 }
-            } else {
-                // FIX: Leave Total blank for non-audited POs
-                ws_data.push([null, null, null, null, null, null, null, {v: 'Total (KHR):', s: headerStyle}, {v: '', s: defaultStyle}]);
-            }
 
-            const ws = XLSX.utils.aoa_to_sheet(ws_data);
-             if (po.status === 'audited') {
-                ws['!cols'] = [ {wch:5}, {wch:15}, {wch:15}, {wch:40}, {wch:15}, {wch:12}, {wch:15}, {wch:15}, {wch:15}, {wch:15} ];
-            } else {
-                ws['!cols'] = [ {wch:5}, {wch:15}, {wch:15}, {wch:40}, {wch:8}, {wch:12}, {wch:12}, {wch:15}, {wch:20} ];
-            }
-            ws['!pageSetup'] = { orientation: 'landscape', paper: 9, margins: { left: 0.6, right: 0.6, top: 0.8, bottom: 0.8, header: 0.8, footer: 0.8 } };
+                const ws = XLSX.utils.aoa_to_sheet(ws_data);
+                if (po.status === 'audited') {
+                    ws['!cols'] = [ {wch:5}, {wch:15}, {wch:15}, {wch:40}, {wch:15}, {wch:12}, {wch:15}, {wch:15}, {wch:15}, {wch:15} ];
+                } else {
+                    ws['!cols'] = [ {wch:5}, {wch:15}, {wch:15}, {wch:40}, {wch:8}, {wch:12}, {wch:12}, {wch:15}, {wch:20} ];
+                }
+                ws['!pageSetup'] = { orientation: 'landscape', paper: 9, margins: { left: 0.6, right: 0.6, top: 0.8, bottom: 0.8, header: 0.8, footer: 0.8 } };
 
-            XLSX.utils.book_append_sheet(wb, ws, 'Purchase Order');
-            XLSX.writeFile(wb, `PO-${po.poNumber}.xlsx`);
+                XLSX.utils.book_append_sheet(wb, ws, 'Purchase Order');
+                XLSX.writeFile(wb, `PO-${po.poNumber}.xlsx`);
+            } catch (err) {
+                console.error("Failed to export PO to Excel:", err);
+                setModalInfo({ show: true, title: 'Excel Export Error', message: err?.message || 'Failed to export Purchase Order to Excel.', isError: true });
+            } finally {
+                setLoading(false);
+            }
         };
 
-        const auditedDate = safeToDate(po.auditedAt);
         const formattedDate = formatDateDDMMYYYY(po.requestDate);
         const formattedAuditedDate = formatDateDDMMYYYY(po.auditedAt || po.updatedAt);
         
-        // --- NEW: Detailed Breakdown for Audited POs ---
+        // Detailed Breakdown for Audited POs
         const sumAuditedKHR = useMemo(() => {
             if (po.status !== 'audited') return 0;
             return po.items.reduce((sum, item) => sum + (parseFloat(item.auditedTotalKHR) || 0), 0);
@@ -10650,6 +10805,7 @@
 
         return (
             <Modal show={true} maxWidth="max-w-7xl">
+                <MessageModal {...modalInfo} show={modalInfo.show} onClose={() => setModalInfo({ show: false })} />
                 <ModalHeader title={`Purchase Order Preview: ${po.poNumber}`} onClose={onClose} />
                 <ModalBody>
                     <div ref={previewRef} className="po-preview-capture">
@@ -10803,7 +10959,7 @@
                 </ModalBody>
                 <ModalFooter>
                     <button onClick={onClose} type="button" className="bg-slate-600 text-slate-100 font-bold py-2 px-6 rounded-lg hover:bg-slate-500 transition">Close</button>
-                    <button onClick={handleExportToExcel} type="button" className="bg-green-600 text-white font-bold py-2 px-6 rounded-lg hover:bg-green-700 transition flex items-center gap-2">
+                    <button onClick={handleExportToExcel} disabled={loading} type="button" className="bg-green-600 text-white font-bold py-2 px-6 rounded-lg hover:bg-green-700 transition flex items-center gap-2 disabled:bg-green-800">
                         <i className="fas fa-file-excel"></i> Export to Excel
                     </button>
                     <button onClick={handlePrintPdf} disabled={loading} type="button" className="bg-red-600 text-white font-bold py-2 px-6 rounded-lg hover:bg-red-700 transition flex items-center gap-2 disabled:bg-red-800">
@@ -10821,7 +10977,7 @@
         );
     };
 
-    // --- 8.5 PO Audit Page ---
+    // --- 8.5 PO Audit Page (Phase PO-5: Submit Lock, Chunked Batches, Re-Audit Reversals & O(1) Lookups) ---
     const POAuditPage = ({ poDataToAudit: initialPoData, setPage, userProfile }) => {
         const { shops, products, allPOs } = useData();
         // Keep PO Audit live-bound to real-time updates from `allPOs` without overwriting active inputs
@@ -10832,6 +10988,7 @@
         const [auditedItems, setAuditedItems] = useState([]);
         const [exchangeRate, setExchangeRate] = useState('');
         const [auditedByName, setAuditedByName] = useState(userProfile.name || '');
+        const [isSubmitting, setIsSubmitting] = useState(false);
         const [modalInfo, setModalInfo] = useState({ show: false, title: '', message: '', isError: false });
         const [noteModal, setNoteModal] = useState({ show: false, index: null, note: '', productName: '' });
         
@@ -10845,46 +11002,61 @@
         const fuse = useProductSearch();
         const debouncedSearchTerm = useDebounce(productSearch, 250);
 
+        // O(1) product lookup maps (by ID and by Code)
+        const { productMap, productByCodeMap } = useMemo(() => {
+            const byId = new Map();
+            const byCode = new Map();
+            (products || []).forEach(p => {
+                if (!p) return;
+                if (p.id) byId.set(p.id, p);
+                const cleanCode = String(p.code || '').trim();
+                if (cleanCode) byCode.set(cleanCode, p);
+            });
+            return { productMap: byId, productByCodeMap: byCode };
+        }, [products]);
+
         // Ref to track which PO ID has been initialized to prevent overwriting user input on re-renders
         const initializedPoIdRef = useRef(null);
 
         const prepareItemsForSave = () => {
+            const rate = Math.max(0, parseFloat(exchangeRate) || 0);
             return auditedItems.map(item => {
                 let costPerUnit = 0;
-                const auditedQty = parseFloat(item.auditedQty) || 0;
-                const rate = parseFloat(exchangeRate) || 0;
+                const auditedQty = Math.max(0, parseFloat(item.auditedQty) || 0);
+                const hasKHR = item.auditedTotalKHR !== '' && item.auditedTotalKHR != null;
+                const hasUSD = item.auditedTotalUSD !== '' && item.auditedTotalUSD != null;
+                const safeTotalKHR = hasKHR ? Math.max(0, parseFloat(item.auditedTotalKHR) || 0) : null;
+                const safeTotalUSD = hasUSD ? Math.max(0, parseFloat(item.auditedTotalUSD) || 0) : null;
 
                 if (auditedQty > 0) {
-                    if (item.auditedTotalKHR !== '' && item.auditedTotalKHR != null) {
-                        const auditedTotalKHR = parseFloat(item.auditedTotalKHR) || 0;
-                        costPerUnit = auditedTotalKHR / auditedQty;
-                    } else if (item.auditedTotalUSD !== '' && item.auditedTotalUSD != null && rate > 0) {
-                        const auditedTotalUSD = parseFloat(item.auditedTotalUSD) || 0;
-                        costPerUnit = (auditedTotalUSD * rate) / auditedQty;
+                    if (safeTotalKHR !== null) {
+                        costPerUnit = safeTotalKHR / auditedQty;
+                    } else if (safeTotalUSD !== null && rate > 0) {
+                        costPerUnit = (safeTotalUSD * rate) / auditedQty;
                     }
                 }
-                const checkUp = (item.originalCost || 0) - costPerUnit;
+                const checkUp = (Number(item.originalCost) || 0) - costPerUnit;
 
                 // Explicitly construct the object to be saved to prevent any 'undefined' fields.
                 return {
-                    productId: item.productId,
+                    productId: item.productId || '',
                     code: item.code || '',
                     barcode: item.barcode || null,
                     name: item.name || '',
                     vendorName: item.vendorName || '',
                     note: item.note || '',
                     auditNote: item.auditNote || '',
-                    price: item.price || 0,
+                    price: Number(item.price) || 0,
                     
                     // Original data from PO for archival purposes
-                    quantity: item.originalQuantity || 0,
-                    cost: item.originalCost || 0,
-                    cb4: item.cb4 || 0,
+                    quantity: Number(item.originalQuantity) || 0,
+                    cost: Number(item.originalCost) || 0,
+                    cb4: Number(item.cb4) || 0,
 
-                    // Audited data
+                    // Audited data (clamped >= 0)
                     auditedQty: auditedQty,
-                    auditedTotalKHR: item.auditedTotalKHR === '' ? null : (parseFloat(item.auditedTotalKHR) || 0),
-                    auditedTotalUSD: item.auditedTotalUSD === '' ? null : (parseFloat(item.auditedTotalUSD) || 0),
+                    auditedTotalKHR: safeTotalKHR,
+                    auditedTotalUSD: safeTotalUSD,
                     checkUp: parseFloat(checkUp.toFixed(2)) || 0,
                 };
             });
@@ -10892,9 +11064,6 @@
 
         useEffect(() => {
             if (poDataToAudit?.items) {
-                // Prepare product map for O(1) lookups
-                const productMap = new Map((products || []).map(p => [p.id, p]));
-
                 // CHECK: Is this a new PO being loaded?
                 if (initializedPoIdRef.current !== poDataToAudit.id) {
                     // --- FULL INITIALIZATION ---
@@ -10931,7 +11100,7 @@
                     initializedPoIdRef.current = poDataToAudit.id;
                 } 
                 // CHECK: Same PO, but background products finished loading?
-                else if (products && products.length > 0) {
+                else if (productMap.size > 0) {
                     // --- SOFT UPDATE ---
                     // Only update MISSING metadata (like barcodes/prices) that might have loaded late.
                     // DO NOT overwrite auditedQty or Totals here.
@@ -10952,7 +11121,7 @@
                     });
                 }
             }
-        }, [poDataToAudit, products, userProfile.name]);
+        }, [poDataToAudit, productMap, userProfile.name]);
 
         useEffect(() => {
             if (fuse && debouncedSearchTerm.length > 1 && !selectedProduct) {
@@ -10964,18 +11133,24 @@
         }, [debouncedSearchTerm, fuse, selectedProduct]);
 
         const handleItemChange = (index, field, value) => {
+            let safeValue = value;
+            if (field === 'auditedQty' || field === 'auditedTotalKHR' || field === 'auditedTotalUSD') {
+                if (value !== '' && parseFloat(value) < 0) {
+                    safeValue = '0';
+                }
+            }
             const newItems = auditedItems.map((item, i) => {
                 if (i !== index) {
                     return item;
                 }
     
                 // Create a new object for the item being updated
-                const updatedItem = { ...item, [field]: value };
+                const updatedItem = { ...item, [field]: safeValue };
     
                 // When one currency total is entered, clear the other
-                if (field === 'auditedTotalKHR' && value !== '') {
+                if (field === 'auditedTotalKHR' && safeValue !== '') {
                     updatedItem.auditedTotalUSD = '';
-                } else if (field === 'auditedTotalUSD' && value !== '') {
+                } else if (field === 'auditedTotalUSD' && safeValue !== '') {
                     updatedItem.auditedTotalKHR = '';
                 }
     
@@ -10996,16 +11171,26 @@
                 setModalInfo({ show: true, title: 'Error', message: 'Please search and select a product first.', isError: true });
                 return;
             }
-            if (!newProductQty || (newProductCostKHR === '' && newProductCostUSD === '')) {
-                setModalInfo({ show: true, title: 'Validation Error', message: 'Please enter a quantity and at least one cost value (KHR or USD).', isError: true });
+            // Prevent duplicate productId rows (which break isReAudit diff calculations)
+            if (auditedItems.some(item => item.productId === selectedProduct.id)) {
+                setModalInfo({
+                    show: true,
+                    title: 'Duplicate Product',
+                    message: `"${selectedProduct.name}" is already in the audit list. Please edit its existing row instead of adding a duplicate.`,
+                    isError: true
+                });
+                return;
+            }
+            const qty = parseFloat(newProductQty) || 0;
+            if (qty <= 0 || (newProductCostKHR === '' && newProductCostUSD === '')) {
+                setModalInfo({ show: true, title: 'Validation Error', message: 'Please enter a positive quantity and at least one cost value (KHR or USD).', isError: true });
                 return;
             }
 
             const productCost = parseFloat(selectedProduct.cost) || 0;
             const productPrice = parseFloat(selectedProduct.price) || 0;
-            const qty = parseFloat(newProductQty) || 0;
-            const totalKhr = newProductCostKHR !== '' ? parseFloat(newProductCostKHR) : '';
-            const totalUsd = newProductCostUSD !== '' ? parseFloat(newProductCostUSD) : '';
+            const totalKhr = newProductCostKHR !== '' ? Math.max(0, parseFloat(newProductCostKHR) || 0) : '';
+            const totalUsd = newProductCostUSD !== '' ? Math.max(0, parseFloat(newProductCostUSD) || 0) : '';
 
             setAuditedItems(prevItems => [
                 ...prevItems,
@@ -11015,6 +11200,7 @@
                     price: productPrice,
                     originalQuantity: 0, originalCost: productCost,
                     auditedQty: qty, auditedTotalKHR: totalKhr, auditedTotalUSD: totalUsd,
+                    auditNote: '',
                     checkUp: 'New Item'
                 }
             ]);
@@ -11027,24 +11213,37 @@
         };
 
         const totalAuditedAmountKHR = useMemo(() => {
+            const rate = Math.max(0, parseFloat(exchangeRate) || 0);
             return auditedItems.reduce((sum, item) => {
-                const khr = parseFloat(item.auditedTotalKHR) || 0;
-                const usdInKhr = (parseFloat(item.auditedTotalUSD) || 0) * (parseFloat(exchangeRate) || 0);
+                const khr = Math.max(0, parseFloat(item.auditedTotalKHR) || 0);
+                const usdInKhr = Math.max(0, parseFloat(item.auditedTotalUSD) || 0) * rate;
                 return sum + khr + usdInKhr;
-        }, 0);
+            }, 0);
         }, [auditedItems, exchangeRate]);
 
-        const totalColumnKHR = useMemo(() => auditedItems.reduce((sum, item) => sum + (parseFloat(item.auditedTotalKHR) || 0), 0), [auditedItems]);
-        const totalColumnUSD = useMemo(() => auditedItems.reduce((sum, item) => sum + (parseFloat(item.auditedTotalUSD) || 0), 0), [auditedItems]);
+        const totalColumnKHR = useMemo(() => auditedItems.reduce((sum, item) => sum + Math.max(0, parseFloat(item.auditedTotalKHR) || 0), 0), [auditedItems]);
+        const totalColumnUSD = useMemo(() => auditedItems.reduce((sum, item) => sum + Math.max(0, parseFloat(item.auditedTotalUSD) || 0), 0), [auditedItems]);
 
         const isAdminOrManager = userProfile?.role === 'Admin' || userProfile?.role === 'Shop Manager';
         const isSupervisor = userProfile?.role === 'Shop Supervisor';
 
-        const handleSaveAudit = async () => {
-            if (!exchangeRate || !auditedByName) {
-                setModalInfo({ show: true, title: 'Validation Error', message: 'Please enter exchange rate and auditor name.', isError: true });
-                return;
+        const validateAuditHeader = () => {
+            const rate = parseFloat(exchangeRate);
+            if (!rate || rate <= 0 || !String(auditedByName || '').trim()) {
+                setModalInfo({
+                    show: true,
+                    title: 'Validation Error',
+                    message: 'Please enter a valid positive Exchange Rate (> 0) and Auditor Name.',
+                    isError: true
+                });
+                return false;
             }
+            return true;
+        };
+
+        const handleSaveAudit = async () => {
+            if (isSubmitting || !validateAuditHeader()) return;
+            setIsSubmitting(true);
             const itemsToSave = prepareItemsForSave();
             try {
                 const updatePayload = {
@@ -11052,7 +11251,7 @@
                     items: itemsToSave,
                     totalAuditedAmount: totalAuditedAmountKHR,
                     exchangeRate: parseFloat(exchangeRate),
-                    auditedBy: auditedByName,
+                    auditedBy: auditedByName.trim(),
                     updatedAt: firebase.firestore.FieldValue.serverTimestamp()
                 };
                 if (window.SolarisCollectionMutator) {
@@ -11061,20 +11260,19 @@
                     await db.collection("purchaseOrders").doc(poDataToAudit.id).update(updatePayload);
                 }
                 setModalInfo({ show: true, title: 'Success', message: 'Audit progress saved.' });
-                // FIX: Redirect to inventory
                 setPage('inventory', { activeTab: 'auditing-po' });
             } catch (error) {
                 console.error("Error saving audit:", error);
                 setModalInfo({ show: true, title: 'Error', message: 'Failed to save audit progress.', isError: true });
+            } finally {
+                setIsSubmitting(false);
             }
         };
 
         // Step 1 Authorization: Supervisor (or Manager/Admin) submits audited QTY & Cost for Admin/Shop Manager double-check
         const handleSubmitAuditForApproval = async () => {
-            if (!exchangeRate || !auditedByName) {
-                setModalInfo({ show: true, title: 'Validation Error', message: 'Please enter exchange rate and auditor name before submitting.', isError: true });
-                return;
-            }
+            if (isSubmitting || !validateAuditHeader()) return;
+            setIsSubmitting(true);
             const itemsToSave = prepareItemsForSave();
             try {
                 const submitPayload = {
@@ -11082,8 +11280,8 @@
                     items: itemsToSave,
                     totalAuditedAmount: totalAuditedAmountKHR,
                     exchangeRate: parseFloat(exchangeRate),
-                    auditedBy: auditedByName,
-                    auditSubmittedBy: userProfile?.name || auditedByName,
+                    auditedBy: auditedByName.trim(),
+                    auditSubmittedBy: userProfile?.name || auditedByName.trim(),
                     auditSubmittedByRole: userProfile?.role || 'Shop Supervisor',
                     auditSubmittedAt: firebase.firestore.FieldValue.serverTimestamp(),
                     updatedAt: firebase.firestore.FieldValue.serverTimestamp()
@@ -11102,20 +11300,23 @@
             } catch (error) {
                 console.error("Error submitting audit for approval:", error);
                 setModalInfo({ show: true, title: 'Error', message: 'Failed to submit audit for approval.', isError: true });
+            } finally {
+                setIsSubmitting(false);
             }
         };
 
         // Allow Admin / Shop Manager to return a pending-approval PO back to Auditing for re-checking
         const handleReturnToAuditing = async () => {
-            if (!isAdminOrManager) return;
+            if (!isAdminOrManager || isSubmitting) return;
+            setIsSubmitting(true);
             const itemsToSave = prepareItemsForSave();
             try {
                 const returnPayload = {
                     status: 'auditing',
                     items: itemsToSave,
                     totalAuditedAmount: totalAuditedAmountKHR,
-                    exchangeRate: parseFloat(exchangeRate) || 0,
-                    auditedBy: auditedByName,
+                    exchangeRate: Math.max(0, parseFloat(exchangeRate) || 0),
+                    auditedBy: auditedByName.trim(),
                     returnedBy: userProfile?.name || 'Manager',
                     returnedAt: firebase.firestore.FieldValue.serverTimestamp(),
                     updatedAt: firebase.firestore.FieldValue.serverTimestamp()
@@ -11130,11 +11331,14 @@
             } catch (error) {
                 console.error("Error returning PO to auditing:", error);
                 setModalInfo({ show: true, title: 'Error', message: 'Failed to return PO to auditing.', isError: true });
+            } finally {
+                setIsSubmitting(false);
             }
         };
 
         // Step 2 Authorization: Strictly Admin or Shop Manager double-checks QTY & Cost and completes the PO
         const handleCompleteAudit = async () => {
+            if (isSubmitting) return;
             if (!isAdminOrManager) {
                 setModalInfo({
                     show: true,
@@ -11144,61 +11348,68 @@
                 });
                 return;
             }
-            if (!exchangeRate || !auditedByName) {
-                setModalInfo({ show: true, title: 'Validation Error', message: 'Please enter exchange rate and auditor name.', isError: true });
-                return;
-            }
-        
-            const itemsToSave = prepareItemsForSave();
-            try {
-                const batch = db.batch();
-                const poRef = db.collection("purchaseOrders").doc(poDataToAudit.id);
-                
-                // Check if this is a correction (Re-Audit)
-                const isReAudit = poDataToAudit.status === 'audited';
+            if (!validateAuditHeader()) return;
 
-                batch.set(poRef, {
-                    status: 'audited', items: itemsToSave, totalAuditedAmount: totalAuditedAmountKHR,
-                    exchangeRate: parseFloat(exchangeRate), auditedBy: auditedByName,
-                    approvedBy: userProfile?.name || auditedByName,
-                    approvedByRole: userProfile?.role || 'Admin',
-                    approvedAt: firebase.firestore.FieldValue.serverTimestamp(),
-                    auditedAt: firebase.firestore.FieldValue.serverTimestamp(),
-                    updatedAt: firebase.firestore.FieldValue.serverTimestamp()
-                }, { merge: true });
-        
+            setIsSubmitting(true);
+            const itemsToSave = prepareItemsForSave();
+            const rate = parseFloat(exchangeRate);
+            const isReAudit = poDataToAudit.status === 'audited';
+
+            try {
+                const poRef = db.collection("purchaseOrders").doc(poDataToAudit.id);
                 const shop = shops.find(s => s.id === poDataToAudit.shopId);
                 const isShopStockManaged = shop ? shop.manageStock !== false : true;
+
+                const resolveItemProductId = (item) => {
+                    if (item?.productId) return item.productId;
+                    const cleanCode = String(item?.code || '').trim();
+                    return cleanCode ? (productByCodeMap.get(cleanCode)?.id || '') : '';
+                };
+
+                // O(1) map of previously audited quantities by resolved productId for re-audit diffs & removal reversals
+                const prevItemQtyMap = new Map();
+                const prevItemMetaMap = new Map();
+                if (isReAudit) {
+                    (poDataToAudit.items || []).forEach(prevItem => {
+                        const prevId = resolveItemProductId(prevItem);
+                        if (!prevId) return;
+                        const prevQty = Math.max(0, parseFloat(prevItem.auditedQty) || 0);
+                        prevItemQtyMap.set(prevId, (prevItemQtyMap.get(prevId) || 0) + prevQty);
+                        if (!prevItemMetaMap.has(prevId)) prevItemMetaMap.set(prevId, prevItem);
+                    });
+                }
+
+                const batchOps = [];
                 const localStockUpdates = [];
                 const localCostUpdates = [];
-                
-                itemsToSave.forEach(item => {
-                    const resolvedProductId = item.productId || products.find(p => p.code && p.code === item.code)?.id;
-                    if (!resolvedProductId) return;
-                    const productRef = db.collection("products").doc(resolvedProductId);
-                    const newAuditedQty = parseFloat(item.auditedQty) || 0;
+                const handledPrevIds = new Set();
 
-                    // Calculate Stock Difference
+                itemsToSave.forEach(item => {
+                    const resolvedProductId = resolveItemProductId(item);
+                    if (!resolvedProductId) return;
+
+                    const productRef = db.collection("products").doc(resolvedProductId);
+                    const newAuditedQty = Math.max(0, parseFloat(item.auditedQty) || 0);
                     let qtyChange = newAuditedQty;
-                    
+
                     if (isReAudit) {
-                        // If re-auditing, compare with the previous saved state to apply only the difference
-                        const prevItem = poDataToAudit.items.find(i => (i.productId || i.code) === (item.productId || item.code));
-                        const prevQty = prevItem ? (parseFloat(prevItem.auditedQty) || 0) : 0;
+                        const prevQty = handledPrevIds.has(resolvedProductId)
+                            ? 0
+                            : (prevItemQtyMap.get(resolvedProductId) || 0);
+                        handledPrevIds.add(resolvedProductId);
                         qtyChange = newAuditedQty - prevQty;
                     }
 
                     // Cost Update Logic
                     let newCostPerUnit = 0;
-                    const auditedTotalKHR = parseFloat(item.auditedTotalKHR) || 0;
-                    const auditedTotalUSD = parseFloat(item.auditedTotalUSD) || 0;
-                    const rate = parseFloat(exchangeRate) || 0;
+                    const auditedTotalKHR = Math.max(0, parseFloat(item.auditedTotalKHR) || 0);
+                    const auditedTotalUSD = Math.max(0, parseFloat(item.auditedTotalUSD) || 0);
                     
                     if (auditedTotalKHR > 0 && newAuditedQty > 0) newCostPerUnit = auditedTotalKHR / newAuditedQty;
                     else if (auditedTotalUSD > 0 && rate > 0 && newAuditedQty > 0) newCostPerUnit = (auditedTotalUSD * rate) / newAuditedQty;
 
-                    // FIX: Compare against CURRENT LIVE COST to prevent duplicate history entries
-                    const currentProduct = products.find(p => p.id === resolvedProductId);
+                    // O(1) lookup against CURRENT LIVE COST to prevent duplicate history entries
+                    const currentProduct = productMap.get(resolvedProductId);
                     const currentLiveCost = currentProduct ? (parseFloat(currentProduct.cost) || 0) : 0;
                     const hasCostChange = newCostPerUnit > 0 && Math.abs(newCostPerUnit - currentLiveCost) > 0.01;
 
@@ -11217,40 +11428,112 @@
 
                     if (Object.keys(productPatch).length > 0) {
                         productPatch.updatedAt = firebase.firestore.FieldValue.serverTimestamp();
-                        batch.set(productRef, productPatch, { merge: true });
+                        batchOps.push({ ref: productRef, data: productPatch, options: { merge: true } });
                     }
 
                     if (qtyChange !== 0) {
-                        // Add product movement log
                         const movementRef = db.collection("productMovement").doc();
-                        batch.set(movementRef, {
-                            productId: resolvedProductId,
-                            productCode: item.code,
-                            productName: item.name,
-                            type: isReAudit ? 'Audit Correction' : 'PO', // Distinguish correction
-                            quantityChange: qtyChange,
-                            from: poDataToAudit.vendorName,
-                            to: poDataToAudit.shopName,
-                            referenceNo: poDataToAudit.poNumber,
-                            timestamp: firebase.firestore.FieldValue.serverTimestamp()
+                        batchOps.push({
+                            ref: movementRef,
+                            data: {
+                                productId: resolvedProductId,
+                                productCode: item.code,
+                                productName: item.name,
+                                type: isReAudit ? 'Audit Correction' : 'PO',
+                                quantityChange: qtyChange,
+                                from: poDataToAudit.vendorName,
+                                to: poDataToAudit.shopName,
+                                referenceNo: poDataToAudit.poNumber,
+                                timestamp: firebase.firestore.FieldValue.serverTimestamp()
+                            }
                         });
                     }
 
                     if (hasCostChange) {
                         const historyRef = db.collection("costHistory").doc();
-                        batch.set(historyRef, {
-                            productId: resolvedProductId, poNumber: poDataToAudit.poNumber,
-                            oldCost: currentLiveCost, // Use the actual current cost as the 'old' value
-                            newCost: newCostPerUnit,
-                            type: isReAudit ? 'Correction' : 'Audit',
-                            auditedBy: auditedByName, updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+                        batchOps.push({
+                            ref: historyRef,
+                            data: {
+                                productId: resolvedProductId, poNumber: poDataToAudit.poNumber,
+                                oldCost: currentLiveCost,
+                                newCost: newCostPerUnit,
+                                type: isReAudit ? 'Correction' : 'Audit',
+                                auditedBy: auditedByName.trim(), updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+                            }
                         });
                     }
                 });
-        
-                await batch.commit();
 
-                // Apply local IndexedDB & RAM updates cleanly after batch commit so Multi-Shop stock reflects immediately
+                // Re-Audit Removal Reversal: Subtract previously added stock for any items removed during re-audit
+                if (isReAudit) {
+                    prevItemQtyMap.forEach((prevQty, prevProdId) => {
+                        if (handledPrevIds.has(prevProdId) || prevQty <= 0) return;
+                        const prevMeta = prevItemMetaMap.get(prevProdId) || productMap.get(prevProdId) || {};
+                        const reversalDelta = -prevQty;
+
+                        if (isShopStockManaged && poDataToAudit.shopId) {
+                            batchOps.push({
+                                ref: db.collection("products").doc(prevProdId),
+                                data: {
+                                    stockByShop: {
+                                        [poDataToAudit.shopId]: firebase.firestore.FieldValue.increment(reversalDelta)
+                                    },
+                                    updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+                                },
+                                options: { merge: true }
+                            });
+                            localStockUpdates.push({ productId: prevProdId, qtyChange: reversalDelta });
+                        }
+
+                        batchOps.push({
+                            ref: db.collection("productMovement").doc(),
+                            data: {
+                                productId: prevProdId,
+                                productCode: prevMeta.code || '',
+                                productName: prevMeta.name || 'Removed Item',
+                                type: 'Audit Correction',
+                                reason: 'Item removed during PO re-audit',
+                                quantityChange: reversalDelta,
+                                from: poDataToAudit.shopName,
+                                to: poDataToAudit.vendorName,
+                                referenceNo: poDataToAudit.poNumber,
+                                timestamp: firebase.firestore.FieldValue.serverTimestamp()
+                            }
+                        });
+                    });
+                }
+
+                // Append PO header status update on the final batch so partial failure never marks PO audited
+                batchOps.push({
+                    ref: poRef,
+                    data: {
+                        status: 'audited',
+                        items: itemsToSave,
+                        totalAuditedAmount: totalAuditedAmountKHR,
+                        exchangeRate: rate,
+                        auditedBy: auditedByName.trim(),
+                        approvedBy: userProfile?.name || auditedByName.trim(),
+                        approvedByRole: userProfile?.role || 'Admin',
+                        approvedAt: firebase.firestore.FieldValue.serverTimestamp(),
+                        auditedAt: firebase.firestore.FieldValue.serverTimestamp(),
+                        updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+                    },
+                    options: { merge: true }
+                });
+
+                // Commit in 450-operation chunks (~150 items/batch, safely under Firestore's 500-write limit)
+                const CHUNK_SIZE = 450;
+                for (let i = 0; i < batchOps.length; i += CHUNK_SIZE) {
+                    const chunk = batchOps.slice(i, i + CHUNK_SIZE);
+                    const batch = db.batch();
+                    chunk.forEach(op => {
+                        if (op.options) batch.set(op.ref, op.data, op.options);
+                        else batch.set(op.ref, op.data);
+                    });
+                    await batch.commit();
+                }
+
+                // Strictly sync local IndexedDB & RAM stock/cost ONLY AFTER all Firestore commits succeed
                 if (window.SolarisSmartProductEngine) {
                     localStockUpdates.forEach(({ productId, qtyChange }) => {
                         window.SolarisSmartProductEngine.applyLocalStockDelta(productId, poDataToAudit.shopId, qtyChange);
@@ -11261,7 +11544,6 @@
                 }
 
                 if (window.SolarisCollectionMutator) {
-                    // batch.commit() already persisted the audited PO to Firestore; clear any stale local override instead of re-writing
                     window.SolarisCollectionMutator.clearOverride("purchaseOrders", poDataToAudit.id);
                     window.SolarisCollectionMutator.notify("purchaseOrders");
                 }
@@ -11276,7 +11558,9 @@
                 setPage('inventory', { activeTab: 'audited-po' });
             } catch (error) {
                 console.error("Error completing audit:", error);
-                setModalInfo({ show: true, title: 'Error', message: error?.message || 'Failed to complete PO audit.', isError: true });
+                setModalInfo({ show: true, title: 'Error', message: error?.message || 'Failed to complete PO audit. Local stock was not modified.', isError: true });
+            } finally {
+                setIsSubmitting(false);
             }
         };
 
@@ -11343,8 +11627,9 @@
                         <div className="flex items-center gap-3 min-w-0">
                             <button
                                 type="button"
+                                disabled={isSubmitting}
                                 onClick={() => setPage('inventory', { activeTab: returnTabAfterBack })}
-                                className="bg-slate-700 hover:bg-slate-600 text-slate-200 font-bold py-1.5 px-3 rounded-lg text-xs border border-slate-600 flex items-center gap-1.5 shrink-0"
+                                className="bg-slate-700 hover:bg-slate-600 text-slate-200 font-bold py-1.5 px-3 rounded-lg text-xs border border-slate-600 flex items-center gap-1.5 shrink-0 disabled:opacity-50"
                             >
                                 <i className="fas fa-arrow-left"></i> Back
                             </button>
@@ -11379,6 +11664,7 @@
                             <label className="block text-xs font-bold uppercase text-slate-400 mb-1">Exchange Rate ($1 = ៛) *</label>
                             <input
                                 type="number"
+                                min="1"
                                 value={exchangeRate}
                                 onChange={(e) => setExchangeRate(e.target.value)}
                                 placeholder="e.g. 4000"
@@ -11436,14 +11722,14 @@
                         </div>
                         <div className="col-span-4 md:col-span-2">
                             <label className="block text-xs text-slate-400 mb-1">Total (៛)</label>
-                            <input type="number" value={newProductCostKHR} onChange={e => { setNewProductCostKHR(e.target.value); if (e.target.value) setNewProductCostUSD(''); }} placeholder="KHR" className="w-full bg-slate-700 text-white px-2.5 py-2 rounded-lg border border-slate-600 text-xs sm:text-sm" />
+                            <input type="number" min="0" value={newProductCostKHR} onChange={e => { const v = e.target.value !== '' && parseFloat(e.target.value) < 0 ? '0' : e.target.value; setNewProductCostKHR(v); if (v) setNewProductCostUSD(''); }} placeholder="KHR" className="w-full bg-slate-700 text-white px-2.5 py-2 rounded-lg border border-slate-600 text-xs sm:text-sm" />
                         </div>
                         <div className="col-span-4 md:col-span-2">
                             <label className="block text-xs text-slate-400 mb-1">Total ($)</label>
-                            <input type="number" step="0.01" value={newProductCostUSD} onChange={e => { setNewProductCostUSD(e.target.value); if (e.target.value) setNewProductCostKHR(''); }} placeholder="USD" className="w-full bg-slate-700 text-white px-2.5 py-2 rounded-lg border border-slate-600 text-xs sm:text-sm" />
+                            <input type="number" min="0" step="0.01" value={newProductCostUSD} onChange={e => { const v = e.target.value !== '' && parseFloat(e.target.value) < 0 ? '0' : e.target.value; setNewProductCostUSD(v); if (v) setNewProductCostKHR(''); }} placeholder="USD" className="w-full bg-slate-700 text-white px-2.5 py-2 rounded-lg border border-slate-600 text-xs sm:text-sm" />
                         </div>
                         <div className="col-span-12 md:col-span-2">
-                            <button type="submit" className="w-full bg-blue-600 hover:bg-blue-500 text-white font-bold py-2 px-3 rounded-lg text-xs sm:text-sm transition">
+                            <button type="submit" disabled={isSubmitting} className="w-full bg-blue-600 hover:bg-blue-500 text-white font-bold py-2 px-3 rounded-lg text-xs sm:text-sm transition disabled:opacity-50">
                                 <i className="fas fa-plus mr-1"></i>Add Item
                             </button>
                         </div>
@@ -11468,14 +11754,14 @@
                         </thead>
                         <tbody className="divide-y divide-slate-700">
                             {auditedItems.map((item, idx) => {
-                                const audQty = parseFloat(item.auditedQty) || 0;
-                                const rate = parseFloat(exchangeRate) || 0;
+                                const audQty = Math.max(0, parseFloat(item.auditedQty) || 0);
+                                const rate = Math.max(0, parseFloat(exchangeRate) || 0);
                                 let costPerUnit = 0;
                                 if (audQty > 0) {
                                     if (item.auditedTotalKHR !== '' && item.auditedTotalKHR != null) {
-                                        costPerUnit = (parseFloat(item.auditedTotalKHR) || 0) / audQty;
+                                        costPerUnit = Math.max(0, parseFloat(item.auditedTotalKHR) || 0) / audQty;
                                     } else if (item.auditedTotalUSD !== '' && item.auditedTotalUSD != null && rate > 0) {
-                                        costPerUnit = ((parseFloat(item.auditedTotalUSD) || 0) * rate) / audQty;
+                                        costPerUnit = (Math.max(0, parseFloat(item.auditedTotalUSD) || 0) * rate) / audQty;
                                     }
                                 }
                                 const checkUp = (Number(item.originalCost) || 0) - costPerUnit;
@@ -11501,6 +11787,7 @@
                                         <td className="px-2 py-2 text-right">
                                             <input
                                                 type="number"
+                                                min="0"
                                                 value={item.auditedTotalKHR}
                                                 onChange={(e) => handleItemChange(idx, 'auditedTotalKHR', e.target.value)}
                                                 placeholder="0"
@@ -11510,6 +11797,7 @@
                                         <td className="px-2 py-2 text-right">
                                             <input
                                                 type="number"
+                                                min="0"
                                                 step="0.01"
                                                 value={item.auditedTotalUSD}
                                                 onChange={(e) => handleItemChange(idx, 'auditedTotalUSD', e.target.value)}
@@ -11524,10 +11812,10 @@
                                             {checkUp > 0 ? '+' : ''}{khrFormatter.format(Math.round(checkUp))}
                                         </td>
                                         <td className="px-2 py-2 text-center space-x-2">
-                                            <button type="button" onClick={() => handleOpenNoteModal(idx)} className="text-amber-400 hover:text-amber-300 p-1" title="Add/Edit Audit Note">
+                                            <button type="button" disabled={isSubmitting} onClick={() => handleOpenNoteModal(idx)} className="text-amber-400 hover:text-amber-300 p-1 disabled:opacity-50" title="Add/Edit Audit Note">
                                                 <i className="fas fa-sticky-note"></i>
                                             </button>
-                                            <button type="button" onClick={() => handleRemoveAuditedItem(idx)} className="text-red-500 hover:text-red-400 p-1" title="Remove Item">
+                                            <button type="button" disabled={isSubmitting} onClick={() => handleRemoveAuditedItem(idx)} className="text-red-500 hover:text-red-400 p-1 disabled:opacity-50" title="Remove Item">
                                                 <i className="fas fa-trash"></i>
                                             </button>
                                         </td>
@@ -11552,8 +11840,9 @@
                 <div className="flex flex-col sm:flex-row justify-end items-stretch sm:items-center gap-3 pb-6">
                     <button
                         type="button"
+                        disabled={isSubmitting}
                         onClick={() => setPage('inventory', { activeTab: returnTabAfterBack })}
-                        className="bg-slate-600 hover:bg-slate-500 text-white font-bold py-2.5 px-5 rounded-xl text-sm transition"
+                        className="bg-slate-600 hover:bg-slate-500 text-white font-bold py-2.5 px-5 rounded-xl text-sm transition disabled:opacity-50"
                     >
                         Cancel
                     </button>
@@ -11561,10 +11850,11 @@
                     {poDataToAudit.status !== 'audited' && (
                         <button
                             type="button"
+                            disabled={isSubmitting}
                             onClick={handleSaveAudit}
-                            className="bg-yellow-600 hover:bg-yellow-500 text-white font-bold py-2.5 px-5 rounded-xl text-sm transition flex items-center justify-center gap-2"
+                            className="bg-yellow-600 hover:bg-yellow-500 text-white font-bold py-2.5 px-5 rounded-xl text-sm transition flex items-center justify-center gap-2 disabled:opacity-50"
                         >
-                            <i className="fas fa-save"></i> Save Progress
+                            <i className="fas fa-save"></i> {isSubmitting ? 'Saving...' : 'Save Progress'}
                         </button>
                     )}
 
@@ -11572,10 +11862,11 @@
                     {poDataToAudit.status !== 'audited' && poDataToAudit.status !== 'pending-approval' && (
                         <button
                             type="button"
+                            disabled={isSubmitting}
                             onClick={handleSubmitAuditForApproval}
-                            className="bg-indigo-600 hover:bg-indigo-500 text-white font-bold py-2.5 px-6 rounded-xl text-sm shadow-lg shadow-indigo-900/30 transition flex items-center justify-center gap-2"
+                            className="bg-indigo-600 hover:bg-indigo-500 text-white font-bold py-2.5 px-6 rounded-xl text-sm shadow-lg shadow-indigo-900/30 transition flex items-center justify-center gap-2 disabled:opacity-50"
                         >
-                            <i className="fas fa-paper-plane"></i> Submit Audit for Approval
+                            <i className="fas fa-paper-plane"></i> {isSubmitting ? 'Submitting...' : 'Submit Audit for Approval'}
                         </button>
                     )}
 
@@ -11583,21 +11874,23 @@
                     {isAdminOrManager && poDataToAudit.status === 'pending-approval' && (
                         <button
                             type="button"
+                            disabled={isSubmitting}
                             onClick={handleReturnToAuditing}
-                            className="bg-amber-600 hover:bg-amber-500 text-white font-bold py-2.5 px-5 rounded-xl text-sm transition flex items-center justify-center gap-2"
+                            className="bg-amber-600 hover:bg-amber-500 text-white font-bold py-2.5 px-5 rounded-xl text-sm transition flex items-center justify-center gap-2 disabled:opacity-50"
                         >
-                            <i className="fas fa-undo"></i> Return to Auditing
+                            <i className="fas fa-undo"></i> {isSubmitting ? 'Returning...' : 'Return to Auditing'}
                         </button>
                     )}
 
                     {isAdminOrManager && (
                         <button
                             type="button"
+                            disabled={isSubmitting}
                             onClick={handleCompleteAudit}
-                            className="bg-emerald-600 hover:bg-emerald-500 text-white font-black py-2.5 px-6 rounded-xl text-sm shadow-lg shadow-emerald-900/30 transition flex items-center justify-center gap-2"
+                            className="bg-emerald-600 hover:bg-emerald-500 text-white font-black py-2.5 px-6 rounded-xl text-sm shadow-lg shadow-emerald-900/30 transition flex items-center justify-center gap-2 disabled:opacity-50"
                         >
-                            <i className="fas fa-check-double"></i>
-                            <span>{poDataToAudit.status === 'audited' ? 'Save Audit Corrections' : 'Approve & Complete Audit'}</span>
+                            {isSubmitting ? <div className="loader w-4 h-4"></div> : <i className="fas fa-check-double"></i>}
+                            <span>{isSubmitting ? 'Processing...' : (poDataToAudit.status === 'audited' ? 'Save Audit Corrections' : 'Approve & Complete Audit')}</span>
                         </button>
                     )}
                 </div>
@@ -13118,33 +13411,63 @@
                                     <td className="px-2 py-2 text-xs sm:text-sm text-center text-slate-300">{item.quantity}</td>
                                     <td className="px-2 py-2 text-xs sm:text-sm text-right text-slate-300">{khrFormatter.format(item.cost)}</td>
                                     <td className="px-2 py-2 text-xs sm:text-sm text-right font-bold text-emerald-400">{khrFormatter.format(item.cost * item.quantity)}</td>
-                                    <td className="px-2 py-2 text-xs sm:text-sm text-slate-300">{item.note}</td>
-                                    <td className="px-2 py-2 text-center space-x-3 sm:space-x-4">
-                                        <button type="button" onClick={() => handleEditItem(index)} className="text-blue-400 hover:text-blue-300"><i className="fas fa-edit"></i></button>
-                                        <button type="button" onClick={() => handleRemoveItem(index)} className="text-red-500 hover:text-red-400"><i className="fas fa-trash"></i></button>
+                                    <td className="px-2 py-2 text-xs sm:text-sm text-slate-400">{item.note || ''}</td>
+                                    <td className="px-2 py-2 text-center space-x-3">
+                                        <button type="button" onClick={() => handleEditItem(index)} className="text-blue-400 hover:text-blue-300" title="Edit Item">
+                                            <i className="fas fa-edit"></i>
+                                        </button>
+                                        <button type="button" onClick={() => handleRemoveItem(index)} className="text-red-500 hover:text-red-400" title="Remove Item">
+                                            <i className="fas fa-trash"></i>
+                                        </button>
                                     </td>
                                 </tr>
-                            )})}
+                                );
+                            })}
                         </tbody>
                         <tfoot className="bg-slate-900/50">
                             <tr>
-                                <td colSpan="6" className="px-2 py-3 text-right text-sm font-bold text-slate-300 uppercase">Total</td>
-                                <td className="px-2 py-3 text-right text-sm font-bold text-slate-200">៛{khrFormatter.format(totalAmount)}</td>
+                                <td colSpan="6" className="px-2 py-3 text-right text-xs sm:text-sm font-bold text-slate-300 uppercase">Total</td>
+                                <td className="px-2 py-3 text-right text-xs sm:text-sm font-bold text-emerald-400">៛{khrFormatter.format(totalAmount)}</td>
                                 <td colSpan="2"></td>
                             </tr>
                         </tfoot>
                     </table>
                 </TableCard>
-                <div className="mt-8 flex justify-end gap-3">
-                    <button type="button" disabled={isSaving} onClick={() => setActiveTab('transfer-report')} className="bg-slate-600 text-white font-bold py-2 px-6 rounded-lg hover:bg-slate-500 disabled:opacity-50">Cancel</button>
-                    <button type="button" disabled={isSaving} onClick={() => handleSaveTransfer('draft')} className="bg-yellow-500 text-white font-bold py-2 px-6 rounded-lg hover:bg-yellow-600 disabled:opacity-50">{isSaving ? 'Saving...' : 'Save Draft'}</button>
-                    <button type="button" disabled={isSaving} onClick={() => handleSaveTransfer('active')} className="bg-green-600 text-white font-bold py-2 px-6 rounded-lg hover:bg-green-700 disabled:opacity-50">{isSaving ? 'Saving...' : (transferId ? 'Update' : 'Submit')}</button>
+
+                <div className="flex flex-col sm:flex-row justify-end gap-3">
+                    <button
+                        type="button"
+                        disabled={isSaving}
+                        onClick={() => {
+                            resetForm();
+                            if (transferId) setActiveTab('drafts');
+                        }}
+                        className="bg-slate-600 text-white font-bold py-2 px-6 rounded-lg hover:bg-slate-500 transition disabled:opacity-50"
+                    >
+                        {transferId ? 'Cancel' : 'Clear / Reset'}
+                    </button>
+                    <button
+                        type="button"
+                        disabled={isSaving}
+                        onClick={() => handleSaveTransfer('draft')}
+                        className="bg-yellow-500 text-white font-bold py-2 px-6 rounded-lg hover:bg-yellow-600 transition disabled:opacity-50"
+                    >
+                        {isSaving ? 'Saving...' : 'Save as Draft'}
+                    </button>
+                    <button
+                        type="button"
+                        disabled={isSaving}
+                        onClick={() => handleSaveTransfer('active')}
+                        className="bg-green-600 text-white font-bold py-2 px-6 rounded-lg hover:bg-green-700 transition disabled:opacity-50"
+                    >
+                        {isSaving ? 'Submitting...' : (transferId ? 'Update & Submit' : 'Submit Transfer')}
+                    </button>
                 </div>
             </div>
         );
     };
 
-    // --- Transfer Audit Modal (Restored) ---
+    // --- Transfer Audit Modal (Phase IT-4: Atomic Post-Commit Stock Sync, Chunked Batches & Lazy Print DOM) ---
     const TransferAuditModal = ({ transferData, activeTransfers, onClose }) => {
         const { shops, products } = useData();
         const [items, setItems] = useState([]);
@@ -13152,15 +13475,20 @@
 
         const previewRef = useRef(null);
         const [loading, setLoading] = useState(false);
+        const [isPrintingPdf, setIsPrintingPdf] = useState(false);
         const [isValidated, setIsValidated] = useState(false); // New state for validation
         const initializedTransferIdRef = useRef(null);
 
-        // OPTIMIZATION: Create a product map for O(1) lookups instead of O(n) .find() in loops.
-        // This dramatically improves performance for large product lists.
+        // OPTIMIZATION: Create productMap & shopMap for O(1) lookups instead of O(n) .find() in loops.
         const productMap = useMemo(() => {
             if (!products || products.length === 0) return new Map();
             return new Map(products.map(p => [p.id, p]));
         }, [products]);
+
+        const shopMap = useMemo(() => {
+            if (!shops || shops.length === 0) return new Map();
+            return new Map(shops.map(s => [s.id, s]));
+        }, [shops]);
 
         const fromShopId = transferData.fromShopId;
 
@@ -13189,8 +13517,8 @@
             // 1. Initialize once per transfer ID so background product waves don't reset user's Rec.QTY input
             if (initializedTransferIdRef.current !== transferData.id) {
                 setItems(transferData.items.map(item => {
-                    const reqQty = item.requestedQty ?? item.quantity ?? 0;
-                    const recQty = item.receivedQty ?? item.quantity ?? reqQty;
+                    const reqQty = Math.max(0, Number(item.requestedQty ?? item.quantity) || 0);
+                    const recQty = Math.max(0, Number(item.receivedQty ?? item.quantity ?? reqQty) || 0);
                     return {
                         ...item,
                         requestedQty: reqQty,
@@ -13215,15 +13543,15 @@
         }, [transferData, productMap]);
 
         const handleQtyChange = (index, newQty) => {
-            const parsedVal = newQty === '' ? '' : Number(newQty);
+            const parsedVal = newQty === '' ? '' : Math.max(0, Number(newQty) || 0);
             setItems(prev => prev.map((item, idx) => idx === index ? { ...item, receivedQty: parsedVal, quantity: parsedVal } : item));
             setIsValidated(false); // Reset validation on change
         };
 
         const handleSaveReview = async () => {
             const sanitizedItems = items.map(item => {
-                const reqQty = Number(item.requestedQty ?? item.quantity) || 0;
-                const recQty = item.receivedQty === '' || item.quantity === '' ? 0 : Number(item.receivedQty ?? item.quantity);
+                const reqQty = Math.max(0, Number(item.requestedQty ?? item.quantity) || 0);
+                const recQty = item.receivedQty === '' || item.quantity === '' ? 0 : Math.max(0, Number(item.receivedQty ?? item.quantity) || 0);
                 return {
                     ...item,
                     requestedQty: reqQty,
@@ -13257,28 +13585,27 @@
 
         const handleValidate = () => {
             const validationErrors = [];
+            const fromShopObj = shopMap.get(fromShopId);
+            const shouldCheckStock = !fromShopObj || fromShopObj.manageStock !== false;
+
             items.forEach((item) => {
-                // OPTIMIZATION: Use efficient map lookup
                 const product = productMap.get(item.productId);
                 if (!product) {
                     validationErrors.push(`Product "${item.name}" could not be found.`);
                     return; 
                 }
 
-                const fromShop = shops.find(s => s.id === fromShopId);
-                if (fromShop && fromShop.manageStock === false) {
-                    return; // Skip stock check for shops that don't manage it
+                const receivedQty = Number(item.receivedQty ?? item.quantity) || 0;
+                if (receivedQty < 0) {
+                    validationErrors.push(`- ${item.name}: Received quantity cannot be negative.`);
+                    return;
                 }
 
-                const physicalStock = product.stockByShop?.[fromShopId] || 0;
-                
-                // Calculate stock committed to *other* active transfers
+                if (!shouldCheckStock) return;
+
+                const physicalStock = Number(product.stockByShop?.[fromShopId]) || 0;
                 const committedForOtherTransfers = committedByOtherTransfers[item.productId] || 0;
-                
-                // The stock truly available for *this* specific transfer
                 const availableStock = physicalStock - committedForOtherTransfers;
-                
-                const receivedQty = Number(item.receivedQty ?? item.quantity) || 0;
 
                 if (receivedQty > availableStock) {
                     validationErrors.push(`- ${item.name}: Trying to receive ${receivedQty}, but only ${availableStock} is available.`);
@@ -13305,6 +13632,7 @@
         };
 
         const handleCompleteTransfer = async () => {
+            if (loading) return;
             if (!isValidated) {
                 setModalInfo({
                     show: true,
@@ -13318,12 +13646,10 @@
             setLoading(true);
 
             try {
-                const batch = db.batch();
                 const transferRef = db.collection("internalTransfers").doc(transferData.id);
-
                 const sanitizedItems = items.map(item => {
-                    const reqQty = Number(item.requestedQty ?? item.quantity) || 0;
-                    const recQty = item.receivedQty === '' || item.quantity === '' ? 0 : Number(item.receivedQty ?? item.quantity);
+                    const reqQty = Math.max(0, Number(item.requestedQty ?? item.quantity) || 0);
+                    const recQty = item.receivedQty === '' || item.quantity === '' ? 0 : Math.max(0, Number(item.receivedQty ?? item.quantity) || 0);
                     return {
                         ...item,
                         requestedQty: reqQty,
@@ -13333,69 +13659,85 @@
                 });
 
                 const newTotalAmount = sanitizedItems.reduce((sum, item) => sum + ((item.receivedQty || 0) * (item.cost || 0)), 0);
+                const fromShopObj = shopMap.get(transferData.fromShopId);
+                const toShopObj = shopMap.get(transferData.toShopId);
+                const manageFromStock = !fromShopObj || fromShopObj.manageStock !== false;
+                const manageToStock = !toShopObj || toShopObj.manageStock !== false;
 
-                // 1. Update the transfer document's status and final item quantities (merge-safe)
-                batch.set(transferRef, {
+                const transferCompletionPayload = {
                     status: 'done',
                     items: sanitizedItems,
                     totalAmount: newTotalAmount,
                     completedAt: firebase.firestore.FieldValue.serverTimestamp(),
                     updatedAt: firebase.firestore.FieldValue.serverTimestamp()
-                }, { merge: true });
+                };
 
-                const fromShop = shops.find(s => s.id === transferData.fromShopId);
-                const toShop = shops.find(s => s.id === transferData.toShopId);
+                const itemsWithQty = sanitizedItems.filter(item => item.productId && (item.receivedQty || 0) > 0);
+                const pendingLocalDeltas = [];
 
-                // 2. Update stock levels for each item in the transfer
-                sanitizedItems.forEach(item => {
-                    if (!item.productId) return;
+                // Chunk item writes into batches of 200 items (<= 401 writes/batch, safely under Firestore's 500-write limit)
+                const CHUNK_SIZE = 200;
+                if (itemsWithQty.length === 0) {
+                    const batch = db.batch();
+                    batch.set(transferRef, transferCompletionPayload, { merge: true });
+                    await batch.commit();
+                } else {
+                    const totalChunks = Math.ceil(itemsWithQty.length / CHUNK_SIZE);
+                    for (let c = 0; c < totalChunks; c++) {
+                        const chunk = itemsWithQty.slice(c * CHUNK_SIZE, (c + 1) * CHUNK_SIZE);
+                        const batch = db.batch();
 
-                    const productRef = db.collection("products").doc(item.productId);
-                    const receivedQty = item.receivedQty || 0;
+                        chunk.forEach(item => {
+                            const productRef = db.collection("products").doc(item.productId);
+                            const receivedQty = item.receivedQty || 0;
+                            const stockPatch = {};
 
-                    if (receivedQty > 0) {
-                        const stockPatch = {};
-                        // Decrement stock from the 'from' shop if it manages stock
-                        if (!fromShop || fromShop.manageStock !== false) {
-                            stockPatch[transferData.fromShopId] = firebase.firestore.FieldValue.increment(-receivedQty);
-                            if (window.SolarisSmartProductEngine) {
-                                window.SolarisSmartProductEngine.applyLocalStockDelta(item.productId, transferData.fromShopId, -receivedQty);
+                            if (manageFromStock) {
+                                stockPatch[transferData.fromShopId] = firebase.firestore.FieldValue.increment(-receivedQty);
+                                pendingLocalDeltas.push({ productId: item.productId, shopId: transferData.fromShopId, delta: -receivedQty });
                             }
-                        }
-                        // Increment stock in the 'to' shop if it manages stock
-                        if (!toShop || toShop.manageStock !== false) {
-                            stockPatch[transferData.toShopId] = firebase.firestore.FieldValue.increment(receivedQty);
-                            if (window.SolarisSmartProductEngine) {
-                                window.SolarisSmartProductEngine.applyLocalStockDelta(item.productId, transferData.toShopId, receivedQty);
+                            if (manageToStock) {
+                                stockPatch[transferData.toShopId] = firebase.firestore.FieldValue.increment(receivedQty);
+                                pendingLocalDeltas.push({ productId: item.productId, shopId: transferData.toShopId, delta: receivedQty });
                             }
-                        }
-                        if (Object.keys(stockPatch).length > 0) {
-                            batch.set(productRef, {
-                                stockByShop: stockPatch,
-                                updatedAt: firebase.firestore.FieldValue.serverTimestamp()
-                            }, { merge: true });
-                        }
+                            if (Object.keys(stockPatch).length > 0) {
+                                batch.set(productRef, {
+                                    stockByShop: stockPatch,
+                                    updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+                                }, { merge: true });
+                            }
 
-                        // Add product movement log for transfer
-                        const movementRef = db.collection("productMovement").doc();
-                        batch.set(movementRef, {
-                            productId: item.productId,
-                            productCode: item.code,
-                            productName: item.name,
-                            type: 'Transfer',
-                            quantityChange: receivedQty,
-                            from: fromShop?.name || 'N/A',
-                            to: toShop?.name || 'N/A',
-                            referenceNo: transferData.transferNo,
-                            timestamp: firebase.firestore.FieldValue.serverTimestamp()
+                            const movementRef = db.collection("productMovement").doc();
+                            batch.set(movementRef, {
+                                productId: item.productId,
+                                productCode: item.code,
+                                productName: item.name,
+                                type: 'Transfer',
+                                quantityChange: receivedQty,
+                                from: fromShopObj?.name || 'N/A',
+                                to: toShopObj?.name || 'N/A',
+                                referenceNo: transferData.transferNo,
+                                timestamp: firebase.firestore.FieldValue.serverTimestamp()
+                            });
                         });
-                    }
-                });
 
-                // 3. Commit all database changes at once
-                await batch.commit();
+                        // Mark transfer 'done' on the final batch so partial failure never marks an incomplete transfer done
+                        if (c === totalChunks - 1) {
+                            batch.set(transferRef, transferCompletionPayload, { merge: true });
+                        }
+
+                        await batch.commit();
+                    }
+                }
+
+                // Strictly apply local IndexedDB & RAM stock deltas ONLY AFTER all Firestore batch commits succeed
+                if (window.SolarisSmartProductEngine && pendingLocalDeltas.length > 0) {
+                    pendingLocalDeltas.forEach(({ productId, shopId, delta }) => {
+                        window.SolarisSmartProductEngine.applyLocalStockDelta(productId, shopId, delta);
+                    });
+                }
+
                 if (window.SolarisCollectionMutator) {
-                    // batch.commit() already persisted the completed transfer; clear any stale local override instead of re-writing
                     window.SolarisCollectionMutator.clearOverride("internalTransfers", transferData.id);
                     window.SolarisCollectionMutator.notify("internalTransfers");
                 }
@@ -13407,7 +13749,7 @@
                 setModalInfo({
                     show: true,
                     title: 'Error',
-                    message: 'An error occurred while completing the transfer. Stock may not be updated.',
+                    message: 'An error occurred while completing the transfer. Stock was not updated locally.',
                     isError: true
                 });
             } finally {
@@ -13427,17 +13769,17 @@
             }
             try {
                 const XLSX = window.XLSX;
-                const fromShop = shops.find(s => s.id === transferData.fromShopId)?.name || '';
-                const toShop = shops.find(s => s.id === transferData.toShopId)?.name || '';
-                const transferDate = formatDateDDMMYYYY(transferData.transferDate);
+                const fromShopName = shopMap.get(transferData.fromShopId)?.name || '';
+                const toShopName = shopMap.get(transferData.toShopId)?.name || '';
+                const transferDateStr = formatDateDDMMYYYY(transferData.transferDate);
                 const wb = XLSX.utils.book_new();
                 const ws_data = [];
 
                 const headerStyle = { font: { bold: true } };
                 ws_data.push([{v: 'Internal Transfer Review', s: { font: { sz: 16, bold: true } } }]);
                 ws_data.push([]);
-                ws_data.push([{v: 'From Shop:', s: headerStyle}, fromShop, null, {v: 'Transfer No.:', s: headerStyle}, transferData.transferNo]);
-                ws_data.push([{v: 'To Shop:', s: headerStyle}, toShop, null, {v: 'Date:', s: headerStyle}, transferDate]);
+                ws_data.push([{v: 'From Shop:', s: headerStyle}, fromShopName, null, {v: 'Transfer No.:', s: headerStyle}, transferData.transferNo]);
+                ws_data.push([{v: 'To Shop:', s: headerStyle}, toShopName, null, {v: 'Date:', s: headerStyle}, transferDateStr]);
                 ws_data.push([]);
 
                 const tableHeader = ['No', 'Product Code', 'Barcode', 'Name', 'Req.QTY', 'Rec.QTY', 'Cost (៛)', 'Sub-Total (៛)', 'Note'];
@@ -13446,7 +13788,7 @@
                 let totalAmount = 0;
                 items.forEach((item, index) => {
                     const requestedQty = item.requestedQty ?? transferData.items[index]?.requestedQty ?? transferData.items[index]?.quantity ?? 0;
-                    const receivedQty = Number(item.receivedQty ?? item.quantity) || 0;
+                    const receivedQty = Math.max(0, Number(item.receivedQty ?? item.quantity) || 0);
                     const cost = item.cost || 0;
                     const subTotal = receivedQty * cost;
                     totalAmount += subTotal;
@@ -13470,12 +13812,15 @@
         };
 
         const handlePrintPdf = () => {
+            if (loading) return;
             setLoading(true);
-            // Use a short timeout to ensure the DOM is fully rendered before capture
+            setIsPrintingPdf(true);
+            // Allow lazy-mounted print DOM to render before html2canvas capture
             setTimeout(() => {
                 const input = previewRef.current;
                 if (!input) {
                     setLoading(false);
+                    setIsPrintingPdf(false);
                     return;
                 }
                 
@@ -13580,14 +13925,15 @@
                         input.style.color = originalColor;
                     }
                     setLoading(false);
+                    setIsPrintingPdf(false);
                 });
             }, 150);
         };
 
-        const fromShop = shops.find(s => s.id === transferData.fromShopId)?.name || '';
-        const toShop = shops.find(s => s.id === transferData.toShopId)?.name || '';
+        const fromShop = shopMap.get(transferData.fromShopId)?.name || '';
+        const toShop = shopMap.get(transferData.toShopId)?.name || '';
         const transferDate = formatDateDDMMYYYY(transferData.transferDate);
-        const newTotalAmount = useMemo(() => items.reduce((sum, item) => sum + ((Number(item.receivedQty ?? item.quantity) || 0) * (item.cost || 0)), 0), [items]);
+        const newTotalAmount = useMemo(() => items.reduce((sum, item) => sum + ((Math.max(0, Number(item.receivedQty ?? item.quantity) || 0)) * (item.cost || 0)), 0), [items]);
 
         return (
             <Modal show={true} maxWidth="max-w-5xl">
@@ -13609,7 +13955,7 @@
                     <tbody className="divide-y divide-slate-700">
                         {items.map((item, index) => {
                             const product = productMap.get(item.productId);
-                            const physicalStock = product?.stockByShop?.[fromShopId] || 0;
+                            const physicalStock = Number(product?.stockByShop?.[fromShopId]) || 0;
                             const committedForOtherTransfers = committedByOtherTransfers[item.productId] || 0;
                             const availableStock = physicalStock - committedForOtherTransfers;
                             const reqQty = item.requestedQty ?? transferData.items[index]?.requestedQty ?? transferData.items[index]?.quantity ?? 0;
@@ -13625,7 +13971,8 @@
                                     <td className="px-2 py-2 text-sm text-center text-slate-400">{reqQty}</td>
                                     <td className="px-2 py-2 text-sm text-center">
                                         <input 
-                                            type="number" 
+                                            type="number"
+                                            min="0"
                                             value={item.receivedQty ?? item.quantity} 
                                             onChange={(e) => handleQtyChange(index, e.target.value)} 
                                             className="w-24 bg-slate-700 text-slate-100 px-2 py-1 border border-slate-600 rounded-md text-center"
@@ -13637,7 +13984,8 @@
                     </table>
                     </div>
 
-                    {/* Hidden printable layout */}
+                    {/* Lazy-mounted hidden printable layout (only mounted during PDF capture) */}
+                    {isPrintingPdf && (
                     <div style={{ position: 'absolute', left: '-9999px', top: 'auto' }}>
                         <div ref={previewRef} className="po-preview-capture">
                             <div className="text-center mb-4">
@@ -13664,7 +14012,7 @@
                                 <tbody>
                                     {items.map((item, index) => {
                                         const reqQty = item.requestedQty ?? transferData.items[index]?.requestedQty ?? transferData.items[index]?.quantity ?? 0;
-                                        const recQty = Number(item.receivedQty ?? item.quantity) || 0;
+                                        const recQty = Math.max(0, Number(item.receivedQty ?? item.quantity) || 0);
                                         return (
                                         <tr key={index}>
                                             <td className="border border-slate-300 p-1">{index + 1}</td>
@@ -13688,6 +14036,7 @@
                             </div>
                         </div>
                     </div>
+                    )}
                 </ModalBody>
                 <ModalFooter>
                     <button onClick={onClose} type="button" className="bg-slate-600 text-slate-100 font-bold py-2 px-6 rounded-lg hover:bg-slate-500">Cancel</button>
@@ -13710,16 +14059,28 @@
         );
     };
 
+    // --- Transfer View Modal (Phase IT-5: O(1) Lookups & Lazy Print DOM) ---
     const TransferViewModal = ({ transferData, onClose }) => {
         const { shops, products } = useData();
         const previewRef = useRef(null);
         const [loading, setLoading] = useState(false);
+        const [isPrintingPdf, setIsPrintingPdf] = useState(false);
         const [modalInfo, setModalInfo] = useState({ show: false, title: '', message: '', isError: false });
 
-        const fromShop = shops.find(s => s.id === transferData.fromShopId)?.name || '';
-        const toShop = shops.find(s => s.id === transferData.toShopId)?.name || '';
+        const productMap = useMemo(() => {
+            if (!products || products.length === 0) return new Map();
+            return new Map(products.map(p => [p.id, p]));
+        }, [products]);
+
+        const shopMap = useMemo(() => {
+            if (!shops || shops.length === 0) return new Map();
+            return new Map(shops.map(s => [s.id, s]));
+        }, [shops]);
+
+        const fromShop = shopMap.get(transferData.fromShopId)?.name || '';
+        const toShop = shopMap.get(transferData.toShopId)?.name || '';
         const transferDate = formatDateDDMMYYYY(transferData.transferDate);
-        const totalAmount = useMemo(() => transferData.items.reduce((sum, item) => sum + ((item.quantity || 0) * (item.cost || 0)), 0), [transferData.items]);
+        const totalAmount = useMemo(() => (transferData.items || []).reduce((sum, item) => sum + ((item.quantity || 0) * (item.cost || 0)), 0), [transferData.items]);
 
         const handleExportToExcel = async () => {
             if (loading) return;
@@ -13746,9 +14107,9 @@
                 const tableHeader = ['No', 'Product Code', 'Barcode', 'Name', 'Selling Price (៛)', 'Received QTY', 'Cost (៛)', 'Sub-Total (៛)', 'Note'];
                 ws_data.push(tableHeader.map(h => ({v: h, s: headerStyle})));
 
-                transferData.items.forEach((item, index) => {
+                (transferData.items || []).forEach((item, index) => {
                     const subTotal = (item.quantity || 0) * (item.cost || 0);
-                    const product = products.find(p => p.id === item.productId);
+                    const product = productMap.get(item.productId);
                     const sellingPrice = product ? product.price : (item.price || 0);
 
                     ws_data.push([
@@ -13773,10 +14134,12 @@
         };
 
         const handlePrintPdf = () => {
+            if (loading) return;
             setLoading(true);
+            setIsPrintingPdf(true);
             setTimeout(() => {
                 const input = previewRef.current;
-                if (!input) { setLoading(false); return; }
+                if (!input) { setLoading(false); setIsPrintingPdf(false); return; }
                 const originalColor = input.style.color;
                 input.style.color = 'black';
                 window.SolarisBackgroundLibs.ensureMany(['html2canvas', 'jspdf'])
@@ -13863,6 +14226,7 @@
                     }).finally(() => {
                         if (input) input.style.color = originalColor;
                         setLoading(false);
+                        setIsPrintingPdf(false);
                     });
             }, 150);
         };
@@ -13886,8 +14250,8 @@
                             </tr>
                         </thead>
                         <tbody className="divide-y divide-slate-700">
-                            {transferData.items.map((item, index) => {
-                                const product = products.find(p => p.id === item.productId);
+                            {(transferData.items || []).map((item, index) => {
+                                const product = productMap.get(item.productId);
                                 const sellingPrice = product ? product.price : (item.price || 0);
 
                                 return (
@@ -13910,7 +14274,8 @@
                         </tfoot>
                     </table>
                     </div>
-                     {/* Hidden printable layout */}
+                    {/* Lazy-mounted hidden printable layout (only mounted during PDF capture) */}
+                    {isPrintingPdf && (
                     <div style={{ position: 'absolute', left: '-9999px', top: 'auto' }}>
                         <div ref={previewRef} className="po-preview-capture">
                             <div className="text-center mb-4"><h1 className="text-xl font-bold text-blue-800">Internal Transfer Report</h1></div>
@@ -13934,8 +14299,8 @@
                                     </tr>
                                 </thead>
                                 <tbody>
-                                    {transferData.items.map((item, index) => {
-                                        const product = products.find(p => p.id === item.productId);
+                                    {(transferData.items || []).map((item, index) => {
+                                        const product = productMap.get(item.productId);
                                         const sellingPrice = product ? product.price : (item.price || 0);
                                         
                                         return (
@@ -13960,6 +14325,7 @@
                             </div>
                         </div>
                     </div>
+                    )}
                 </ModalBody>
                 <ModalFooter>
                     <button onClick={onClose} type="button" className="bg-slate-600 text-slate-100 font-bold py-2 px-6 rounded-lg hover:bg-slate-500">Close</button>
@@ -13967,7 +14333,7 @@
                         {loading ? <div className="loader"></div> : <i className="fas fa-file-pdf"></i>}
                         {loading ? 'Generating...' : 'Print as PDF'}
                     </button>
-                    <button onClick={handleExportToExcel} type="button" className="bg-indigo-600 text-white font-bold py-2 px-6 rounded-lg hover:bg-indigo-700 flex items-center gap-2">
+                    <button onClick={handleExportToExcel} disabled={loading} type="button" className="bg-indigo-600 text-white font-bold py-2 px-6 rounded-lg hover:bg-indigo-700 flex items-center gap-2 disabled:opacity-50">
                         <i className="fas fa-file-excel"></i> Export to Excel
                     </button>
                 </ModalFooter>
