@@ -1,7 +1,6 @@
 <!DOCTYPE html>
 <!-- ============================================================================
      !!! STRICT CODEBASE DECLARATION FOR ALL ENGINEERS AND AI AGENTS !!!
-     
      1. ELIMINATE REDUNDANCY: Actively identify and remove any duplicated or 
         redundant code blocks, states, styles, and logic. Do not leave dead code.
      2. CONTINUOUS CLEANUP: Always check and run a code cleaner (or perform a 
@@ -15617,21 +15616,27 @@
             return shiftsData.filter(s => String(s.shiftName || '').trim().toUpperCase() === shiftNameFilter);
         }, [shiftsData, shiftNameFilter]);
 
-        // Phase 3: Tab-Gated Memoized Cash Drop Report Selector (Eliminates inline JSX .filter().reduce() per render)
+        // Phase CDR-2: Tab-Gated Memoized Cash Drop Report Selector (Per-Shift + Subtotaled Per Shop & Date)
         const cashDropReportData = useMemo(() => {
             if (activeTab !== 'cash-drop') {
-                return { closedShifts: [], shopSummaries: [] };
+                return { closedShifts: [], shopSummaries: [], summaryTransactions: [] };
             }
             const closedShifts = [];
             const summaryByShop = {};
+            const summaryByShopDate = {};
 
             for (let i = 0; i < filteredShiftsData.length; i++) {
                 const s = filteredShiftsData[i];
                 if (!s || s.status !== 'closed') continue;
+                const shopId = s.shopId || 'unknown';
                 const shopName = shopMap.get(s.shopId)?.name || 'Unknown';
                 const rate = Number(s.closeExchangeRate) || Number(s.exchangeRate) || 4000;
-                const calcNetSale = (Number(s.closeInputCashKHR) || 0) + (Number(s.closeInputBankKHR) || 0) +
-                    ((Number(s.closeInputCashUSD) || 0) + (Number(s.closeInputBankUSD) || 0)) * rate;
+                const cashKHR = Number(s.closeInputCashKHR) || 0;
+                const cashUSD = Number(s.closeInputCashUSD) || 0;
+                const bankKHR = Number(s.closeInputBankKHR) || 0;
+                const bankUSD = Number(s.closeInputBankUSD) || 0;
+                const calcNetSale = cashKHR + bankKHR + (cashUSD + bankUSD) * rate;
+                const systemNet = Number(s.statsNet ?? s.totalSales) || 0;
                 const saleMarginVal = resolveShiftSaleMargin(s);
 
                 closedShifts.push({
@@ -15641,17 +15646,101 @@
                     saleMarginVal
                 });
 
-                const shopKey = s.shopId || 'unknown';
-                if (!summaryByShop[shopKey]) {
-                    summaryByShop[shopKey] = { shopName, totalNetSale: 0, shiftCount: 0 };
+                if (!summaryByShop[shopId]) {
+                    summaryByShop[shopId] = { shopName, totalNetSale: 0, shiftCount: 0 };
                 }
-                summaryByShop[shopKey].totalNetSale += calcNetSale;
-                summaryByShop[shopKey].shiftCount += 1;
+                summaryByShop[shopId].totalNetSale += calcNetSale;
+                summaryByShop[shopId].shiftCount += 1;
+
+                // Subtotal closed shifts into a single transaction per (Shop, Local Date)
+                const rawClosedTs = s.endTime || s.startTime || s.createdAt;
+                const closedDateObj = safeToDate(rawClosedTs);
+                const closedMs = closedDateObj ? closedDateObj.getTime() : 0;
+                const dateKey = closedDateObj ? closedDateObj.toLocaleDateString('en-CA') : 'unknown-date';
+                const groupKey = `${shopId}__${dateKey}`;
+
+                if (!summaryByShopDate[groupKey]) {
+                    summaryByShopDate[groupKey] = {
+                        key: groupKey,
+                        shopId,
+                        shopName,
+                        dateKey,
+                        lastClosedTs: rawClosedTs,
+                        lastClosedMs: closedMs,
+                        staffSet: new Set(),
+                        shiftCount: 0,
+                        calcNetSale: 0,
+                        cashKHR: 0,
+                        cashUSD: 0,
+                        bankKHR: 0,
+                        bankUSD: 0,
+                        systemNet: 0,
+                        totalMarginNet: 0,
+                        totalMarginCost: 0,
+                        marginSamples: []
+                    };
+                }
+
+                const grp = summaryByShopDate[groupKey];
+                if (closedMs >= grp.lastClosedMs) {
+                    grp.lastClosedMs = closedMs;
+                    grp.lastClosedTs = rawClosedTs;
+                }
+                const staffName = String(s.closedBy || s.cashierName || '').trim();
+                if (staffName) grp.staffSet.add(staffName);
+
+                grp.shiftCount += 1;
+                grp.calcNetSale += calcNetSale;
+                grp.cashKHR += cashKHR;
+                grp.cashUSD += cashUSD;
+                grp.bankKHR += bankKHR;
+                grp.bankUSD += bankUSD;
+                grp.systemNet += systemNet;
+
+                if (saleMarginVal !== null) {
+                    grp.marginSamples.push(saleMarginVal);
+                    if (systemNet > 0) {
+                        const shiftCost = (typeof s.statsCost === 'number' && !isNaN(s.statsCost))
+                            ? s.statsCost
+                            : systemNet * (1 - (saleMarginVal / 100));
+                        grp.totalMarginNet += systemNet;
+                        grp.totalMarginCost += shiftCost;
+                    }
+                }
             }
+
+            const summaryTransactions = Object.values(summaryByShopDate)
+                .map(grp => {
+                    let weightedMargin = null;
+                    if (grp.totalMarginNet > 0) {
+                        weightedMargin = ((grp.totalMarginNet - grp.totalMarginCost) / grp.totalMarginNet) * 100;
+                    } else if (grp.marginSamples.length > 0) {
+                        weightedMargin = grp.marginSamples.reduce((sum, m) => sum + m, 0) / grp.marginSamples.length;
+                    }
+                    return {
+                        key: grp.key,
+                        shopId: grp.shopId,
+                        shopName: grp.shopName,
+                        dateKey: grp.dateKey,
+                        lastClosedTs: grp.lastClosedTs,
+                        lastClosedMs: grp.lastClosedMs,
+                        staffNames: Array.from(grp.staffSet).join(', ') || '-',
+                        shiftCount: grp.shiftCount,
+                        calcNetSale: grp.calcNetSale,
+                        saleMarginVal: weightedMargin,
+                        cashKHR: grp.cashKHR,
+                        cashUSD: grp.cashUSD,
+                        bankKHR: grp.bankKHR,
+                        bankUSD: grp.bankUSD,
+                        systemNet: grp.systemNet
+                    };
+                })
+                .sort((a, b) => b.lastClosedMs - a.lastClosedMs);
 
             return {
                 closedShifts,
-                shopSummaries: Object.values(summaryByShop)
+                shopSummaries: Object.values(summaryByShop),
+                summaryTransactions
             };
         }, [activeTab, filteredShiftsData, shopMap]);
 
@@ -16990,34 +17079,42 @@
                     const shop = shopMap.get(s.shopId)?.name || 'Unknown';
                     const saleMarginVal = resolveShiftSaleMargin(s);
                     return {
-                        'Shop': shop,
-                        'Shift': s.shiftName || '-',
                         'Start Time': safeFormatDateTime(s.startTime || s.createdAt, ''),
                         'End Time': safeFormatDateTime(s.endTime, ''),
+                        'Shop': shop,
+                        'Shift': s.shiftName || '-',
                         'Cashier': s.cashierName,
+                        'Status': s.status,
                         'Tx Count': s.transactionCount,
                         'Start Cash': s.startCash,
                         'Total Sales': s.totalSales,
                         'Sale Margin (%)': saleMarginVal !== null ? Number(saleMarginVal.toFixed(2)) : '',
+                        'Expected Cash': s.expectedCash || '',
                         'Actual Cash': s.actualCash,
-                        'Variance': s.difference,
-                        'Status': s.status
+                        'Variance': s.difference
                     };
                 });
                 ws = XLSX.utils.json_to_sheet(data);
             }
             else if (activeTab === 'cash-drop') {
-                const data = filteredShiftsData.filter(s => s.status === 'closed').map(s => {
-                    const shop = shopMap.get(s.shopId)?.name || 'Unknown';
-                    const rate = Number(s.closeExchangeRate) || Number(s.exchangeRate) || 4000;
-                    const calcNetSale = (Number(s.closeInputCashKHR) || 0) + (Number(s.closeInputBankKHR) || 0) + 
-                                        ((Number(s.closeInputCashUSD) || 0) + (Number(s.closeInputBankUSD) || 0)) * rate;
-                    const saleMarginVal = resolveShiftSaleMargin(s);
-                    return {
+                const data = cashDropSubTab === 'summary'
+                    ? cashDropReportData.summaryTransactions.map(row => ({
+                        'Date & Time': safeFormatDateTime(row.lastClosedTs, ''),
+                        'Shop Name': row.shopName,
+                        'Staff Name': row.staffNames,
+                        'NetSale (Drop)': row.calcNetSale,
+                        'Sale Margin (%)': row.saleMarginVal !== null ? Number(row.saleMarginVal.toFixed(2)) : 0,
+                        'Cash (KHR)': row.cashKHR || 0,
+                        'Cash (USD)': row.cashUSD || 0,
+                        'Bank (KHR)': row.bankKHR || 0,
+                        'Bank (USD)': row.bankUSD || 0,
+                        'System Net Sale (KHR)': row.systemNet || 0
+                    }))
+                    : cashDropReportData.closedShifts.map(({ shift: s, shopName, calcNetSale, saleMarginVal }) => ({
                         'Date & Time': safeFormatDateTime(s.endTime || s.startTime, ''),
-                        'Shop Name': shop,
+                        'Shop Name': shopName,
                         'Shift Name': s.shiftName || '-',
-                        'Staff Name': s.closedBy || s.cashierName,
+                        'Staff Name': s.closedBy || s.cashierName || '-',
                         'NetSale (Drop)': calcNetSale,
                         'Sale Margin (%)': saleMarginVal !== null ? Number(saleMarginVal.toFixed(2)) : 0,
                         'Cash (KHR)': s.closeInputCashKHR || 0,
@@ -17025,8 +17122,7 @@
                         'Bank (KHR)': s.closeInputBankKHR || 0,
                         'Bank (USD)': s.closeInputBankUSD || 0,
                         'System Net Sale (KHR)': s.statsNet || s.totalSales || 0
-                    };
-                });
+                    }));
                 ws = XLSX.utils.json_to_sheet(data);
             }
             else if (activeTab === 'bank-state') {
@@ -17829,7 +17925,7 @@
                                         <option value="products">📦 Sale By Product</option>
                                         <option value="cashier">👤 Sale By Cashier</option>
                                                     <option value="shifts">⏰ Shift Report</option>
-                                        <option value="cash-drop">💰 Cash Drop Close Report</option>
+                                        <option value="cash-drop">💰 CDR</option>
                                         <option value="bank-state">🏦 Bank Statement (TG Feed)</option>
                                         <option value="cleared-carts">🗑️ Cleared Carts Log</option>
                                     </select>
@@ -19504,9 +19600,9 @@
                                     </Card>
                                 ) : cashDropSubTab === 'summary' ? (
                                     <div className="space-y-4">
-                                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                                        <div className="grid grid-cols-2 gap-3 sm:gap-4">
                                             {cashDropReportData.shopSummaries.map((summary, idx) => (
-                                                <Card key={idx} className="p-6 flex flex-col justify-center border-emerald-500/30 bg-gradient-to-br from-slate-800 to-emerald-950/20 relative overflow-hidden">
+                                                <Card key={idx} className="p-4 sm:p-6 flex flex-col justify-center border-emerald-500/30 bg-gradient-to-br from-slate-800 to-emerald-950/20 relative overflow-hidden">
                                                     <div className="absolute -right-4 -bottom-4 opacity-10">
                                                         <i className="fas fa-coins text-8xl text-emerald-500"></i>
                                                     </div>
@@ -19521,9 +19617,8 @@
                                                 <table className="min-w-full divide-y divide-slate-700">
                                                     <thead className="bg-slate-900/50">
                                                         <tr>
-                                                            <th className="px-4 py-3 text-left text-xs font-semibold text-slate-400 uppercase">Date</th>
+                                                            <th className="px-4 py-3 text-left text-xs font-semibold text-slate-400 uppercase">Date &amp; Time</th>
                                                             <th className="px-4 py-3 text-left text-xs font-semibold text-slate-400 uppercase">Shop</th>
-                                                            <th className="px-4 py-3 text-left text-xs font-semibold text-slate-400 uppercase">Shift</th>
                                                             <th className="px-4 py-3 text-left text-xs font-semibold text-slate-400 uppercase">Staff</th>
                                                             <th className="px-4 py-3 text-right text-xs font-semibold text-slate-400 uppercase bg-emerald-950/30 text-emerald-400 border-l border-r border-emerald-500/20">NetSale</th>
                                                             <th className="px-4 py-3 text-right text-xs font-semibold text-cyan-400 uppercase">Sale Margin</th>
@@ -19535,21 +19630,20 @@
                                                         </tr>
                                                     </thead>
                                                     <tbody className="divide-y divide-slate-700">
-                                                        {cashDropReportData.closedShifts.map(({ shift: s, shopName, calcNetSale, saleMarginVal }) => (
-                                                            <tr key={s.id} className="hover:bg-slate-700/50">
-                                                                <td className="px-4 py-3 text-sm text-slate-300 font-mono whitespace-nowrap">{safeFormatDateTime(s.endTime || s.startTime, '-')}</td>
-                                                                <td className="px-4 py-3 text-sm text-slate-200">{shopName}</td>
-                                                                <td className="px-4 py-3 text-sm text-blue-400 font-bold">{s.shiftName || '-'}</td>
-                                                                <td className="px-4 py-3 text-sm text-slate-300">{s.closedBy || s.cashierName || '-'}</td>
-                                                                <td className="px-4 py-3 text-sm text-right font-mono font-black text-emerald-400 bg-emerald-950/10 border-l border-r border-emerald-500/10 shadow-inner">៛{khrFormatter.format(calcNetSale)}</td>
-                                                                <td className={`px-4 py-3 text-sm text-right font-mono font-bold whitespace-nowrap ${saleMarginVal !== null && saleMarginVal < 0 ? 'text-rose-400' : 'text-cyan-400'}`}>
-                                                                    {saleMarginVal !== null ? `${saleMarginVal.toFixed(2)}%` : '-'}
+                                                        {cashDropReportData.summaryTransactions.map(row => (
+                                                            <tr key={row.key} className="hover:bg-slate-700/50">
+                                                                <td className="px-4 py-3 text-sm text-slate-300 font-mono whitespace-nowrap">{safeFormatDateTime(row.lastClosedTs, '-')}</td>
+                                                                <td className="px-4 py-3 text-sm text-slate-200">{row.shopName}</td>
+                                                                <td className="px-4 py-3 text-sm text-slate-300">{row.staffNames}</td>
+                                                                <td className="px-4 py-3 text-sm text-right font-mono font-black text-emerald-400 bg-emerald-950/10 border-l border-r border-emerald-500/10 shadow-inner">៛{khrFormatter.format(row.calcNetSale)}</td>
+                                                                <td className={`px-4 py-3 text-sm text-right font-mono font-bold whitespace-nowrap ${row.saleMarginVal !== null && row.saleMarginVal < 0 ? 'text-rose-400' : 'text-cyan-400'}`}>
+                                                                    {row.saleMarginVal !== null ? `${row.saleMarginVal.toFixed(2)}%` : '-'}
                                                                 </td>
-                                                                <td className="px-4 py-3 text-sm text-right font-mono font-bold text-green-400">៛{khrFormatter.format(s.closeInputCashKHR || 0)}</td>
-                                                                <td className="px-4 py-3 text-sm text-right font-mono font-bold text-green-400">{usdFormatter.format(s.closeInputCashUSD || 0)}</td>
-                                                                <td className="px-4 py-3 text-sm text-right font-mono font-bold text-sky-400">៛{khrFormatter.format(s.closeInputBankKHR || 0)}</td>
-                                                                <td className="px-4 py-3 text-sm text-right font-mono font-bold text-sky-400">{usdFormatter.format(s.closeInputBankUSD || 0)}</td>
-                                                                <td className="px-4 py-3 text-sm text-right font-mono font-bold text-slate-400">៛{khrFormatter.format(s.statsNet || s.totalSales || 0)}</td>
+                                                                <td className="px-4 py-3 text-sm text-right font-mono font-bold text-green-400">៛{khrFormatter.format(row.cashKHR || 0)}</td>
+                                                                <td className="px-4 py-3 text-sm text-right font-mono font-bold text-green-400">{usdFormatter.format(row.cashUSD || 0)}</td>
+                                                                <td className="px-4 py-3 text-sm text-right font-mono font-bold text-sky-400">៛{khrFormatter.format(row.bankKHR || 0)}</td>
+                                                                <td className="px-4 py-3 text-sm text-right font-mono font-bold text-sky-400">{usdFormatter.format(row.bankUSD || 0)}</td>
+                                                                <td className="px-4 py-3 text-sm text-right font-mono font-bold text-slate-400">៛{khrFormatter.format(row.systemNet || 0)}</td>
                                                             </tr>
                                                         ))}
                                                     </tbody>
@@ -19558,7 +19652,7 @@
                                         </TableCard>
                                     </div>
                                 ) : (
-                                    <TableCard title={`Cash Drop Detailed List${shiftNameFilter !== 'ALL' ? ` (${shiftNameFilter} Shift)` : ''}`}>
+                                    <TableCard title={`CDR Detailed List${shiftNameFilter !== 'ALL' ? ` (${shiftNameFilter} Shift)` : ''}`}>
                                         <div className="overflow-x-auto">
                                             <table className="min-w-full divide-y divide-slate-700">
                                                 <thead className="bg-slate-900/50">
@@ -20432,20 +20526,20 @@
                         <table className="min-w-full divide-y divide-slate-700">
                             <thead className="bg-slate-900/50">
                                 <tr>
-                                    <th className="px-4 py-3 text-left text-xs font-semibold text-slate-400 uppercase">Shop</th>
-                                    <th className="px-4 py-3 text-center text-xs font-semibold text-slate-400 uppercase">Shift</th>
-                                    <th className="px-4 py-3 text-left text-xs font-semibold text-slate-400 uppercase">Start Time</th>
-                                    <th className="px-4 py-3 text-left text-xs font-semibold text-slate-400 uppercase">End Time</th>
-                                    <th className="px-4 py-3 text-left text-xs font-semibold text-slate-400 uppercase">Cashier</th>
-                                    <th className="px-4 py-3 text-center text-xs font-semibold text-slate-400 uppercase">Tx Count</th>
-                                    <th className="px-4 py-3 text-right text-xs font-semibold text-slate-400 uppercase">Start Cash</th>
-                                    <th className="px-4 py-3 text-right text-xs font-semibold text-slate-400 uppercase">Total Sales</th>
-                                    <th className="px-4 py-3 text-right text-xs font-semibold text-cyan-400 uppercase">Sale Margin</th>
-                                    <th className="px-4 py-3 text-right text-xs font-semibold text-slate-400 uppercase">Expected Cash</th>
-                                    <th className="px-4 py-3 text-right text-xs font-semibold text-slate-400 uppercase">Actual Cash</th>
-                                    <th className="px-4 py-3 text-right text-xs font-semibold text-slate-400 uppercase">Variance</th>
-                                    <th className="px-4 py-3 text-center text-xs font-semibold text-slate-400 uppercase">Status</th>
-                                    {canEdit && <th className="px-4 py-3 text-center text-xs font-semibold text-slate-400 uppercase">Actions</th>}
+                                    <th className="px-4 py-3 text-left text-xs font-semibold text-slate-400 uppercase whitespace-nowrap">Start Time</th>
+                                    <th className="px-4 py-3 text-left text-xs font-semibold text-slate-400 uppercase whitespace-nowrap">End Time</th>
+                                    <th className="px-4 py-3 text-left text-xs font-semibold text-slate-400 uppercase whitespace-nowrap">Shop</th>
+                                    <th className="px-4 py-3 text-center text-xs font-semibold text-slate-400 uppercase whitespace-nowrap">Shift</th>
+                                    <th className="px-4 py-3 text-left text-xs font-semibold text-slate-400 uppercase whitespace-nowrap">Cashier</th>
+                                    <th className="px-4 py-3 text-center text-xs font-semibold text-slate-400 uppercase whitespace-nowrap">Status</th>
+                                    <th className="px-4 py-3 text-center text-xs font-semibold text-slate-400 uppercase whitespace-nowrap">Tx Count</th>
+                                    <th className="px-4 py-3 text-right text-xs font-semibold text-slate-400 uppercase whitespace-nowrap">Start Cash</th>
+                                    <th className="px-4 py-3 text-right text-xs font-semibold text-slate-400 uppercase whitespace-nowrap">Total Sales</th>
+                                    <th className="px-4 py-3 text-right text-xs font-semibold text-cyan-400 uppercase whitespace-nowrap">Sale Margin</th>
+                                    <th className="px-4 py-3 text-right text-xs font-semibold text-slate-400 uppercase whitespace-nowrap">Expected Cash</th>
+                                    <th className="px-4 py-3 text-right text-xs font-semibold text-slate-400 uppercase whitespace-nowrap">Actual Cash</th>
+                                    <th className="px-4 py-3 text-right text-xs font-semibold text-slate-400 uppercase whitespace-nowrap">Variance</th>
+                                    {canEdit && <th className="px-4 py-3 text-center text-xs font-semibold text-slate-400 uppercase whitespace-nowrap">Actions</th>}
                                 </tr>
                             </thead>
                             <tbody className="divide-y divide-slate-700">
@@ -20457,15 +20551,20 @@
                                     
                                     return (
                                     <tr key={shift.id} className="hover:bg-slate-700/50">
-                                        <td className="px-4 py-3 text-sm text-slate-200">{shopName}</td>
-                                        <td className="px-4 py-3 text-sm text-center">
+                                        <td className="px-4 py-3 text-sm text-slate-300 font-mono whitespace-nowrap">{safeFormatDateTime(shift.startTime || shift.createdAt, '-')}</td>
+                                        <td className="px-4 py-3 text-sm text-slate-400 font-mono whitespace-nowrap">{safeFormatDateTime(shift.endTime, '-')}</td>
+                                        <td className="px-4 py-3 text-sm text-slate-200 whitespace-nowrap">{shopName}</td>
+                                        <td className="px-4 py-3 text-sm text-center whitespace-nowrap">
                                             <span className="px-2 py-0.5 rounded bg-blue-500/15 text-blue-300 border border-blue-500/30 text-xs font-bold">
                                                 {shift.shiftName || '-'}
                                             </span>
                                         </td>
-                                        <td className="px-4 py-3 text-sm text-slate-300">{safeFormatDateTime(shift.startTime || shift.createdAt, '-')}</td>
-                                        <td className="px-4 py-3 text-sm text-slate-400">{safeFormatDateTime(shift.endTime, '-')}</td>
-                                        <td className="px-4 py-3 text-sm text-slate-300">{shift.cashierName}</td>
+                                        <td className="px-4 py-3 text-sm text-slate-300 whitespace-nowrap">{shift.cashierName}</td>
+                                        <td className="px-4 py-3 text-sm text-center whitespace-nowrap">
+                                            <span className={`px-2 py-1 text-xs rounded-full ${shift.status === 'open' ? 'bg-green-500/20 text-green-400' : 'bg-slate-600/20 text-slate-400'}`}>
+                                                {(shift.status || '').toUpperCase()}
+                                            </span>
+                                        </td>
                                         <td className="px-4 py-3 text-sm text-slate-400 text-center">{shift.transactionCount || 0}</td>
                                         <td className="px-4 py-3 text-sm text-slate-300 text-right">{new Intl.NumberFormat('en-US').format(shift.startCash)}</td>
                                         <td className="px-4 py-3 text-sm text-emerald-400 text-right font-bold">{new Intl.NumberFormat('en-US').format(shift.totalSales || 0)}</td>
@@ -20475,11 +20574,6 @@
                                         <td className="px-4 py-3 text-sm text-slate-400 text-right">{shift.expectedCash ? new Intl.NumberFormat('en-US').format(shift.expectedCash) : '-'}</td>
                                         <td className="px-4 py-3 text-sm text-slate-300 text-right font-bold">{shift.actualCash ? new Intl.NumberFormat('en-US').format(shift.actualCash) : '-'}</td>
                                         <td className={`px-4 py-3 text-sm text-right font-bold ${diffColor}`}>{shift.difference ? new Intl.NumberFormat('en-US').format(shift.difference) : '-'}</td>
-                                        <td className="px-4 py-3 text-sm text-center">
-                                            <span className={`px-2 py-1 text-xs rounded-full ${shift.status === 'open' ? 'bg-green-500/20 text-green-400' : 'bg-slate-600/20 text-slate-400'}`}>
-                                                {shift.status.toUpperCase()}
-                                            </span>
-                                        </td>
                                         {canEdit && (
                                             <td className="px-4 py-3 text-center space-x-3 whitespace-nowrap">
                                                 <button onClick={() => setEditData({ ...shift })} className="text-blue-400 hover:text-blue-300" title="Edit Shift"><i className="fas fa-edit"></i></button>
