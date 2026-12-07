@@ -11606,8 +11606,11 @@
     };
 
     // --- Transfer Report Table Component ---
-    const TransferReport = ({ title, transfers = [], loading, onEdit, onViewReq, onDelete, showFilters = false, filters = {}, onFilterChange = {} }) => {
+    // Phase IT-2: Memoized with O(1) shopMap lookups instead of repeated shops.find() scans
+    const TransferReport = memo(({ title, transfers = [], loading, onEdit, onViewReq, onDelete, showFilters = false, filters = {}, onFilterChange = {} }) => {
         const { shops } = useData();
+        const shopMap = useMemo(() => new Map((shops || []).map(s => [s.id, s])), [shops]);
+
         return (
             <div className="space-y-4">
                 {showFilters && (
@@ -11669,8 +11672,8 @@
                                     <tr key={t.id} className="hover:bg-slate-700/50">
                                         <td className="px-4 py-3 text-sm font-mono font-bold text-slate-200">{t.transferNo}</td>
                                         <td className="px-4 py-3 text-sm text-slate-400">{formatDateDDMMYYYY(t.transferDate || t.createdAt)}</td>
-                                        <td className="px-4 py-3 text-sm text-slate-300">{t.fromShopName || shops.find(s => s.id === t.fromShopId)?.name || '-'}</td>
-                                        <td className="px-4 py-3 text-sm text-slate-300">{t.toShopName || shops.find(s => s.id === t.toShopId)?.name || '-'}</td>
+                                        <td className="px-4 py-3 text-sm text-slate-300">{t.fromShopName || shopMap.get(t.fromShopId)?.name || '-'}</td>
+                                        <td className="px-4 py-3 text-sm text-slate-300">{t.toShopName || shopMap.get(t.toShopId)?.name || '-'}</td>
                                         <td className="px-4 py-3 text-sm text-right font-bold text-emerald-400">៛{khrFormatter.format(t.totalAmount || 0)}</td>
                                         <td className="px-4 py-3 text-center space-x-3">
                                             {t.status === 'draft' && onEdit && (
@@ -11693,7 +11696,7 @@
                 </TableCard>
             </div>
         );
-    };
+    });
 
     // --- Loss & Breakage Log Page ---
     const LossBreakagePage = ({ userProfile, setPage }) => {
@@ -11965,8 +11968,22 @@
             }
         };
 
-        const getTransfersByStatus = (status) => {
-            let filtered = (allTransfers || []).filter(t => t.status === status);
+        // Phase IT-1: Unfiltered active transfers for accurate committed stock calculations
+        const allActiveTransfers = useMemo(() => {
+            return (allTransfers || []).filter(t => t.status === 'active');
+        }, [allTransfers]);
+
+        // Phase IT-1: Tab-gated transfer list (0ms CPU overhead on non-transfer tabs)
+        const displayedTransfers = useMemo(() => {
+            const statusByTab = {
+                drafts: 'draft',
+                'active-transfer': 'active',
+                'transfer-report': 'done'
+            };
+            const targetStatus = statusByTab[activeTab];
+            if (!targetStatus) return [];
+
+            let filtered = (allTransfers || []).filter(t => t.status === targetStatus);
             if (userProfile?.role !== 'Admin') {
                 const assigned = userProfile?.assignedShops || [];
                 filtered = filtered.filter(t => assigned.includes(t.fromShopId) || assigned.includes(t.toShopId));
@@ -11992,9 +12009,21 @@
                 });
             }
             return filtered.sort((a, b) => (safeToDate(b.createdAt) || 0) - (safeToDate(a.createdAt) || 0));
-        };
+        }, [activeTab, allTransfers, userProfile, fromShopFilter, toShopFilter, dateFilter, searchTerm]);
 
-        const activeTransfers = getTransfersByStatus('active');
+        const transferFilters = useMemo(() => ({
+            fromShop: fromShopFilter,
+            toShop: toShopFilter,
+            dateFilter: dateFilter,
+            searchTerm: searchTerm
+        }), [fromShopFilter, toShopFilter, dateFilter, searchTerm]);
+
+        const transferFilterHandlers = useMemo(() => ({
+            setFromShop: setFromShopFilter,
+            setToShop: setToShopFilter,
+            setDateFilter: setDateFilter,
+            setSearchTerm: setSearchTerm
+        }), []);
 
         // Keep viewReqTransfer synced with real-time updates from Firestore
         const liveViewReqTransfer = useMemo(() => {
@@ -12059,7 +12088,7 @@
                 <MessageModal {...modal.data} show={modal.type === 'message'} onClose={() => setModal({ type: null })} />
                 <ConfirmationModal title={modal.title} message={modal.message} show={modal.type === 'confirmDelete'} onConfirm={() => {handleDeleteTransfer(modal.data); setModal({type: null})}} onCancel={() => setModal({ type: null })} />
                 
-                {renderModalForView(liveViewReqTransfer, setViewReqTransfer, activeTransfers)}
+                {renderModalForView(liveViewReqTransfer, setViewReqTransfer, allActiveTransfers)}
 
                 <Card className="p-2.5 md:p-4">
                     <div className="grid grid-cols-3 gap-2 md:gap-4">
@@ -12160,10 +12189,10 @@
                 {/* --- RENDER CONTENT BASED ON TAB --- */}
 
                 {/* Internal Transfer Views */}
-                {activeTab === 'drafts' && <TransferReport title="Draft Transfers" transfers={getTransfersByStatus('draft')} loading={transfersLoading} onEdit={handleEditTransfer} onViewReq={setViewReqTransfer} onDelete={openDeleteTransferModal} showFilters={true} filters={{ fromShop: fromShopFilter, toShop: toShopFilter, dateFilter: dateFilter, searchTerm: searchTerm }} onFilterChange={{ setFromShop: setFromShopFilter, setToShop: setToShopFilter, setDateFilter: setDateFilter, setSearchTerm: setSearchTerm }} />}
-                {activeTab === 'active-transfer' && <TransferReport title="Active Transfers" transfers={getTransfersByStatus('active')} loading={transfersLoading} onEdit={handleEditTransfer} onViewReq={setViewReqTransfer} onDelete={openDeleteTransferModal} showFilters={true} filters={{ fromShop: fromShopFilter, toShop: toShopFilter, dateFilter: dateFilter, searchTerm: searchTerm }} onFilterChange={{ setFromShop: setFromShopFilter, setToShop: setToShopFilter, setDateFilter: setDateFilter, setSearchTerm: setSearchTerm }} />}
-                {activeTab === 'transfer-report' && <TransferReport title="Internal Transfer Log" transfers={getTransfersByStatus('done')} loading={transfersLoading} onEdit={handleEditTransfer} onViewReq={setViewReqTransfer} onDelete={userProfile?.role === 'Admin' ? openDeleteTransferModal : null} showFilters={true} filters={{ fromShop: fromShopFilter, toShop: toShopFilter, dateFilter: dateFilter, searchTerm: searchTerm }} onFilterChange={{ setFromShop: setFromShopFilter, setToShop: setToShopFilter, setDateFilter: setDateFilter, setSearchTerm: setSearchTerm }} />}
-                {activeTab === 'internal-transfer' && <InternalTransfer transferDataToEdit={transferDataToEdit} userProfile={userProfile} setActiveTab={setActiveTab} onEdit={handleEditTransfer} onViewReq={setViewReqTransfer} activeTransfers={activeTransfers} />}
+                {activeTab === 'drafts' && <TransferReport title="Draft Transfers" transfers={displayedTransfers} loading={transfersLoading} onEdit={handleEditTransfer} onViewReq={setViewReqTransfer} onDelete={openDeleteTransferModal} showFilters={true} filters={transferFilters} onFilterChange={transferFilterHandlers} />}
+                {activeTab === 'active-transfer' && <TransferReport title="Active Transfers" transfers={displayedTransfers} loading={transfersLoading} onEdit={handleEditTransfer} onViewReq={setViewReqTransfer} onDelete={openDeleteTransferModal} showFilters={true} filters={transferFilters} onFilterChange={transferFilterHandlers} />}
+                {activeTab === 'transfer-report' && <TransferReport title="Internal Transfer Log" transfers={displayedTransfers} loading={transfersLoading} onEdit={handleEditTransfer} onViewReq={setViewReqTransfer} onDelete={userProfile?.role === 'Admin' ? openDeleteTransferModal : null} showFilters={true} filters={transferFilters} onFilterChange={transferFilterHandlers} />}
+                {activeTab === 'internal-transfer' && <InternalTransfer transferDataToEdit={transferDataToEdit} userProfile={userProfile} setActiveTab={handleTabChange} onEdit={handleEditTransfer} onViewReq={setViewReqTransfer} activeTransfers={allActiveTransfers} />}
                 
                 {/* Purchase Order Views (Moved from POCenterPage) */}
                 {activeTab === 'create-po' && <PORequestPage poDataToEdit={poDataForEdit} lossReportToEdit={lossReportForEdit} setPage={handleSetPage} userProfile={userProfile} />}
@@ -12627,6 +12656,7 @@
         const [highlightedIndex, setHighlightedIndex] = useState(-1);
         const [modalInfo, setModalInfo] = useState({ show: false, title: '', message: '', isError: false });
         const [availableStockInfo, setAvailableStockInfo] = useState(null);
+        const [isSaving, setIsSaving] = useState(false);
         
         const searchInputRef = useRef(null);
         const qtyInputRef = useRef(null);
@@ -12636,6 +12666,33 @@
         const fuse = useProductSearch();
         const debouncedSearchTerm = useDebounce(productSearch, 250);
 
+        const productMap = useMemo(() => {
+            const map = new Map();
+            (products || []).forEach(p => {
+                if (p && p.id) map.set(p.id, p);
+            });
+            return map;
+        }, [products]);
+
+        const shopMap = useMemo(() => {
+            const map = new Map();
+            (shops || []).forEach(s => {
+                if (s && s.id) map.set(s.id, s);
+            });
+            return map;
+        }, [shops]);
+
+        useEffect(() => {
+            if (!isDropdownOpen) return;
+            const handleClickOutside = (e) => {
+                if (searchContainerRef.current && !searchContainerRef.current.contains(e.target)) {
+                    setIsDropdownOpen(false);
+                }
+            };
+            document.addEventListener('mousedown', handleClickOutside);
+            return () => document.removeEventListener('mousedown', handleClickOutside);
+        }, [isDropdownOpen]);
+
         const demandedStock = useMemo(() => {
             if (!activeTransfers || activeTransfers.length === 0 || !fromShopId) {
                 return {};
@@ -12643,9 +12700,7 @@
 
             const demand = {};
             activeTransfers.forEach(transfer => {
-                // Exclude the transfer currently being edited so its own quantities aren't double-counted
                 if (transfer.id === transferId) return;
-                // Only consider transfers from the currently selected "From" shop
                 if (transfer.fromShopId === fromShopId) {
                     (transfer.items || []).forEach(item => {
                         const committedQty = Number(item.receivedQty ?? item.quantity ?? item.requestedQty) || 0;
@@ -12660,6 +12715,7 @@
             setTransferId(''); setFromShopId(''); setToShopId(''); setTransferNo('');
             setTransferDate(new Date().toLocaleDateString('en-CA'));
             setItems([]); setProductSearch(''); setSelectedProduct(null); setQuantity(1); setNote('');
+            setAvailableStockInfo(null);
         }, []);
 
         useEffect(() => {
@@ -12675,40 +12731,38 @@
 
         useEffect(() => {
             if (selectedProduct && fromShopId) {
-                const fromShop = shops.find(s => s.id === fromShopId);
+                const liveProd = productMap.get(selectedProduct.id) || selectedProduct;
+                const fromShop = shopMap.get(fromShopId);
                 if (fromShop && fromShop.manageStock !== false) {
-                    const physicalStock = selectedProduct.stockByShop?.[fromShopId] || 0;
-                    const committedStock = demandedStock[selectedProduct.id] || 0;
+                    const physicalStock = Number(liveProd.stockByShop?.[fromShopId]) || 0;
+                    const committedStock = demandedStock[liveProd.id] || 0;
                     const available = physicalStock - committedStock;
                     setAvailableStockInfo({ physical: physicalStock, committed: committedStock, available });
                 } else {
-                    setAvailableStockInfo(null); // Reset if shop doesn't manage stock
+                    setAvailableStockInfo(null);
                 }
             } else {
-                setAvailableStockInfo(null); // Reset if no product/shop selected
+                setAvailableStockInfo(null);
             }
-        }, [selectedProduct, fromShopId, shops, demandedStock]);
+        }, [selectedProduct, fromShopId, productMap, shopMap, demandedStock]);
 
         useEffect(() => {
-            // This effect handles the auto-generation of the transfer number FOR NEW TRANSFERS ONLY.
-            // If transferDataToEdit is present, it means we are editing a draft, and this effect should do nothing,
-            // allowing the existing transfer number to be preserved from the initial state setup.
             if (transferDataToEdit) {
                 return;
             }
 
-            // Logic for new transfers:
             if (toShopId) {
-                const shop = shops.find(s => s.id === toShopId);
+                const shop = shopMap.get(toShopId);
                 if (shop) {
                     const now = new Date();
-                    setTransferNo(`${shop.name.replace(/\s+/g, '')}-${now.toISOString().slice(0, 10).replace(/-/g, '')}-${now.getHours()}${now.getMinutes()}`);
+                    const pad2 = (n) => String(n).padStart(2, '0');
+                    const timePart = `${pad2(now.getHours())}${pad2(now.getMinutes())}${pad2(now.getSeconds())}`;
+                    setTransferNo(`${shop.name.replace(/\s+/g, '')}-${now.toISOString().slice(0, 10).replace(/-/g, '')}-${timePart}`);
                 }
             } else {
-                // If it's a new transfer and no 'To Shop' is selected, the number should be blank.
                 setTransferNo('');
             }
-        }, [toShopId, shops, transferDataToEdit]);
+        }, [toShopId, shopMap, transferDataToEdit]);
 
         useEffect(() => {
             if (fuse && debouncedSearchTerm.length > 1 && !selectedProduct) {
@@ -12722,14 +12776,22 @@
             }
         }, [debouncedSearchTerm, fuse, selectedProduct]);
 
+        const handleFromShopChange = (nextFromId) => {
+            setFromShopId(nextFromId);
+            if (nextFromId && nextFromId === toShopId) {
+                setToShopId('');
+            }
+        };
+
         const handleProductSearchChange = (e) => {
             setProductSearch(e.target.value);
             setSelectedProduct(null);
         };
 
         const selectProduct = (product) => {
-            setSelectedProduct(product);
-            setProductSearch(product.name);
+            const liveProduct = productMap.get(product.id) || product;
+            setSelectedProduct(liveProduct);
+            setProductSearch(liveProduct.name);
             setIsDropdownOpen(false);
             setSearchResults([]);
             setTimeout(() => qtyInputRef.current?.focus(), 0);
@@ -12767,7 +12829,6 @@
                 return;
             }
 
-            // --- NEW: Check for duplicate item entry ---
             const isDuplicate = items.some(item => item.productId === selectedProduct.id);
             if (isDuplicate) {
                 setModalInfo({ 
@@ -12779,13 +12840,13 @@
                 return;
             }
 
-            const fromShop = shops.find(s => s.id === fromShopId);
-            const requestedQty = Number(quantity);
+            const liveProduct = productMap.get(selectedProduct.id) || selectedProduct;
+            const fromShop = shopMap.get(fromShopId);
+            const requestedQty = Math.max(1, Number(quantity) || 1);
 
-            // Only perform stock validation if the 'From' shop is configured to manage stock
             if (fromShop && fromShop.manageStock !== false) {
-                const physicalStock = selectedProduct?.stockByShop?.[fromShopId] || 0;
-                const committedStock = demandedStock[selectedProduct.id] || 0;
+                const physicalStock = Number(liveProduct?.stockByShop?.[fromShopId]) || 0;
+                const committedStock = demandedStock[liveProduct.id] || 0;
                 const availableStock = physicalStock - committedStock;
 
                 if (requestedQty > availableStock) {
@@ -12800,8 +12861,8 @@
             }
             
             setItems(prev => [...prev, {
-                productId: selectedProduct.id, code: selectedProduct.code, barcode: selectedProduct.barcode || '', name: selectedProduct.name,
-                quantity: requestedQty, requestedQty: requestedQty, receivedQty: requestedQty, cost: selectedProduct.cost, note,
+                productId: liveProduct.id, code: liveProduct.code, barcode: liveProduct.barcode || '', name: liveProduct.name,
+                quantity: requestedQty, requestedQty: requestedQty, receivedQty: requestedQty, cost: Number(liveProduct.cost) || 0, note,
             }]);
             setSelectedProduct(null); setProductSearch(''); setQuantity(1); setNote('');
             searchInputRef.current?.focus();
@@ -12811,7 +12872,12 @@
 
         const handleEditItem = (index) => {
             const item = items[index];
-            setSelectedProduct({ id: item.productId, name: item.name, code: item.code, barcode: item.barcode || '', cost: item.cost });
+            const liveProduct = productMap.get(item.productId);
+            setSelectedProduct(
+                liveProduct
+                    ? { ...liveProduct, cost: item.cost ?? liveProduct.cost }
+                    : { id: item.productId, name: item.name, code: item.code, barcode: item.barcode || '', cost: item.cost, stockByShop: {} }
+            );
             setProductSearch(item.name);
             setQuantity(item.requestedQty ?? item.quantity);
             setNote(item.note || '');
@@ -12820,56 +12886,85 @@
         };
 
         const handleSaveTransfer = async (status) => {
+            if (isSaving) return;
             if (!fromShopId || !toShopId) {
                 setModalInfo({ show: true, title: 'Validation Error', message: 'Please select "From" and "To" shops.', isError: true });
+                return;
+            }
+            if (fromShopId === toShopId) {
+                setModalInfo({ show: true, title: 'Validation Error', message: '"From Shop" and "To Shop" must be different.', isError: true });
                 return;
             }
             if (items.length === 0) {
                 setModalInfo({ show: true, title: 'Validation Error', message: 'Please add at least one item.', isError: true });
                 return;
             }
-            const fromShop = shops.find(s => s.id === fromShopId);
-            const toShop = shops.find(s => s.id === toShopId);
-            
-            const normalizedItems = items.map(item => {
-                const reqQty = Number(item.requestedQty ?? item.quantity) || 0;
-                const recQty = Number(item.receivedQty ?? item.quantity ?? reqQty) || 0;
-                return {
-                    productId: item.productId || '',
-                    code: item.code || '',
-                    barcode: item.barcode || '',
-                    name: item.name || '',
-                    cost: parseFloat(item.cost) || 0,
-                    note: item.note || '',
-                    requestedQty: reqQty,
-                    receivedQty: recQty,
-                    quantity: recQty
-                };
-            });
 
-            // Always recalculate total amount to ensure accuracy
-            const finalTotalAmount = normalizedItems.reduce((sum, item) => sum + ((item.cost || 0) * item.quantity), 0);
+            const fromShop = shopMap.get(fromShopId);
+            const toShop = shopMap.get(toShopId);
 
-            const transferData = {
-                transferNo,
-                fromShopId,
-                fromShopName: fromShop?.name || '',
-                toShopId,
-                toShopName: toShop?.name || '',
-                transferDate: parseLocalDateInput(transferDate, false),
-                items: normalizedItems,
-                totalAmount: finalTotalAmount,
-                status,
-                updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
-            };
+            if (fromShop && fromShop.manageStock !== false) {
+                const stockIssues = [];
+                items.forEach(item => {
+                    const liveProd = productMap.get(item.productId);
+                    const physicalStock = Number(liveProd?.stockByShop?.[fromShopId]) || 0;
+                    const committedStock = demandedStock[item.productId] || 0;
+                    const availableStock = physicalStock - committedStock;
+                    const reqQty = Number(item.requestedQty ?? item.quantity) || 0;
+                    if (reqQty > availableStock) {
+                        stockIssues.push(`• ${item.name}: Need ${reqQty}, Available ${availableStock}`);
+                    }
+                });
+                if (stockIssues.length > 0) {
+                    setModalInfo({
+                        show: true,
+                        title: 'Insufficient Stock',
+                        message: `Cannot ${status === 'active' ? 'submit' : 'save'} transfer due to stock limits:\n${stockIssues.join('\n')}`,
+                        isError: true
+                    });
+                    return;
+                }
+            }
+
+            setIsSaving(true);
             try {
+                const normalizedItems = items.map(item => {
+                    const reqQty = Number(item.requestedQty ?? item.quantity) || 0;
+                    const recQty = Number(item.receivedQty ?? item.quantity ?? reqQty) || 0;
+                    return {
+                        productId: item.productId || '',
+                        code: item.code || '',
+                        barcode: item.barcode || '',
+                        name: item.name || '',
+                        cost: parseFloat(item.cost) || 0,
+                        note: item.note || '',
+                        requestedQty: reqQty,
+                        receivedQty: recQty,
+                        quantity: recQty
+                    };
+                });
+
+                const finalTotalAmount = normalizedItems.reduce((sum, item) => sum + ((item.cost || 0) * item.quantity), 0);
+
+                const transferData = {
+                    transferNo,
+                    fromShopId,
+                    fromShopName: fromShop?.name || '',
+                    toShopId,
+                    toShopName: toShop?.name || '',
+                    transferDate: parseLocalDateInput(transferDate, false),
+                    items: normalizedItems,
+                    totalAmount: finalTotalAmount,
+                    status,
+                    updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
+                };
+
                 const isNew = !transferId;
                 if (isNew) {
                     transferData.createdBy = userProfile.name || 'Staff';
                     transferData.createdAt = firebase.firestore.FieldValue.serverTimestamp();
                 }
 
-                // Optimistically save via SolarisCollectionMutator so Transfer appears in Drafts/Active Transfers in 0ms and syncs to Firestore
                 window.SolarisCollectionMutator.upsertDoc("internalTransfers", transferId || null, transferData, isNew);
 
                 setModalInfo({ show: true, title: 'Success', message: `Transfer saved as ${status}.` });
@@ -12882,6 +12977,8 @@
             } catch (error) {
                 console.error("Error saving transfer:", error);
                 setModalInfo({ show: true, title: 'Error', message: 'Failed to save transfer.', isError: true });
+            } finally {
+                setIsSaving(false);
             }
         };
         
@@ -12892,7 +12989,6 @@
                 <MessageModal {...modalInfo} show={modalInfo.show} onClose={() => setModalInfo({ show: false })} />
                 
                 <Card className="p-3 md:p-5">
-                    {/* ... Internal Transfer Form ... */}
                     <h3 className="text-base md:text-xl font-semibold text-slate-100 mb-3 border-b border-slate-600 pb-2.5">{transferId ? 'Edit Internal Transfer' : 'New Internal Transfer'}</h3>
                     <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 md:gap-4">
                         <div>
@@ -12905,7 +13001,7 @@
                             <label className="block text-xs font-medium text-slate-300 mb-1">
                                 <i className="fas fa-store-alt text-orange-400 mr-1.5"></i>From Shop
                             </label>
-                            <select value={fromShopId} onChange={(e) => setFromShopId(e.target.value)} className="w-full bg-slate-700 text-slate-100 px-2.5 py-1.5 text-xs md:text-sm border border-slate-600 rounded-md h-[36px]">
+                            <select value={fromShopId} onChange={(e) => handleFromShopChange(e.target.value)} className="w-full bg-slate-700 text-slate-100 px-2.5 py-1.5 text-xs md:text-sm border border-slate-600 rounded-md h-[36px]">
                                 <option value="">Select From</option>
                                 {shops.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
                             </select>
@@ -12930,10 +13026,8 @@
 
                 <Card className="p-3 md:p-5">
                     <h4 className="text-sm md:text-base font-semibold text-slate-200 mb-2.5">Add Product</h4>
-                    {/* ... Rest of Internal Transfer Form Logic is preserved ... */}
                     <form onSubmit={handleAddItem} onKeyDown={handleFormKeyDown}>
                         <div className="grid grid-cols-12 gap-2 md:gap-3 items-end">
-                            {/* ... product search inputs ... */}
                             <div className="col-span-8 md:col-span-5 relative" ref={searchContainerRef}>
                                 <label className="block text-xs font-medium text-slate-300 mb-1">
                                     <i className="fas fa-search text-teal-400 mr-1.5"></i>Select Product
@@ -13010,8 +13104,8 @@
                         </thead>
                         <tbody className="divide-y divide-slate-700">
                             {items.map((item, index) => {
-                                const product = products.find(p => p.id === item.productId);
-                                const physicalStock = product?.stockByShop?.[fromShopId] || 0;
+                                const product = productMap.get(item.productId);
+                                const physicalStock = Number(product?.stockByShop?.[fromShopId]) || 0;
                                 const committedStock = demandedStock[item.productId] || 0;
                                 const availableStock = physicalStock - committedStock;
                                 
@@ -13042,9 +13136,9 @@
                     </table>
                 </TableCard>
                 <div className="mt-8 flex justify-end gap-3">
-                    <button type="button" onClick={() => setActiveTab('transfer-report')} className="bg-slate-600 text-white font-bold py-2 px-6 rounded-lg hover:bg-slate-500">Cancel</button>
-                    <button onClick={() => handleSaveTransfer('draft')} className="bg-yellow-500 text-white font-bold py-2 px-6 rounded-lg hover:bg-yellow-600">Save Draft</button>
-                    <button onClick={() => handleSaveTransfer('active')} className="bg-green-600 text-white font-bold py-2 px-6 rounded-lg hover:bg-green-700">{transferId ? 'Update' : 'Submit'}</button>
+                    <button type="button" disabled={isSaving} onClick={() => setActiveTab('transfer-report')} className="bg-slate-600 text-white font-bold py-2 px-6 rounded-lg hover:bg-slate-500 disabled:opacity-50">Cancel</button>
+                    <button type="button" disabled={isSaving} onClick={() => handleSaveTransfer('draft')} className="bg-yellow-500 text-white font-bold py-2 px-6 rounded-lg hover:bg-yellow-600 disabled:opacity-50">{isSaving ? 'Saving...' : 'Save Draft'}</button>
+                    <button type="button" disabled={isSaving} onClick={() => handleSaveTransfer('active')} className="bg-green-600 text-white font-bold py-2 px-6 rounded-lg hover:bg-green-700 disabled:opacity-50">{isSaving ? 'Saving...' : (transferId ? 'Update' : 'Submit')}</button>
                 </div>
             </div>
         );
