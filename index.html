@@ -1602,6 +1602,8 @@
                         const preservedDeviceId = !isHard ? localStorage.getItem('pos_deviceId') : null;
                         const preservedLastActive = !isHard ? localStorage.getItem('solaris_auth_last_active_ts_v1') : null;
                         const preservedAuthSession = !isHard ? sessionStorage.getItem('solaris_auth_session_active_v1') : null;
+                        const themeStorageKey = window.SolarisThemeManager?.STORAGE_KEY || 'solaris_theme_pref_v1';
+                        const preservedThemePref = !isHard ? localStorage.getItem(themeStorageKey) : null;
 
                         // Preserve Firebase Auth persistence keys in Clean mode so user stays signed in
                         const preservedFirebaseAuth = {};
@@ -1625,6 +1627,7 @@
                             if (preservedDeviceId) localStorage.setItem('pos_deviceId', preservedDeviceId);
                             if (preservedLastActive) localStorage.setItem('solaris_auth_last_active_ts_v1', preservedLastActive);
                             if (preservedAuthSession) sessionStorage.setItem('solaris_auth_session_active_v1', preservedAuthSession);
+                            if (preservedThemePref) localStorage.setItem(themeStorageKey, preservedThemePref);
                             Object.entries(preservedFirebaseAuth).forEach(([k, v]) => {
                                 try { sessionStorage.setItem(k, v); } catch (e) {}
                             });
@@ -4660,7 +4663,7 @@
     // ============================================================================
     window.SolarisCatalogDB = {
         DB_NAME: 'SolarisCatalogVault_v2',
-        DB_VERSION: 1,
+        DB_VERSION: 2,
         _dbPromise: null,
 
         open() {
@@ -4673,7 +4676,7 @@
                 const req = indexedDB.open(this.DB_NAME, this.DB_VERSION);
                 req.onupgradeneeded = (e) => {
                     const idb = e.target.result;
-                    ['products', 'vendors', 'categories', 'meta'].forEach(storeName => {
+                    ['products', 'vendors', 'categories', 'meta', 'pending_ops'].forEach(storeName => {
                         if (!idb.objectStoreNames.contains(storeName)) {
                             idb.createObjectStore(storeName, { keyPath: 'id' });
                         }
@@ -4777,6 +4780,7 @@
     // ============================================================================
     window.SolarisSmartProductEngine = {
         productsMap: new Map(),
+        pendingOpsMap: new Map(),
         listeners: new Set(),
         statusListeners: new Set(),
         unsubDelta: null,
@@ -4788,14 +4792,32 @@
         _notifyTimer: null,
         _reconnectTimer: null,
         _deltaPullInFlight: false,
+        _backfillInFlight: false,
+        _queueFlushInFlight: false,
+        _queueRetryTimer: null,
         _bc: null,
         _lifecycleBound: false,
+        _lastWakePullMs: 0,
+        _lastAutoReconcileAttemptMs: 0,
+        _autoReconcileTimer: null,
+        _reconcileStaleMs: 6 * 60 * 60 * 1000, // Auto-reconcile if >6h since last full server check
+        _autoReconcileCooldownMs: 2 * 60 * 1000, // Prevent rapid auto-reconcile loops
         syncStatus: {
             mode: 'initializing', // 'initializing' | 'cache-ready' | 'delta-live' | 'full-sync' | 'offline-cache'
             cachedCount: 0,
             deltaReadsSession: 0,
             pendingWrites: 0,
+            queuedOpsCount: 0,
+            isFlushingQueue: false,
+            lastQueueError: '',
             lastSyncMs: 0,
+            lastFullReconcileMs: 0,
+            lastServerCount: null,
+            cloudProductCount: null,
+            hasCountDrift: false,
+            lastDriftCheckMs: 0,
+            tombstonesAppliedSession: 0,
+            lastPurgedGhosts: 0,
             lastWriteAckMs: 0,
             isDeltaPulling: false,
             isFullSyncing: false
@@ -4842,10 +4864,207 @@
         },
 
         notifyStatus() {
-            const snapshot = { ...this.syncStatus, cachedCount: this.productsMap.size };
+            const snapshot = {
+                ...this.syncStatus,
+                cachedCount: this.productsMap.size,
+                queuedOpsCount: this.pendingOpsMap.size
+            };
             this.statusListeners.forEach(fn => {
                 try { fn(snapshot); } catch (e) {}
             });
+        },
+
+        // --- Phase 3: Persistent Local-to-Cloud Write Queue (`pending_ops` in IndexedDB) ---
+        async loadPendingOpsFromIdb() {
+            try {
+                const ops = await window.SolarisCatalogDB.getAll('pending_ops');
+                this.pendingOpsMap.clear();
+                let overlaid = false;
+
+                if (Array.isArray(ops) && ops.length > 0) {
+                    ops.sort((a, b) => (Number(a.createdAtMs) || 0) - (Number(b.createdAtMs) || 0));
+                    ops.forEach(op => {
+                        if (!op || !op.id) return;
+                        this.pendingOpsMap.set(op.id, op);
+                        if (op.type === 'delete') {
+                            if (this.productsMap.delete(op.id)) overlaid = true;
+                        } else if (op.type === 'upsert' && op.payload) {
+                            const existing = this.productsMap.get(op.id) || {};
+                            this.productsMap.set(op.id, { ...existing, ...op.payload, id: op.id });
+                            overlaid = true;
+                        }
+                    });
+                }
+
+                this.syncStatus.queuedOpsCount = this.pendingOpsMap.size;
+                if (overlaid) {
+                    this.notifyProducts();
+                } else {
+                    this.notifyStatus();
+                }
+            } catch (e) {
+                console.warn('loadPendingOpsFromIdb warning:', e);
+            }
+        },
+
+        async enqueuePendingProductOp(op, scheduleRetry = false) {
+            if (!op || !op.id) return;
+            const existing = this.pendingOpsMap.get(op.id);
+            const safePayload = op.payload && window.SolarisCollectionMutator
+                ? window.SolarisCollectionMutator.sanitizeForLocalCache(op.payload)
+                : (op.payload || null);
+            const record = {
+                id: op.id,
+                type: op.type === 'delete' ? 'delete' : 'upsert',
+                isNew: op.isNew !== undefined ? !!op.isNew : !!existing?.isNew,
+                payload: op.type === 'delete' ? null : (safePayload || existing?.payload || null),
+                createdAtMs: existing?.createdAtMs || op.createdAtMs || Date.now(),
+                attempts: Number(op.attempts ?? existing?.attempts ?? 0),
+                lastError: String(op.lastError || '')
+            };
+            this.pendingOpsMap.set(op.id, record);
+            this.syncStatus.queuedOpsCount = this.pendingOpsMap.size;
+            if (record.lastError) {
+                this.syncStatus.lastQueueError = record.lastError;
+            }
+            this.notifyStatus();
+
+            await window.SolarisCatalogDB.putBatch('pending_ops', [record], false);
+            if (scheduleRetry) {
+                const backoffMs = Math.min(60000, 4000 * Math.pow(2, Math.min(4, record.attempts)));
+                this.schedulePendingQueueFlush(backoffMs);
+            }
+        },
+
+        async removePendingProductOp(productId) {
+            if (!productId) return;
+            const existed = this.pendingOpsMap.delete(productId);
+            this.syncStatus.queuedOpsCount = this.pendingOpsMap.size;
+            if (this.pendingOpsMap.size === 0) {
+                this.syncStatus.lastQueueError = '';
+            }
+            if (existed) {
+                this.notifyStatus();
+            }
+            await window.SolarisCatalogDB.deleteOne('pending_ops', productId);
+        },
+
+        // Rollback handler for permanent cloud rejections (e.g., permission-denied / invalid-argument)
+        // Ensures rejected local writes never become permanent ghost products in IndexedDB
+        async handlePermanentOpFailure(productId, opType, isNew = false, errorMsg = '') {
+            await this.removePendingProductOp(productId);
+            this.syncStatus.lastQueueError = errorMsg || 'Cloud rejected product write';
+            if (opType === 'upsert' && isNew) {
+                this.productsMap.delete(productId);
+                this._pendingIdbUpserts.delete(productId);
+                this._pendingIdbDeletes.add(productId);
+                this.scheduleIdbFlush();
+                this.broadcastToOtherTabs({ type: 'DELETE', productId });
+                this.scheduleNotify(true);
+            } else {
+                // For rejected edits or deletes, reconcile with server to restore authoritative Cloud state
+                this.scheduleAutoDriftReconcile('rollback-permanent-reject', 1200);
+            }
+            this.notifyStatus();
+        },
+
+        schedulePendingQueueFlush(delayMs = 5000) {
+            if (this._queueRetryTimer || this.pendingOpsMap.size === 0) return;
+            this._queueRetryTimer = setTimeout(() => {
+                this._queueRetryTimer = null;
+                if (navigator.onLine !== false && this.pendingOpsMap.size > 0) {
+                    this.flushPendingOpsQueue(false);
+                }
+            }, delayMs);
+        },
+
+        async flushPendingOpsQueue(isManual = false) {
+            if (this._queueFlushInFlight || this.pendingOpsMap.size === 0) {
+                return { ok: true, flushed: 0, remaining: this.pendingOpsMap.size };
+            }
+            if (navigator.onLine === false) {
+                return { ok: false, flushed: 0, remaining: this.pendingOpsMap.size, error: 'Offline' };
+            }
+
+            if (this._queueRetryTimer) {
+                clearTimeout(this._queueRetryTimer);
+                this._queueRetryTimer = null;
+            }
+
+            this._queueFlushInFlight = true;
+            this.syncStatus.isFlushingQueue = true;
+            this.notifyStatus();
+
+            let flushedCount = 0;
+            let maxAttemptsSeen = 0;
+            const ops = Array.from(this.pendingOpsMap.values()).sort(
+                (a, b) => (Number(a.createdAtMs) || 0) - (Number(b.createdAtMs) || 0)
+            );
+
+            try {
+                for (const op of ops) {
+                    if (!op || !op.id) continue;
+                    try {
+                        if (op.type === 'delete') {
+                            await db.collection('products').doc(op.id).delete();
+                            await this.removePendingProductOp(op.id);
+                            this.recordDeleteTombstone(op.id);
+                            flushedCount += 1;
+                        } else if (op.type === 'upsert' && op.payload) {
+                            const ref = db.collection('products').doc(op.id);
+                            const payloadToWrite = {
+                                ...op.payload,
+                                updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+                            };
+                            delete payloadToWrite.id;
+                            if (op.isNew) {
+                                await ref.set(payloadToWrite);
+                                this.recordProductCreatedSignal(op.id);
+                            } else {
+                                await ref.set(payloadToWrite, { merge: true });
+                            }
+                            await this.removePendingProductOp(op.id);
+                            flushedCount += 1;
+                        } else {
+                            await this.removePendingProductOp(op.id);
+                        }
+                    } catch (err) {
+                        const msg = err?.message || err?.code || 'Sync write failed';
+                        const isPermanentReject = err?.code === 'permission-denied' || err?.code === 'invalid-argument';
+                        if (isPermanentReject) {
+                            await this.handlePermanentOpFailure(op.id, op.type, op.isNew, msg);
+                        } else {
+                            if (err?.code === 'resource-exhausted' || /quota|exhausted|backoff/i.test(msg)) {
+                                window.SolarisQuotaGuard?.trip();
+                            }
+                            const nextAttempts = (Number(op.attempts) || 0) + 1;
+                            maxAttemptsSeen = Math.max(maxAttemptsSeen, nextAttempts);
+                            await this.enqueuePendingProductOp({
+                                ...op,
+                                attempts: nextAttempts,
+                                lastError: msg
+                            }, false);
+                        }
+                    }
+                }
+
+                if (flushedCount > 0) {
+                    this.syncStatus.lastWriteAckMs = Date.now();
+                }
+
+                if (this.pendingOpsMap.size > 0) {
+                    const backoffMs = Math.min(60000, 5000 * Math.pow(2, Math.min(4, maxAttemptsSeen)));
+                    this.schedulePendingQueueFlush(backoffMs);
+                } else {
+                    this.syncStatus.lastQueueError = '';
+                }
+
+                return { ok: true, flushed: flushedCount, remaining: this.pendingOpsMap.size };
+            } finally {
+                this._queueFlushInFlight = false;
+                this.syncStatus.isFlushingQueue = false;
+                this.notifyStatus();
+            }
         },
 
         trackWriteStart() {
@@ -4917,18 +5136,48 @@
                                 }
                             });
                             this.scheduleNotify();
+                        } else if (msg.type === 'FULL_REPLACE' && Array.isArray(msg.items)) {
+                            if (this._idbFlushTimer) {
+                                clearTimeout(this._idbFlushTimer);
+                                this._idbFlushTimer = null;
+                            }
+                            this._pendingIdbUpserts.clear();
+                            this._pendingIdbDeletes.clear();
+                            this.productsMap.clear();
+                            msg.items.forEach(item => {
+                                if (item?.id) this.productsMap.set(item.id, item);
+                            });
+                            if (msg.lastSyncMs) this.syncStatus.lastSyncMs = msg.lastSyncMs;
+                            if (msg.lastFullReconcileMs) this.syncStatus.lastFullReconcileMs = msg.lastFullReconcileMs;
+                            this.syncStatus.lastServerCount = msg.items.length;
+                            this.syncStatus.cloudProductCount = msg.items.length;
+                            this.syncStatus.hasCountDrift = false;
+                            this.scheduleNotify(true);
                         }
                     };
                 } catch (e) {}
             }
 
-            // 2. Wake-Up & Network Reconnect Auto-Catchup (Immediately pulls missed Firebase deltas)
+            // 2. Wake-Up & Network Reconnect Auto-Catchup (Pulls missed deltas, tombstones & flushes pending queue)
             const handleWakeOrReconnect = () => {
                 if (document.visibilityState === 'visible' && navigator.onLine !== false) {
+                    if (this.pendingOpsMap.size > 0) {
+                        this.flushPendingOpsQueue(false);
+                    }
+                    const now = Date.now();
+                    if (now - this._lastWakePullMs < 15000) return;
+                    this._lastWakePullMs = now;
+
                     if (this.syncStatus.mode === 'offline-cache') {
-                        this.startDeltaListener(this.syncStatus.lastSyncMs || Date.now());
+                        this.startDeltaListener(this.syncStatus.lastSyncMs || now);
                     }
                     this.pullServerDeltasNow(false);
+
+                    // Auto-reconcile in background if cache has not been fully verified in >6 hours
+                    const lastRec = Number(this.syncStatus.lastFullReconcileMs) || 0;
+                    if (!lastRec || (now - lastRec) > this._reconcileStaleMs) {
+                        this.scheduleAutoDriftReconcile('stale-cache-wakeup', 1500);
+                    }
                 }
             };
             window.addEventListener('online', handleWakeOrReconnect);
@@ -5028,11 +5277,167 @@
                 this.broadcastToOtherTabs({ type: 'DELETE', productId });
             }
             if (broadcastToOtherShops && !window.SolarisPayWayVerifier?.isQuotaExceeded) {
-                db.collection('system_settings').doc('catalog_sync_signal').set({
+                this.recordDeleteTombstone(productId);
+            }
+        },
+
+        // Appends a deleted product ID to the rolling 300-entry tombstone log in `system_settings/catalog_sync_signal`
+        async recordDeleteTombstone(productId) {
+            if (!productId || window.SolarisPayWayVerifier?.isQuotaExceeded) return;
+            const signalRef = db.collection('system_settings').doc('catalog_sync_signal');
+            const nowMs = Date.now();
+            try {
+                await db.runTransaction(async (tx) => {
+                    const snap = await tx.get(signalRef);
+                    const data = snap.exists ? (snap.data() || {}) : {};
+                    const existingDeletes = Array.isArray(data.recentDeletes) ? data.recentDeletes : [];
+                    const filtered = existingDeletes.filter(entry => entry && entry.id && entry.id !== productId);
+                    filtered.unshift({ id: productId, deletedAtMs: nowMs });
+                    const trimmedDeletes = filtered.slice(0, 300);
+
+                    const nextCloudCount = typeof data.cloudProductCount === 'number'
+                        ? Math.max(0, data.cloudProductCount - 1)
+                        : this.productsMap.size;
+
+                    tx.set(signalRef, {
+                        lastDeletedProductId: productId,
+                        deletedAtMs: nowMs,
+                        recentDeletes: trimmedDeletes,
+                        cloudProductCount: nextCloudCount,
+                        updatedAtMs: nowMs
+                    }, { merge: true });
+                });
+            } catch (e) {
+                // Non-transactional fallback if offline or contention occurs
+                signalRef.set({
                     lastDeletedProductId: productId,
-                    deletedAtMs: Date.now()
+                    deletedAtMs: nowMs,
+                    updatedAtMs: nowMs
                 }, { merge: true }).catch(() => {});
             }
+        },
+
+        // Keeps `cloudProductCount` in sync when a brand-new product is created on any device
+        async recordProductCreatedSignal(productId) {
+            if (!productId || window.SolarisPayWayVerifier?.isQuotaExceeded) return;
+            const signalRef = db.collection('system_settings').doc('catalog_sync_signal');
+            const nowMs = Date.now();
+            try {
+                await db.runTransaction(async (tx) => {
+                    const snap = await tx.get(signalRef);
+                    if (!snap.exists) return;
+                    const data = snap.data() || {};
+                    const existingDeletes = Array.isArray(data.recentDeletes) ? data.recentDeletes : [];
+                    const cleanedDeletes = existingDeletes.filter(entry => entry && entry.id !== productId);
+                    const patch = { updatedAtMs: nowMs };
+                    if (cleanedDeletes.length !== existingDeletes.length) {
+                        patch.recentDeletes = cleanedDeletes;
+                    }
+                    if (typeof data.cloudProductCount === 'number') {
+                        patch.cloudProductCount = data.cloudProductCount + 1;
+                    }
+                    tx.set(signalRef, patch, { merge: true });
+                });
+            } catch (e) {}
+        },
+
+        // Publishes authoritative Cloud product count (and optional forceReconcileAtMs for bulk resets)
+        async publishCatalogCountSignal(exactCount, triggerForceReconcile = false) {
+            if (typeof exactCount !== 'number' || window.SolarisPayWayVerifier?.isQuotaExceeded) return;
+            const nowMs = Date.now();
+            const payload = {
+                cloudProductCount: Math.max(0, exactCount),
+                countAnchoredAtMs: nowMs,
+                updatedAtMs: nowMs
+            };
+            if (triggerForceReconcile) {
+                payload.forceReconcileAtMs = nowMs;
+            }
+            try {
+                await db.collection('system_settings').doc('catalog_sync_signal').set(payload, { merge: true });
+            } catch (e) {}
+        },
+
+        // Applies rolling tombstones, force-reconcile broadcasts, and cloud count drift detection
+        applyCatalogSignalData(data = {}) {
+            if (!data || typeof data !== 'object') return 0;
+
+            const removedIds = [];
+            const tryDeleteByTombstone = (targetId, deletedAtMs = 0) => {
+                if (!targetId || !this.productsMap.has(targetId)) return;
+                const localItem = this.productsMap.get(targetId);
+                const localUpdatedDate = safeToDate(localItem?.updatedAt);
+                const localUpdatedMs = localUpdatedDate ? localUpdatedDate.getTime() : 0;
+                // Only skip deletion if the product was genuinely re-created/updated well after the tombstone
+                if (deletedAtMs > 0 && localUpdatedMs > deletedAtMs + 10000) return;
+
+                this.productsMap.delete(targetId);
+                this._pendingIdbUpserts.delete(targetId);
+                this._pendingIdbDeletes.add(targetId);
+                removedIds.push(targetId);
+                this.broadcastToOtherTabs({ type: 'DELETE', productId: targetId });
+            };
+
+            // 1. Apply all missed tombstones from the rolling 300-entry log
+            if (Array.isArray(data.recentDeletes)) {
+                data.recentDeletes.forEach(entry => {
+                    if (entry && entry.id) {
+                        tryDeleteByTombstone(entry.id, Number(entry.deletedAtMs) || 0);
+                    }
+                });
+            }
+
+            // 2. Backwards-compatible single-slot deletion check
+            if (data.lastDeletedProductId) {
+                tryDeleteByTombstone(data.lastDeletedProductId, Number(data.deletedAtMs) || 0);
+            }
+
+            if (removedIds.length > 0) {
+                this.syncStatus.tombstonesAppliedSession = (this.syncStatus.tombstonesAppliedSession || 0) + removedIds.length;
+                this.scheduleIdbFlush();
+                this.scheduleNotify(true);
+            }
+
+            // 3. Check for explicit Force-Reconcile broadcast (e.g., Admin ran Delete All or Bulk Reset)
+            const forceReconcileAtMs = Number(data.forceReconcileAtMs) || 0;
+            const localLastReconcileMs = Number(this.syncStatus.lastFullReconcileMs) || 0;
+            if (forceReconcileAtMs > localLastReconcileMs + 2000) {
+                this.scheduleAutoDriftReconcile('force-signal', 800);
+            }
+
+            // 4. Evaluate Cloud vs Local Product Count Drift (after applying tombstones)
+            const cloudCount = typeof data.cloudProductCount === 'number' ? data.cloudProductCount : null;
+            this.syncStatus.cloudProductCount = cloudCount;
+            this.syncStatus.lastDriftCheckMs = Date.now();
+            const hasDrift = cloudCount !== null && cloudCount !== this.productsMap.size;
+            this.syncStatus.hasCountDrift = hasDrift;
+            this.notifyStatus();
+
+            if (hasDrift) {
+                this.scheduleAutoDriftReconcile(`count-drift(local:${this.productsMap.size},cloud:${cloudCount})`, 2500);
+            }
+
+            return removedIds.length;
+        },
+
+        // Cooldown-protected automatic reconciliation to eliminate silent ghost/missing product drift
+        scheduleAutoDriftReconcile(reason = 'drift', delayMs = 2000) {
+            if (this.syncStatus.isFullSyncing || this._autoReconcileTimer) return;
+            if (navigator.onLine === false || window.SolarisPayWayVerifier?.isQuotaExceeded) return;
+            if ((this.syncStatus.pendingWrites || 0) > 0 || this.pendingOpsMap.size > 0) return;
+
+            const now = Date.now();
+            if (reason !== 'force-signal' && (now - this._lastAutoReconcileAttemptMs) < this._autoReconcileCooldownMs) {
+                return;
+            }
+
+            this._autoReconcileTimer = setTimeout(async () => {
+                this._autoReconcileTimer = null;
+                if (this.syncStatus.isFullSyncing || (this.syncStatus.pendingWrites || 0) > 0 || this.pendingOpsMap.size > 0) return;
+                this._lastAutoReconcileAttemptMs = Date.now();
+                console.info(`[SolarisSmartProductEngine] Auto-reconciling catalog (${reason})...`);
+                await this.runFullCatalogSync(false);
+            }, delayMs);
         },
 
         async init() {
@@ -5065,7 +5470,13 @@
                 } catch (e) {}
             }
 
-            const lastSyncMs = Number(await window.SolarisCatalogDB.getMeta('products_last_sync_ms')) || 0;
+            const [rawLastSyncMs, rawLastReconcileMs] = await Promise.all([
+                window.SolarisCatalogDB.getMeta('products_last_sync_ms'),
+                window.SolarisCatalogDB.getMeta('products_last_full_reconcile_ms')
+            ]);
+            const lastSyncMs = Number(rawLastSyncMs) || 0;
+            const lastFullReconcileMs = Number(rawLastReconcileMs) || 0;
+            this.syncStatus.lastFullReconcileMs = lastFullReconcileMs;
 
             if (Array.isArray(idbProducts) && idbProducts.length > 0) {
                 idbProducts.forEach(p => {
@@ -5076,16 +5487,27 @@
                 this.notifyProducts();
             }
 
-            // 2. Listen for cross-shop product deletions & force-sync signals (1 tiny doc for all 10 shops)
+            // 1B. Hydrate any persisted offline/failed local-to-cloud writes & schedule immediate retry
+            await this.loadPendingOpsFromIdb();
+            if (this.pendingOpsMap.size > 0 && navigator.onLine !== false) {
+                this.schedulePendingQueueFlush(1000);
+            }
+
+            // 2. Listen for cross-shop rolling tombstones & drift signals (1 tiny doc for all 10 shops)
             this.attachCatalogSignalListener();
 
             // 3. Decide between Delta Live Sync (0 startup reads) vs Initial Full Bootstrap
             if (this.productsMap.size > 0 && lastSyncMs > 0) {
                 this.startDeltaListener(lastSyncMs);
+                // If local cache has never been reconciled or is >6 hours old, run a silent background reconciliation
+                if (!lastFullReconcileMs || (Date.now() - lastFullReconcileMs) > this._reconcileStaleMs) {
+                    this.scheduleAutoDriftReconcile('startup-staleness-check', 2000);
+                }
             } else if (this.productsMap.size > 0 && !lastSyncMs) {
                 const nowMs = Date.now();
                 await window.SolarisCatalogDB.setMeta('products_last_sync_ms', nowMs);
                 this.startDeltaListener(nowMs - (5 * 60 * 1000));
+                this.scheduleAutoDriftReconcile('missing-sync-watermark', 1500);
             } else {
                 await this.runFullCatalogSync(false);
             }
@@ -5097,10 +5519,7 @@
                 this.unsubDeleteSignal = db.collection('system_settings').doc('catalog_sync_signal')
                     .onSnapshot((docSnap) => {
                         if (!docSnap.exists) return;
-                        const data = docSnap.data() || {};
-                        if (data.lastDeletedProductId && this.productsMap.has(data.lastDeletedProductId)) {
-                            this.applyLocalProductDelete(data.lastDeletedProductId, false, true);
-                        }
+                        this.applyCatalogSignalData(docSnap.data() || {});
                     }, () => {});
             } catch (e) {}
         },
@@ -5209,15 +5628,11 @@
                 const safeSinceDate = new Date(Math.max(0, Number(sinceMs) - 300000));
                 const queryRef = db.collection('products').where('updatedAt', '>', safeSinceDate);
 
-                let snap;
-                try {
-                    snap = await queryRef.get({ source: 'server' });
-                } catch (serverErr) {
-                    snap = await queryRef.get();
-                }
+                // Strictly pull deltas from server so cache fallback never advances lastSyncMs
+                const snap = await queryRef.get({ source: 'server' });
 
                 const updatedItems = [];
-                let maxUpdatedMs = this.syncStatus.lastSyncMs || 0;
+                let maxServerUpdatedMs = this.syncStatus.lastSyncMs || 0;
 
                 snap.forEach(doc => {
                     const rawData = doc.data() || {};
@@ -5226,29 +5641,30 @@
                         : { id: doc.id, ...rawData };
                     this.productsMap.set(doc.id, safeDoc);
                     updatedItems.push(safeDoc);
-                    const docTs = safeToDate(rawData.updatedAt);
-                    if (docTs && docTs.getTime() > maxUpdatedMs) {
-                        maxUpdatedMs = docTs.getTime();
+                    const docTs = (rawData.updatedAt && typeof rawData.updatedAt.toDate === 'function')
+                        ? rawData.updatedAt.toDate()
+                        : safeToDate(rawData.updatedAt);
+                    if (docTs && docTs.getTime() > maxServerUpdatedMs) {
+                        maxServerUpdatedMs = docTs.getTime();
                     }
                 });
 
                 if (updatedItems.length > 0) {
                     this.syncStatus.deltaReadsSession += updatedItems.length;
                     await window.SolarisCatalogDB.putBatch('products', updatedItems, false);
-                    const nextSyncMs = Math.max(Date.now(), maxUpdatedMs);
-                    this.syncStatus.lastSyncMs = nextSyncMs;
-                    await window.SolarisCatalogDB.setMeta('products_last_sync_ms', nextSyncMs);
+                    // Advance watermark using server timestamps only (prevents client clock-skew from skipping edits)
+                    if (maxServerUpdatedMs > (this.syncStatus.lastSyncMs || 0)) {
+                        this.syncStatus.lastSyncMs = maxServerUpdatedMs;
+                        await window.SolarisCatalogDB.setMeta('products_last_sync_ms', maxServerUpdatedMs);
+                    }
                     this.notifyProducts();
                 }
 
-                // Also check cross-shop delete signal from server
+                // Also check rolling tombstone log & drift signal directly from server
                 try {
                     const sigSnap = await db.collection('system_settings').doc('catalog_sync_signal').get({ source: 'server' });
                     if (sigSnap.exists) {
-                        const delId = sigSnap.data()?.lastDeletedProductId;
-                        if (delId && this.productsMap.has(delId)) {
-                            this.applyLocalProductDelete(delId, false, true);
-                        }
+                        this.applyCatalogSignalData(sigSnap.data() || {});
                     }
                 } catch (e) {}
 
@@ -5266,22 +5682,26 @@
             }
         },
 
+        // Exact Cloud-to-Local Full Reconciliation (Purges ghost/phantom items & fetches 100% of Cloud products)
         async runFullCatalogSync(isManualTrigger = true) {
-            if (this.syncStatus.isFullSyncing) return;
+            if (this.syncStatus.isFullSyncing) return { ok: false, error: 'Sync already in progress' };
             this.syncStatus.isFullSyncing = true;
             this.syncStatus.mode = 'full-sync';
             this.notifyStatus();
 
             try {
-                let snap;
-                try {
-                    snap = await db.collection('products').get({ source: 'server' });
-                } catch (serverErr) {
-                    snap = await db.collection('products').get();
+                // Flush any queued local-to-cloud writes BEFORE pulling the authoritative server snapshot
+                if (this.pendingOpsMap.size > 0 && navigator.onLine !== false) {
+                    await this.flushPendingOpsQueue(false);
                 }
 
+                // Strictly query live Cloud server — never replace cache or stamp lastSyncMs from an incomplete local cache fallback
+                const snap = await db.collection('products').get({ source: 'server' });
+
                 const allItems = [];
-                const missingUpdatedAtIds = [];
+                const serverIds = new Set();
+                const invalidUpdatedAtIds = [];
+                let maxServerUpdatedMs = 0;
 
                 snap.forEach(doc => {
                     const data = doc.data() || {};
@@ -5289,33 +5709,95 @@
                         ? window.SolarisCollectionMutator.sanitizeForLocalCache({ id: doc.id, ...data })
                         : { id: doc.id, ...data };
                     allItems.push(item);
-                    if (!data.updatedAt) {
-                        missingUpdatedAtIds.push(doc.id);
+                    serverIds.add(doc.id);
+
+                    // Firestore range queries `where('updatedAt', '>', Date)` ONLY match genuine Firestore Timestamps
+                    const hasValidTimestamp = Boolean(data.updatedAt && typeof data.updatedAt.toDate === 'function');
+                    if (hasValidTimestamp) {
+                        const tsMs = data.updatedAt.toDate().getTime();
+                        if (!isNaN(tsMs) && tsMs > maxServerUpdatedMs) {
+                            maxServerUpdatedMs = tsMs;
+                        }
+                    } else {
+                        invalidUpdatedAtIds.push(doc.id);
                     }
                 });
 
-                if (allItems.length > 0) {
-                    this.productsMap.clear();
-                    allItems.forEach(item => this.productsMap.set(item.id, item));
-                    await window.SolarisCatalogDB.putBatch('products', allItems, true);
+                // Measure exact drift before replacing local state
+                let purgedGhosts = 0;
+                this.productsMap.forEach((_, localId) => {
+                    if (!serverIds.has(localId)) purgedGhosts += 1;
+                });
+                let addedMissing = 0;
+                serverIds.forEach(serverId => {
+                    if (!this.productsMap.has(serverId)) addedMissing += 1;
+                });
+
+                // Cancel any queued 35ms IndexedDB flush so stale writes cannot re-inject purged ghosts
+                if (this._idbFlushTimer) {
+                    clearTimeout(this._idbFlushTimer);
+                    this._idbFlushTimer = null;
+                }
+                this._pendingIdbUpserts.clear();
+                this._pendingIdbDeletes.clear();
+
+                // Always replace local Map & IndexedDB cleanly (including when Cloud has 0 products)
+                this.productsMap.clear();
+                allItems.forEach(item => this.productsMap.set(item.id, item));
+
+                // Preserve any still-unflushed offline ops on top of the server snapshot so local work is never lost
+                if (this.pendingOpsMap.size > 0) {
+                    this.pendingOpsMap.forEach(op => {
+                        if (!op || !op.id) return;
+                        if (op.type === 'delete') {
+                            this.productsMap.delete(op.id);
+                        } else if (op.type === 'upsert' && op.payload) {
+                            const base = this.productsMap.get(op.id) || {};
+                            this.productsMap.set(op.id, { ...base, ...op.payload, id: op.id });
+                        }
+                    });
                 }
 
-                const nowMs = Date.now();
-                this.syncStatus.lastSyncMs = nowMs;
-                await window.SolarisCatalogDB.setMeta('products_last_sync_ms', nowMs);
+                const finalLocalItems = this.getProductsArray();
+                await window.SolarisCatalogDB.putBatch('products', finalLocalItems, true);
 
-                if (missingUpdatedAtIds.length > 0 && !window.SolarisPayWayVerifier?.isQuotaExceeded) {
-                    this.backfillLegacyUpdatedAt(missingUpdatedAtIds);
+                const reconcileNowMs = Date.now();
+                const nextSyncMs = maxServerUpdatedMs > 0 ? maxServerUpdatedMs : reconcileNowMs;
+                this.syncStatus.lastSyncMs = nextSyncMs;
+                this.syncStatus.lastFullReconcileMs = reconcileNowMs;
+                this.syncStatus.lastServerCount = allItems.length;
+                this.syncStatus.cloudProductCount = allItems.length;
+                this.syncStatus.hasCountDrift = allItems.length !== finalLocalItems.length;
+                this.syncStatus.lastDriftCheckMs = reconcileNowMs;
+                this.syncStatus.lastPurgedGhosts = purgedGhosts;
+
+                await Promise.all([
+                    window.SolarisCatalogDB.setMeta('products_last_sync_ms', nextSyncMs),
+                    window.SolarisCatalogDB.setMeta('products_last_full_reconcile_ms', reconcileNowMs),
+                    this.publishCatalogCountSignal(allItems.length, false)
+                ]);
+
+                // Broadcast exact reconciled snapshot to all other open tabs so ghosts vanish everywhere in 0ms
+                this.broadcastToOtherTabs({
+                    type: 'FULL_REPLACE',
+                    items: finalLocalItems,
+                    lastSyncMs: nextSyncMs,
+                    lastFullReconcileMs: reconcileNowMs
+                });
+
+                // Repair any missing or string-typed `updatedAt` fields so future delta queries never miss them
+                if (invalidUpdatedAtIds.length > 0 && !window.SolarisPayWayVerifier?.isQuotaExceeded) {
+                    this.backfillLegacyUpdatedAt(invalidUpdatedAtIds);
                 }
 
                 this.notifyProducts();
-                this.startDeltaListener(nowMs);
-                return { ok: true, count: allItems.length };
+                this.startDeltaListener(nextSyncMs);
+                return { ok: true, count: allItems.length, purgedGhosts, addedMissing, queuedRemaining: this.pendingOpsMap.size };
             } catch (err) {
-                console.warn("Full catalog sync fallback (using IndexedDB cache):", err?.code || err?.message);
+                console.warn("Full catalog sync failed (retaining existing IndexedDB cache):", err?.code || err?.message);
                 this.syncStatus.mode = 'offline-cache';
                 this.notifyStatus();
-                return { ok: false, error: err?.message || 'Sync failed' };
+                return { ok: false, error: err?.message || 'Unable to reach Cloud database' };
             } finally {
                 this.syncStatus.isFullSyncing = false;
                 this.notifyStatus();
@@ -5323,21 +5805,22 @@
         },
 
         async backfillLegacyUpdatedAt(docIds = []) {
-            const alreadyBackfilled = await window.SolarisCatalogDB.getMeta('legacy_updatedAt_backfilled_v1');
-            if (alreadyBackfilled) return;
+            if (this._backfillInFlight || !Array.isArray(docIds) || docIds.length === 0) return;
+            this._backfillInFlight = true;
             try {
                 for (let i = 0; i < docIds.length; i += 400) {
                     const chunk = docIds.slice(i, i + 400);
                     const batch = db.batch();
                     chunk.forEach(id => {
                         const ref = db.collection('products').doc(id);
-                        batch.update(ref, { updatedAt: firebase.firestore.FieldValue.serverTimestamp() });
+                        batch.set(ref, { updatedAt: firebase.firestore.FieldValue.serverTimestamp() }, { merge: true });
                     });
                     await batch.commit();
                 }
-                await window.SolarisCatalogDB.setMeta('legacy_updatedAt_backfilled_v1', true);
             } catch (e) {
                 console.warn("Legacy updatedAt backfill paused:", e?.code || e?.message);
+            } finally {
+                this._backfillInFlight = false;
             }
         }
     };
@@ -5540,7 +6023,14 @@
         }, []);
 
         const syncProductDeltasNow = useCallback(async () => {
+            if (window.SolarisSmartProductEngine.pendingOpsMap?.size > 0) {
+                await window.SolarisSmartProductEngine.flushPendingOpsQueue(true);
+            }
             return await window.SolarisSmartProductEngine.pullServerDeltasNow(true);
+        }, []);
+
+        const flushPendingProductOps = useCallback(async () => {
+            return await window.SolarisSmartProductEngine.flushPendingOpsQueue(true);
         }, []);
 
         const [isResyncingInventory, setIsResyncingInventory] = useState(false);
@@ -5605,6 +6095,7 @@
             productSyncStatus, // <-- Smart Delta Sync Telemetry
             syncProductDeltasNow, // <-- Fast Delta Cloud Sync Trigger
             forceFullProductSync, // <-- Manual Full Cloud Sync Trigger
+            flushPendingProductOps, // <-- Phase 3: Retry Queued Local-to-Cloud Product Writes
             inventorySyncStatus, // <-- Live Inventory Collections Sync Telemetry
             syncInventoryCollectionsNow // <-- 1-Click Server Reconciliation for Inventory
         };
@@ -5917,20 +6408,29 @@
         },
 
         upsertDoc(collectionName, docId, data, isNew = false) {
-            const targetRef = docId
-                ? db.collection(collectionName).doc(docId)
-                : db.collection(collectionName).doc();
+            if (!collectionName || !data) return null;
+            const colRef = db.collection(collectionName);
+            const targetRef = docId ? colRef.doc(docId) : colRef.doc();
             const finalId = targetRef.id;
             const dataWithTimestamp = {
                 ...data,
-                updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+                updatedAt: data.updatedAt || firebase.firestore.FieldValue.serverTimestamp()
             };
+            if (isNew && !dataWithTimestamp.createdAt) {
+                dataWithTimestamp.createdAt = firebase.firestore.FieldValue.serverTimestamp();
+            }
             const localSafeData = this.sanitizeForLocalCache(dataWithTimestamp);
 
-            // FAST PATH FOR PRODUCTS: Route directly to IndexedDB + Cross-Tab Bus (eliminates heavy localStorage JSON serialization lag)
+            // FAST PATH FOR PRODUCTS: Route directly to IndexedDB + Persistent Retry Queue + Cross-Tab Bus
             if (collectionName === 'products' && window.SolarisSmartProductEngine) {
                 window.SolarisSmartProductEngine.applyLocalProductUpsert(finalId, localSafeData, true);
                 window.SolarisSmartProductEngine.trackWriteStart();
+                window.SolarisSmartProductEngine.enqueuePendingProductOp({
+                    id: finalId,
+                    type: 'upsert',
+                    isNew,
+                    payload: localSafeData
+                }, false);
 
                 const performProductWrite = (attempt = 1) => {
                     const writePromise = isNew
@@ -5939,7 +6439,11 @@
 
                     writePromise
                         .then(() => {
+                            window.SolarisSmartProductEngine.removePendingProductOp(finalId);
                             window.SolarisSmartProductEngine.trackWriteEnd();
+                            if (isNew) {
+                                window.SolarisSmartProductEngine.recordProductCreatedSignal(finalId);
+                            }
                         })
                         .catch(err => {
                             const msg = err?.message || '';
@@ -5948,8 +6452,21 @@
                                 return;
                             }
                             window.SolarisSmartProductEngine.trackWriteEnd();
-                            if (err?.code === 'resource-exhausted' || /quota|exhausted|backoff/i.test(msg)) {
-                                window.SolarisQuotaGuard?.trip();
+                            const isPermanentReject = err?.code === 'permission-denied' || err?.code === 'invalid-argument';
+                            if (isPermanentReject) {
+                                window.SolarisSmartProductEngine.handlePermanentOpFailure(finalId, 'upsert', isNew, msg);
+                            } else {
+                                if (err?.code === 'resource-exhausted' || /quota|exhausted|backoff/i.test(msg)) {
+                                    window.SolarisQuotaGuard?.trip();
+                                }
+                                window.SolarisSmartProductEngine.enqueuePendingProductOp({
+                                    id: finalId,
+                                    type: 'upsert',
+                                    isNew,
+                                    payload: localSafeData,
+                                    attempts: 1,
+                                    lastError: msg || err?.code || 'Retry pending'
+                                }, true);
                             }
                         });
                 };
@@ -6002,21 +6519,27 @@
                     });
             };
             performWrite(1);
-
             return finalId;
         },
 
         deleteDoc(collectionName, docId) {
-            if (!docId) return;
+            if (!collectionName || !docId) return;
 
-            // FAST PATH FOR PRODUCTS: Route directly to IndexedDB + Cross-Shop & Cross-Tab Delete Signal
+            // FAST PATH FOR PRODUCTS: Route directly to IndexedDB + Persistent Retry Queue + Cross-Shop Delete Signal
             if (collectionName === 'products' && window.SolarisSmartProductEngine) {
                 window.SolarisSmartProductEngine.applyLocalProductDelete(docId, true, true);
                 window.SolarisSmartProductEngine.trackWriteStart();
+                window.SolarisSmartProductEngine.enqueuePendingProductOp({
+                    id: docId,
+                    type: 'delete'
+                }, false);
 
                 const performProductDelete = (attempt = 1) => {
                     db.collection('products').doc(docId).delete()
-                        .then(() => window.SolarisSmartProductEngine.trackWriteEnd())
+                        .then(() => {
+                            window.SolarisSmartProductEngine.removePendingProductOp(docId);
+                            window.SolarisSmartProductEngine.trackWriteEnd();
+                        })
                         .catch(err => {
                             const msg = err?.message || '';
                             if (/first request in a stream cannot contain writes/i.test(msg) && attempt <= 2) {
@@ -6024,8 +6547,19 @@
                                 return;
                             }
                             window.SolarisSmartProductEngine.trackWriteEnd();
-                            if (err?.code === 'resource-exhausted' || /quota|exhausted|backoff/i.test(msg)) {
-                                window.SolarisQuotaGuard?.trip();
+                            const isPermanentReject = err?.code === 'permission-denied' || err?.code === 'invalid-argument';
+                            if (isPermanentReject) {
+                                window.SolarisSmartProductEngine.handlePermanentOpFailure(docId, 'delete', false, msg);
+                            } else {
+                                if (err?.code === 'resource-exhausted' || /quota|exhausted|backoff/i.test(msg)) {
+                                    window.SolarisQuotaGuard?.trip();
+                                }
+                                window.SolarisSmartProductEngine.enqueuePendingProductOp({
+                                    id: docId,
+                                    type: 'delete',
+                                    attempts: 1,
+                                    lastError: msg || err?.code || 'Delete retry pending'
+                                }, true);
                             }
                         });
                 };
@@ -7488,6 +8022,7 @@
         const {
             productSyncStatus,
             forceFullProductSync,
+            flushPendingProductOps,
             inventorySyncStatus,
             syncInventoryCollectionsNow,
             allPOs,
@@ -7500,6 +8035,7 @@
         const [isUserMenuOpen, setIsUserMenuOpen] = useState(false);
         const [isSigningOut, setIsSigningOut] = useState(false);
         const [isMasterSyncing, setIsMasterSyncing] = useState(false);
+        const [isFlushingQueue, setIsFlushingQueue] = useState(false);
         const [isOnline, setIsOnline] = useState(() => navigator.onLine !== false);
         const [syncToast, setSyncToast] = useState(null);
         const [showClearCacheModal, setShowClearCacheModal] = useState(false);
@@ -7532,58 +8068,75 @@
             };
         }, [allPOs, allTransfers, userProfile]);
 
-        // Live-sync profile photo & name if updated in User Management during the active session
         const liveUserRecord = useMemo(() => {
-            if (!users || users.length === 0 || !userProfile) return null;
-            return users.find(u => (userProfile.uid && u.uid === userProfile.uid) || (userProfile.id && u.id === userProfile.id)) || null;
-        }, [users, userProfile]);
+            const targetId = userProfile?.uid || userProfile?.id;
+            if (!targetId || !Array.isArray(users)) return null;
+            return users.find(u => u && (u.uid === targetId || u.id === targetId)) || null;
+        }, [users, userProfile?.uid, userProfile?.id]);
 
-        const activeProfileName = liveUserRecord?.name || userProfile?.name || 'User';
+        const activeProfileName = liveUserRecord?.name || userProfile?.name || userProfile?.email?.split('@')[0] || 'User';
         const activeProfileRole = liveUserRecord?.role || userProfile?.role || 'Staff';
-        const activeProfilePhoto = useMemo(() => {
-            const pickPhoto = (obj) => {
-                if (!obj) return '';
-                return String(obj.photoUrl || obj.photoURL || obj.avatarUrl || '').trim();
-            };
-            if (liveUserRecord && liveUserRecord.photoUrl !== undefined) {
-                return pickPhoto(liveUserRecord);
-            }
-            return pickPhoto(liveUserRecord) || pickPhoto(userProfile) || String(auth.currentUser?.photoURL || '').trim();
-        }, [liveUserRecord, userProfile]);
+        const activeProfilePhoto = String(liveUserRecord?.photoUrl || liveUserRecord?.photoURL || userProfile?.photoUrl || userProfile?.photoURL || '').trim();
 
         useEffect(() => {
             setAvatarImgError(false);
         }, [activeProfilePhoto]);
 
-        const isSyncingNow = isMasterSyncing || !!productSyncStatus?.isFullSyncing || !!inventorySyncStatus?.isResyncing;
+        const isSyncingNow = isMasterSyncing || isFlushingQueue || !!productSyncStatus?.isFullSyncing || !!productSyncStatus?.isFlushingQueue || !!inventorySyncStatus?.isResyncing;
 
         const liveSyncStatusMeta = useMemo(() => {
             const invMode = inventorySyncStatus?.mode || 'standby';
             const prodLive = productSyncStatus?.mode === 'delta-live' || productSyncStatus?.mode === 'cache-ready';
+            const queuedOps = productSyncStatus?.queuedOpsCount || 0;
+            const hasDrift = !!productSyncStatus?.hasCountDrift;
             const effectiveMode = !isOnline
                 ? 'offline'
                 : isSyncingNow
                     ? 'syncing'
                     : (productSyncStatus?.pendingWrites || 0) > 0
                         ? 'saving'
-                        : invMode === 'reconnecting'
-                            ? 'reconnecting'
-                            : (invMode === 'live' || (invMode === 'standby' && prodLive))
-                                ? 'live'
-                                : 'cache';
+                        : queuedOps > 0
+                            ? 'queued'
+                            : hasDrift
+                                ? 'drift'
+                                : invMode === 'reconnecting'
+                                    ? 'reconnecting'
+                                    : (invMode === 'live' || (invMode === 'standby' && prodLive))
+                                        ? 'live'
+                                        : 'cache';
 
             const map = {
                 live: { dot: 'bg-emerald-400', text: 'text-emerald-300', badge: 'bg-emerald-500/15 border-emerald-500/35', label: 'Live Sync Active' },
                 syncing: { dot: 'bg-blue-400 animate-ping', text: 'text-blue-300', badge: 'bg-blue-500/15 border-blue-500/40', label: 'Syncing with Cloud...' },
                 saving: { dot: 'bg-cyan-400 animate-pulse', text: 'text-cyan-300', badge: 'bg-cyan-500/15 border-cyan-500/40', label: `Saving (${productSyncStatus?.pendingWrites || 1})...` },
+                queued: { dot: 'bg-amber-400 animate-pulse', text: 'text-amber-300', badge: 'bg-amber-500/15 border-amber-500/40', label: `Queued Writes (${queuedOps})` },
+                drift: { dot: 'bg-amber-400 animate-ping', text: 'text-amber-300', badge: 'bg-amber-500/15 border-amber-500/40', label: 'Count Drift Detected' },
                 reconnecting: { dot: 'bg-amber-400 animate-ping', text: 'text-amber-300', badge: 'bg-amber-500/15 border-amber-500/40', label: 'Reconnecting Live Feed...' },
                 offline: { dot: 'bg-rose-400', text: 'text-rose-300', badge: 'bg-rose-500/15 border-rose-500/40', label: 'Offline — Local Cache' },
                 cache: { dot: 'bg-slate-400', text: 'text-slate-300', badge: 'bg-slate-800/80 border-slate-700', label: 'Local Cache Ready' }
             };
             const lastMs = Math.max(Number(inventorySyncStatus?.lastSyncMs) || 0, Number(productSyncStatus?.lastSyncMs) || 0);
             const lastSyncText = lastMs ? new Date(lastMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '';
-            return { ...(map[effectiveMode] || map.cache), mode: effectiveMode, lastSyncText };
+            return { ...(map[effectiveMode] || map.cache), mode: effectiveMode, lastSyncText, queuedOps, hasDrift };
         }, [isOnline, isSyncingNow, inventorySyncStatus, productSyncStatus]);
+
+        const handleRetryQueuedWrites = async () => {
+            if (!isOnline || isFlushingQueue || !flushPendingProductOps) return;
+            setIsFlushingQueue(true);
+            try {
+                const res = await flushPendingProductOps();
+                if (res?.ok) {
+                    setSyncToast(
+                        res.remaining > 0
+                            ? `Synced ${res.flushed} queued write(s); ${res.remaining} still pending.`
+                            : `All ${res.flushed} queued product write(s) synced to Cloud!`
+                    );
+                    setTimeout(() => setSyncToast(null), 3500);
+                }
+            } finally {
+                setIsFlushingQueue(false);
+            }
+        };
 
         const handleMasterAppSync = async () => {
             if (!isOnline || isSyncingNow) return;
@@ -7605,7 +8158,8 @@
                 ]);
 
                 const syncedCount = prodRes?.count ?? window.SolarisSmartProductEngine?.productsMap?.size ?? 0;
-                setSyncToast(`Master App Sync Complete (${khrFormatter.format(syncedCount)} items synced)`);
+                const ghostNote = prodRes?.purgedGhosts > 0 ? ` • ${prodRes.purgedGhosts} ghost(s) purged` : '';
+                setSyncToast(`Cloud Parity Verified (${khrFormatter.format(syncedCount)} items${ghostNote})`);
                 setTimeout(() => setSyncToast(null), 3500);
             } catch (err) {
                 setSyncToast('App Sync: Local Cache Active');
@@ -7815,10 +8369,33 @@
                                         </div>
 
                                         <div className="flex items-center justify-between text-[10px] font-mono text-slate-400 bg-slate-950/60 px-2 py-1 rounded-lg border border-slate-800/80">
-                                            <span>Items: <strong className="text-slate-200">{khrFormatter.format(productSyncStatus?.cachedCount || 0)}</strong></span>
+                                            <span>
+                                                Items: <strong className="text-slate-200">{khrFormatter.format(productSyncStatus?.cachedCount || 0)}</strong>
+                                                {typeof productSyncStatus?.cloudProductCount === 'number' && (
+                                                    <span className={productSyncStatus?.hasCountDrift ? 'text-amber-400 font-bold' : 'text-emerald-400'}>
+                                                        /{khrFormatter.format(productSyncStatus.cloudProductCount)}
+                                                    </span>
+                                                )}
+                                            </span>
                                             <span>POs: <strong className="text-slate-200">{liveSyncCounts.activePOs}</strong></span>
                                             <span>Trf: <strong className="text-slate-200">{liveSyncCounts.activeTransfers}</strong></span>
                                         </div>
+
+                                        {liveSyncStatusMeta.queuedOps > 0 && (
+                                            <button
+                                                type="button"
+                                                disabled={!isOnline || isSyncingNow}
+                                                onClick={() => {
+                                                    setIsUserMenuOpen(false);
+                                                    handleRetryQueuedWrites();
+                                                }}
+                                                className="w-full py-1.5 px-2.5 rounded-lg bg-amber-500/20 hover:bg-amber-500 text-amber-300 hover:text-slate-950 border border-amber-500/40 text-[11px] font-black flex items-center justify-center gap-1.5 transition disabled:opacity-50"
+                                                title={productSyncStatus?.lastQueueError || 'Retry queued local-to-cloud product writes'}
+                                            >
+                                                <i className={`fas ${isFlushingQueue ? 'fa-spinner fa-spin' : 'fa-cloud-upload-alt'} text-[10px]`}></i>
+                                                <span>Retry Queued Writes ({liveSyncStatusMeta.queuedOps})</span>
+                                            </button>
+                                        )}
 
                                         <button
                                             type="button"
@@ -7827,11 +8404,23 @@
                                                 setIsUserMenuOpen(false);
                                                 handleMasterAppSync();
                                             }}
-                                            className="w-full py-2 px-3 rounded-lg bg-blue-600/25 hover:bg-blue-600 text-blue-200 hover:text-white border border-blue-500/40 text-xs font-black flex items-center justify-center gap-2 transition active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed"
-                                            title={isOnline ? 'Master Sync: Reconcile Products, POs, Transfers, Vendors & Categories with Cloud' : 'Device is offline'}
+                                            className={`w-full py-2 px-3 rounded-lg text-xs font-black flex items-center justify-center gap-2 transition active:scale-95 disabled:opacity-50 disabled:cursor-not-allowed border ${
+                                                liveSyncStatusMeta.hasDrift
+                                                    ? 'bg-amber-500 hover:bg-amber-400 text-slate-950 border-amber-300'
+                                                    : 'bg-blue-600/25 hover:bg-blue-600 text-blue-200 hover:text-white border-blue-500/40'
+                                            }`}
+                                            title={isOnline ? 'Verify & Reconcile: Confirm 100% Cloud parity for Products, POs, Transfers, Vendors & Categories' : 'Device is offline'}
                                         >
                                             <i className={`fas fa-sync-alt text-[11px] ${isSyncingNow ? 'fa-spin' : ''}`}></i>
-                                            <span>{!isOnline ? 'Offline Mode' : isSyncingNow ? 'Syncing App...' : 'App Sync Now'}</span>
+                                            <span>
+                                                {!isOnline
+                                                    ? 'Offline Mode'
+                                                    : isSyncingNow
+                                                        ? 'Reconciling...'
+                                                        : liveSyncStatusMeta.hasDrift
+                                                            ? 'Fix Drift & Reconcile'
+                                                            : 'Verify & Reconcile'}
+                                            </span>
                                         </button>
                                     </div>
 
@@ -23233,7 +23822,7 @@
                     <div className="relative">
                         <input
                             type="text"
-                            placeholder="Search by Vendor, Main or Sub Category..."
+                            placeholder="Search vendor, main or sub category..."
                             value={catVendorSearch}
                             onFocus={() => setIsDropdownOpen(true)}
                             onBlur={() => setTimeout(() => setIsDropdownOpen(false), 180)}
@@ -23243,25 +23832,16 @@
                                 setIsDropdownOpen(true);
                             }}
                             className="w-full bg-slate-700 text-slate-100 pl-9 pr-8 py-2 text-xs sm:text-sm border border-slate-600 rounded-xl focus:ring-2 focus:ring-emerald-500 outline-none h-[40px]"
+                            autoComplete="off"
                         />
-                        <i className={`fas ${
-                            selectedCatVendor?.type === 'vendor'
-                                ? 'fa-truck text-orange-400'
-                                : selectedCatVendor?.type === 'subcategory'
-                                    ? 'fa-sitemap text-cyan-400'
-                                    : selectedCatVendor?.type === 'category'
-                                        ? 'fa-tags text-emerald-400'
-                                        : 'fa-filter text-emerald-400'
-                        } absolute left-3 top-1/2 -translate-y-1/2 text-xs`}></i>
-
-                        {catVendorSearch && (
+                        <i className="fas fa-filter absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 text-xs"></i>
+                        {(catVendorSearch || selectedCatVendor) && (
                             <button
                                 type="button"
                                 onClick={() => {
                                     setCatVendorSearch('');
                                     setSelectedCatVendor(null);
                                     setCatVendorResults([]);
-                                    setIsDropdownOpen(false);
                                 }}
                                 className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
                                 title="Clear Vendor / Category Filter"
@@ -23269,7 +23849,6 @@
                                 <i className="fas fa-times-circle text-xs"></i>
                             </button>
                         )}
-
                         {isDropdownOpen && catVendorResults.length > 0 && (
                             <div className="absolute z-30 w-full bg-slate-800 border border-slate-600 rounded-xl mt-1 shadow-2xl max-h-60 overflow-y-auto divide-y divide-slate-700/60">
                                 {catVendorResults.map((item, idx) => (
@@ -23278,20 +23857,25 @@
                                         onMouseDown={() => handleSelectOption(item)}
                                         className="px-3 py-2 cursor-pointer hover:bg-slate-700 flex items-center justify-between gap-2 text-xs sm:text-sm"
                                     >
-                                        <div className="min-w-0">
-                                            <span className="font-semibold text-slate-200 truncate block">{item.name}</span>
-                                            {item.type === 'subcategory' && item.parentName && (
-                                                <span className="text-[10px] text-slate-400 block truncate">in {item.parentName}</span>
+                                        <span className="text-slate-200 truncate">
+                                            {item.type === 'subcategory' && item.parentName ? (
+                                                <>
+                                                    <span className="text-slate-400">{item.parentName}</span>
+                                                    <span className="text-slate-500 mx-1">&rsaquo;</span>
+                                                    <span className="font-semibold text-cyan-300">{item.name}</span>
+                                                </>
+                                            ) : (
+                                                <span className="font-semibold">{item.name}</span>
                                             )}
-                                        </div>
-                                        <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase shrink-0 border ${
-                                            item.type === 'category'
-                                                ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                                        </span>
+                                        <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold uppercase shrink-0 ${
+                                            item.type === 'vendor'
+                                                ? 'bg-orange-500/15 text-orange-300 border border-orange-500/30'
                                                 : item.type === 'subcategory'
-                                                    ? 'bg-cyan-500/15 text-cyan-300 border-cyan-500/30'
-                                                    : 'bg-orange-500/15 text-orange-300 border-orange-500/30'
+                                                    ? 'bg-cyan-500/15 text-cyan-300 border border-cyan-500/30'
+                                                    : 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
                                         }`}>
-                                            {item.type === 'category' ? 'Main Cat' : item.type === 'subcategory' ? 'Sub Cat' : 'Vendor'}
+                                            {item.type === 'vendor' ? 'Vendor' : item.type === 'subcategory' ? 'Sub' : 'Cat'}
                                         </span>
                                     </div>
                                 ))}
@@ -23303,11 +23887,12 @@
         );
     });
 
-    // Component for handling the main action buttons (Compact Icon-Only Toolbar + Live Delta Sync Badge)
-    const ProductActions = memo(({ onAddNew, onBatchStock, onImport, onExport, onTemplate, onDeleteAll, userProfile, isGeneratingCode, productSyncStatus, onSyncDeltasNow, onForceFullSync }) => {
+    // Component for handling the main action buttons (Compact Icon-Only Toolbar + Live Sync Diagnostics & Cloud Parity UI)
+    const ProductActions = memo(({ onAddNew, onBatchStock, onImport, onExport, onTemplate, onDeleteAll, userProfile, isGeneratingCode, productSyncStatus, onSyncDeltasNow, onForceFullSync, onFlushPendingOps }) => {
         const [isImporting, setIsImporting] = useState(false);
         const [isSyncingCloud, setIsSyncingCloud] = useState(false);
         const [isPullingDelta, setIsPullingDelta] = useState(false);
+        const [isFlushingQueue, setIsFlushingQueue] = useState(false);
         const fileInputRef = useRef(null);
 
         const handleFileChange = (e) => {
@@ -23340,59 +23925,131 @@
             }
         };
 
+        const handleFlushQueueClick = async () => {
+            if (!onFlushPendingOps || isFlushingQueue || productSyncStatus?.isFlushingQueue) return;
+            setIsFlushingQueue(true);
+            try {
+                await onFlushPendingOps();
+            } finally {
+                setIsFlushingQueue(false);
+            }
+        };
+
         const syncMode = productSyncStatus?.mode || 'delta-live';
         const deltaReads = productSyncStatus?.deltaReadsSession || 0;
         const cachedCount = productSyncStatus?.cachedCount || 0;
+        const cloudCount = typeof productSyncStatus?.cloudProductCount === 'number' ? productSyncStatus.cloudProductCount : null;
+        const hasDrift = !!productSyncStatus?.hasCountDrift;
         const pendingWrites = productSyncStatus?.pendingWrites || 0;
+        const queuedOpsCount = productSyncStatus?.queuedOpsCount || 0;
+        const lastQueueError = productSyncStatus?.lastQueueError || '';
+        const lastReconcileMs = Number(productSyncStatus?.lastFullReconcileMs) || 0;
         const isDeltaBusy = isPullingDelta || !!productSyncStatus?.isDeltaPulling;
         const isFullSyncing = isSyncingCloud || !!productSyncStatus?.isFullSyncing;
+        const isQueueBusy = isFlushingQueue || !!productSyncStatus?.isFlushingQueue;
         const isLive = syncMode === 'delta-live' || syncMode === 'cache-ready';
+        const isParityVerified = cloudCount !== null && !hasDrift && queuedOpsCount === 0;
+
+        const parityTooltip = [
+            `Local IndexedDB: ${khrFormatter.format(cachedCount)} products`,
+            cloudCount !== null ? `Cloud Database: ${khrFormatter.format(cloudCount)} products` : 'Cloud Database: Not yet verified',
+            queuedOpsCount > 0 ? `Pending Local-to-Cloud Writes: ${queuedOpsCount}${lastQueueError ? ` (${lastQueueError})` : ''}` : 'Write Queue: 0 pending',
+            lastReconcileMs ? `Last Verified: ${new Date(lastReconcileMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : ''
+        ].filter(Boolean).join('\n');
 
         return (
             <div className="flex flex-wrap items-center justify-between sm:justify-end gap-2 shrink-0">
-                {/* Smart IndexedDB & Live Delta Sync Status Badge + Fast Delta Pull + Full Cloud Sync */}
-                <div className="flex items-center gap-1.5 bg-slate-900/90 px-2.5 py-1.5 rounded-xl border border-slate-700 text-[11px] font-semibold">
-                    <span className={`w-2 h-2 rounded-full ${
-                        pendingWrites > 0
+                {/* Phase 4: Sync Diagnostics & 1-Click Cloud Parity Verification Strip */}
+                <div className={`flex flex-wrap items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-[11px] font-semibold ${
+                    hasDrift
+                        ? 'bg-amber-950/35 border-amber-500/50'
+                        : queuedOpsCount > 0
+                            ? 'bg-blue-950/35 border-blue-500/40'
+                            : 'bg-slate-900/90 border-slate-700'
+                }`}>
+                    <span className={`w-2 h-2 rounded-full shrink-0 ${
+                        pendingWrites > 0 || isQueueBusy
                             ? 'bg-blue-400 animate-ping'
-                            : isFullSyncing || isDeltaBusy
+                            : isFullSyncing || isDeltaBusy || hasDrift
                                 ? 'bg-amber-400 animate-ping'
                                 : isLive
                                     ? 'bg-emerald-400'
                                     : 'bg-rose-400'
                     }`}></span>
-                    <span className="text-slate-300 whitespace-nowrap" title="0-Read IndexedDB Startup + Live Firebase Delta Stream (updatedAt > lastSync)">
-                        {pendingWrites > 0 ? (
-                            <span className="text-blue-300 font-bold">Saving ({pendingWrites})...</span>
+
+                    <span className="text-slate-300 whitespace-nowrap flex items-center gap-1" title={parityTooltip}>
+                        {pendingWrites > 0 || isQueueBusy ? (
+                            <span className="text-blue-300 font-bold">
+                                {isQueueBusy ? 'Flushing Queue...' : `Saving (${pendingWrites})...`}
+                            </span>
                         ) : (
                             <>
-                                <span className={isLive ? 'text-emerald-400 font-bold' : 'text-amber-400 font-bold'}>
-                                    {isLive ? 'Live' : 'Cache'}
+                                <span className={
+                                    hasDrift
+                                        ? 'text-amber-300 font-black'
+                                        : isLive
+                                            ? 'text-emerald-400 font-bold'
+                                            : 'text-amber-400 font-bold'
+                                }>
+                                    {hasDrift ? 'Drift' : isParityVerified ? '100% Sync' : (isLive ? 'Live' : 'Cache')}
                                 </span>
-                                <span className="text-slate-500 mx-1">•</span>
-                                <strong className="text-slate-200">{khrFormatter.format(cachedCount)}</strong>
-                                <span className="text-slate-500 mx-1">|</span>
-                                <span className="text-cyan-400">+{deltaReads} delta</span>
+                                <span className="text-slate-500">•</span>
+                                <span className="font-mono text-slate-200 font-bold">
+                                    {khrFormatter.format(cachedCount)}
+                                    {cloudCount !== null && (
+                                        <span className={hasDrift ? 'text-amber-300' : 'text-emerald-400'}>
+                                            /{khrFormatter.format(cloudCount)}
+                                        </span>
+                                    )}
+                                </span>
+                                {isParityVerified && (
+                                    <i className="fas fa-check-circle text-emerald-400 text-[10px]" title="Local count matches Cloud database 100%"></i>
+                                )}
+                                <span className="text-slate-500 hidden sm:inline">|</span>
+                                <span className="text-cyan-400 hidden sm:inline font-mono">+{deltaReads}Δ</span>
                             </>
                         )}
                     </span>
+
+                    {/* Queued Local-to-Cloud Writes Pill (1-Click Retry) */}
+                    {queuedOpsCount > 0 && (
+                        <button
+                            type="button"
+                            onClick={handleFlushQueueClick}
+                            disabled={isQueueBusy || isFullSyncing}
+                            title={`Retry ${queuedOpsCount} queued local-to-cloud write(s)${lastQueueError ? ` — Last error: ${lastQueueError}` : ''}`}
+                            className="px-2 py-0.5 rounded-lg bg-amber-500/20 hover:bg-amber-500 text-amber-300 hover:text-slate-950 border border-amber-500/40 text-[10px] font-black flex items-center gap-1 transition active:scale-95 disabled:opacity-50"
+                        >
+                            <i className={`fas ${isQueueBusy ? 'fa-spinner fa-spin' : 'fa-cloud-upload-alt'} text-[9px]`}></i>
+                            <span>{queuedOpsCount} Queued</span>
+                        </button>
+                    )}
+
+                    {/* Fast Delta Pull Button */}
                     <button
                         type="button"
                         onClick={handleDeltaSyncClick}
                         disabled={isDeltaBusy || isFullSyncing}
-                        title="Instant Delta Sync (Pull only latest Firebase updates to local device DB)"
-                        className="ml-1 w-6 h-6 rounded-lg bg-slate-800 hover:bg-emerald-600 text-emerald-300 hover:text-white border border-slate-600 flex items-center justify-center transition active:scale-95 disabled:opacity-50"
+                        title="Instant Delta Sync (Pull only latest Cloud updates + check delete tombstones)"
+                        className="ml-0.5 w-6 h-6 rounded-lg bg-slate-800 hover:bg-emerald-600 text-emerald-300 hover:text-white border border-slate-600 flex items-center justify-center transition active:scale-95 disabled:opacity-50"
                     >
                         <i className={`fas ${isDeltaBusy ? 'fa-spinner fa-spin text-amber-300' : 'fa-bolt'} text-[10px]`}></i>
                     </button>
+
+                    {/* 1-Click Verify & Reconcile Button */}
                     <button
                         type="button"
                         onClick={handleForceSyncClick}
                         disabled={isFullSyncing}
-                        title="Force Full Cloud Catalog Sync (Re-downloads all products to IndexedDB)"
-                        className="w-6 h-6 rounded-lg bg-slate-800 hover:bg-blue-600 text-slate-300 hover:text-white border border-slate-600 flex items-center justify-center transition active:scale-95 disabled:opacity-50"
+                        title="Verify & Reconcile with Cloud Database (Flushes pending queue, purges ghost items & restores any missing products)"
+                        className={`h-6 px-2 rounded-lg border flex items-center justify-center gap-1 text-[10px] font-black transition active:scale-95 disabled:opacity-50 ${
+                            hasDrift
+                                ? 'bg-amber-500 hover:bg-amber-400 text-slate-950 border-amber-300 shadow-sm'
+                                : 'bg-slate-800 hover:bg-blue-600 text-slate-200 hover:text-white border-slate-600'
+                        }`}
                     >
                         <i className={`fas fa-sync-alt text-[10px] ${isFullSyncing ? 'fa-spin text-amber-300' : ''}`}></i>
+                        <span className="hidden md:inline">{hasDrift ? 'Reconcile' : 'Verify'}</span>
                     </button>
                 </div>
 
@@ -24355,7 +25012,7 @@
 
     // Main ProductList component, now using client-side filtering + Smart FIFO Valuation by Shop
     const ProductList = ({ userProfile }) => {
-        const { products: allProducts, vendors, categories, shops, allPOs, allTransfers, isLoading: dataLoading, productSyncStatus, syncProductDeltasNow, forceFullProductSync } = useData();
+        const { products: allProducts, vendors, categories, shops, allPOs, allTransfers, isLoading: dataLoading, productSyncStatus, syncProductDeltasNow, forceFullProductSync, flushPendingProductOps } = useData();
         
         const [filters, setFilters] = useState({ searchTerm: '', vendorId: '', categoryName: '', subCategoryName: '', catVendorQuery: '' });
         const [focusedShopId, setFocusedShopId] = useState('ALL');
@@ -25096,8 +25753,8 @@
                                     const productData = {
                                         code: cleanCode,
                                         barcode: row.barcode || '',
-                                        name: row.name || '',
-                                        b2c: parsedB2c === true,
+                                        name: row.name || 'Unnamed Product',
+                                        b2c: parsedB2c !== null ? parsedB2c : false,
                                         category: importedMainCat,
                                         categoryName: importedMainCat,
                                         subCategory: importedSubCat,
@@ -25114,30 +25771,29 @@
                                         createdAt: firebase.firestore.FieldValue.serverTimestamp(),
                                         updatedAt: firebase.firestore.FieldValue.serverTimestamp()
                                     };
-                                    const mergedLocal = { ...productData, id: newDocRef.id };
-                                    existingByCode.set(cleanCode.toLowerCase(), mergedLocal);
+                                    const localCreated = { ...productData, id: newDocRef.id };
+                                    existingByCode.set(cleanCode.toLowerCase(), localCreated);
                                     pendingOps.push({
                                         ref: newDocRef,
                                         payload: productData,
                                         isUpdate: false,
-                                        localObj: mergedLocal
+                                        localObj: localCreated
                                     });
                                     created++;
                                 }
-                            } catch (e) {
-                                console.error("Error processing row", e);
+                            } catch (rowErr) {
+                                console.error("Import row error:", rowErr);
                                 errors++;
                             }
                         }
 
-                        // Commit all changes in fast Firestore batches of 400 + single batched IndexedDB update
+                        // Commit Firestore chunks first so failed cloud imports never leave un-synced local ghosts
+                        let failedChunks = 0;
                         if (pendingOps.length > 0) {
-                            if (window.SolarisSmartProductEngine) {
-                                window.SolarisSmartProductEngine.applyLocalProductsBatch(pendingOps.map(op => op.localObj), true);
-                                window.SolarisSmartProductEngine.trackWriteStart();
-                            }
+                            window.SolarisSmartProductEngine?.trackWriteStart();
                             try {
                                 const CHUNK_SIZE = 400;
+                                const committedLocalItems = [];
                                 for (let i = 0; i < pendingOps.length; i += CHUNK_SIZE) {
                                     const chunk = pendingOps.slice(i, i + CHUNK_SIZE);
                                     const batch = db.batch();
@@ -25145,14 +25801,49 @@
                                         if (op.isUpdate) batch.set(op.ref, op.payload, { merge: true });
                                         else batch.set(op.ref, op.payload);
                                     });
-                                    await batch.commit();
+                                    try {
+                                        await batch.commit();
+                                        chunk.forEach(op => committedLocalItems.push(op.localObj));
+                                    } catch (chunkErr) {
+                                        failedChunks += 1;
+                                        const isPerm = chunkErr?.code === 'permission-denied' || chunkErr?.code === 'invalid-argument';
+                                        if (!isPerm && window.SolarisSmartProductEngine) {
+                                            // Transient/offline failure: queue chunk ops for auto-retry and keep UI consistent
+                                            for (const op of chunk) {
+                                                committedLocalItems.push(op.localObj);
+                                                await window.SolarisSmartProductEngine.enqueuePendingProductOp({
+                                                    id: op.localObj.id,
+                                                    type: 'upsert',
+                                                    isNew: !op.isUpdate,
+                                                    payload: op.localObj,
+                                                    attempts: 1,
+                                                    lastError: chunkErr?.message || 'Import batch retry pending'
+                                                }, false);
+                                            }
+                                            window.SolarisSmartProductEngine.schedulePendingQueueFlush(6000);
+                                        } else {
+                                            errors += chunk.length;
+                                        }
+                                    }
+                                }
+                                if (committedLocalItems.length > 0 && window.SolarisSmartProductEngine) {
+                                    window.SolarisSmartProductEngine.applyLocalProductsBatch(committedLocalItems, true);
+                                    if (failedChunks === 0) {
+                                        window.SolarisSmartProductEngine.publishCatalogCountSignal(
+                                            window.SolarisSmartProductEngine.productsMap.size,
+                                            false
+                                        );
+                                    }
                                 }
                             } finally {
                                 window.SolarisSmartProductEngine?.trackWriteEnd();
                             }
                         }
 
-                        handleAction('show-message', { title: 'Import Complete', message: `${created} created, ${updated} updated, ${errors} failed.` });
+                        handleAction('show-message', {
+                            title: 'Import Complete',
+                            message: `${created} created, ${updated} updated, ${errors} failed.${failedChunks > 0 ? ` (${failedChunks} batch(es) queued for automatic cloud retry)` : ''}`
+                        });
                         resolve();
                     } catch (error) {
                         handleAction('show-message', { title: 'Import Error', message: error.message, isError: true });
@@ -25295,6 +25986,7 @@
                 if (window.SolarisSmartProductEngine) {
                     window.SolarisSmartProductEngine.productsMap.clear();
                     await window.SolarisCatalogDB.putBatch('products', [], true);
+                    await window.SolarisSmartProductEngine.publishCatalogCountSignal(0, true);
                     window.SolarisSmartProductEngine.notifyProducts();
                 }
                 handleAction('show-message', { title: 'Success', message: `All products deleted.` });
@@ -25499,6 +26191,23 @@
                             userProfile={userProfile}
                             isGeneratingCode={isGeneratingCode}
                             productSyncStatus={productSyncStatus}
+                            onFlushPendingOps={async () => {
+                                const res = await flushPendingProductOps();
+                                if (res?.ok) {
+                                    handleAction('show-message', {
+                                        title: 'Write Queue Synced',
+                                        message: res.remaining > 0
+                                            ? `Uploaded ${khrFormatter.format(res.flushed)} queued product change(s). ${khrFormatter.format(res.remaining)} write(s) remain queued for retry.`
+                                            : `All ${khrFormatter.format(res.flushed)} queued product change(s) have been committed to Cloud.`
+                                    });
+                                } else {
+                                    handleAction('show-message', {
+                                        title: 'Queue Retry Paused',
+                                        message: res?.error || 'Device appears offline. Queued writes will auto-retry when back online.',
+                                        isError: true
+                                    });
+                                }
+                            }}
                             onSyncDeltasNow={async () => {
                                 const res = await syncProductDeltasNow();
                                 if (res?.ok) {
@@ -25513,9 +26222,19 @@
                             onForceFullSync={async () => {
                                 const res = await forceFullProductSync();
                                 if (res?.ok) {
+                                    const driftNotes = [];
+                                    if (res.purgedGhosts > 0) driftNotes.push(`removed ${khrFormatter.format(res.purgedGhosts)} ghost item(s)`);
+                                    if (res.addedMissing > 0) driftNotes.push(`restored ${khrFormatter.format(res.addedMissing)} missing item(s)`);
+                                    if (res.queuedRemaining > 0) driftNotes.push(`${khrFormatter.format(res.queuedRemaining)} offline write(s) still queued`);
                                     handleAction('show-message', {
-                                        title: 'Full Cloud Catalog Sync Complete',
-                                        message: `Synchronized ${khrFormatter.format(res.count)} products from Firebase into your local IndexedDB vault.`
+                                        title: 'Cloud Parity Verified (100%)',
+                                        message: `Exact match with Cloud: ${khrFormatter.format(res.count)} products in local IndexedDB vault${driftNotes.length > 0 ? ` (${driftNotes.join(', ')})` : ''}.`
+                                    });
+                                } else {
+                                    handleAction('show-message', {
+                                        title: 'Cloud Sync Failed',
+                                        message: res?.error || 'Could not reach Cloud database. Operating on existing local cache.',
+                                        isError: true
                                     });
                                 }
                             }}
@@ -27664,7 +28383,7 @@
         const { shops } = useData();
 
         const settingConfigTabs = [
-            { id: 'general', label: 'Application Name', icon: 'fa-sliders-h' },
+            { id: 'general', label: 'General & Appearance', icon: 'fa-sliders-h' },
             { id: 'sys-config', label: 'System Health', icon: 'fa-heartbeat' }
         ];
 
@@ -28036,174 +28755,164 @@
     };
 
     const ManageCrossPromoProductsSection = ({ userProfile }) => {
-        const { crossPromoProducts, crossPromoProductsLoading } = useData();
-        const [isModalOpen, setIsModalOpen] = useState(false);
+        const { crossPromoProducts, crossPromoProductsLoading, shops } = useData();
+        const [searchTerm, setSearchTerm] = useState('');
+        const [shopFilter, setShopFilter] = useState('ALL');
+        const [showProductModal, setShowProductModal] = useState(false);
         const [editingProduct, setEditingProduct] = useState(null);
-        const [deletingProduct, setDeletingProduct] = useState(null);
-        const [isDeleting, setIsDeleting] = useState(false);
-        const [modalMessage, setModalMessage] = useState({ show: false, title: '', message: '', isError: false });
+        const [modal, setModal] = useState({ type: null, data: null });
 
-        const handleDelete = async () => {
-            if (!deletingProduct) return;
-            setIsDeleting(true);
+        const availableShops = useMemo(() => {
+            if (!userProfile || userProfile.role === 'Admin') return shops || [];
+            const assigned = userProfile.assignedShops || [];
+            return (shops || []).filter(s => assigned.includes(s.id));
+        }, [shops, userProfile]);
+
+        const filteredProducts = useMemo(() => {
+            const list = Array.isArray(crossPromoProducts) ? crossPromoProducts : [];
+            const q = searchTerm.trim().toLowerCase();
+            return list
+                .filter(p => {
+                    if (!p) return false;
+                    const assignedNames = Array.isArray(p.shops) ? p.shops : (p.shop ? [p.shop] : []);
+                    if (shopFilter !== 'ALL' && !assignedNames.includes(shopFilter)) return false;
+                    if (!q) return true;
+                    return (
+                        String(p.name || '').toLowerCase().includes(q) ||
+                        String(p.shortName || '').toLowerCase().includes(q) ||
+                        String(p.note || '').toLowerCase().includes(q)
+                    );
+                })
+                .sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
+        }, [crossPromoProducts, searchTerm, shopFilter]);
+
+        const handleDelete = async (id) => {
+            if (!id) return;
             try {
-                await db.collection("crossPromoProducts").doc(deletingProduct.id).delete();
-                setModalMessage({ show: true, title: 'Success', message: 'Product deleted.', isError: false });
-            } catch (e) {
-                console.error("Delete promo product error:", e);
-                setModalMessage({ show: true, title: 'Error', message: 'Failed to delete product.', isError: true });
-            } finally {
-                setIsDeleting(false);
-                setDeletingProduct(null);
+                await db.collection('crossPromoProducts').doc(id).delete();
+                setModal({ type: 'message', data: { title: 'Deleted', message: 'Cross promo product deleted.' } });
+            } catch (err) {
+                setModal({ type: 'message', data: { title: 'Error', message: 'Failed to delete product.', isError: true } });
             }
-        };
-
-        const calculateMargin = (price, cost) => {
-            if (!price || price <= 0) return 0;
-            return (((price - cost) / price) * 100).toFixed(1);
-        };
-
-        const formatKhrVal = (val) => {
-            const num = parseFloat(val) || 0;
-            return num.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
         };
 
         return (
             <div className="space-y-6">
-                <MessageModal
-                    show={modalMessage.show}
-                    title={modalMessage.title}
-                    message={modalMessage.message}
-                    isError={modalMessage.isError}
-                    onClose={() => setModalMessage(prev => ({ ...prev, show: false }))}
-                />
-
+                <MessageModal {...modal.data} show={modal.type === 'message'} onClose={() => setModal({ type: null })} />
                 <ConfirmationModal
-                    show={!!deletingProduct}
-                    title="Delete Product"
-                    message={`Are you sure you want to delete ${deletingProduct?.name}?`}
-                    onConfirm={handleDelete}
-                    onCancel={() => setDeletingProduct(null)}
+                    show={modal.type === 'confirmDelete'}
+                    title="Delete Promo Product"
+                    message="Are you sure you want to permanently delete this cross-promotion product?"
+                    onConfirm={() => { handleDelete(modal.data); setModal({ type: null }); }}
+                    onCancel={() => setModal({ type: null })}
                 />
 
-                {isModalOpen && (
+                {showProductModal && (
                     <CrossPromoProductModal
                         product={editingProduct}
                         userProfile={userProfile}
                         onClose={(saved, msg) => {
-                            setIsModalOpen(false);
+                            setShowProductModal(false);
                             setEditingProduct(null);
                             if (saved && msg) {
-                                setModalMessage({ show: true, title: 'Success', message: msg, isError: false });
+                                setModal({ type: 'message', data: { title: 'Success', message: msg } });
                             }
                         }}
                     />
                 )}
 
-                <Card>
-                    <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 mb-4 border-b border-slate-700 pb-3">
-                        <h2 className="text-xl font-bold text-slate-100 flex items-center gap-2">
-                            <i className="fas fa-shopping-cart text-emerald-400"></i>
-                            <span>Product Cross Promotion</span>
-                        </h2>
+                <TableCard title={`Product Cross Promotion (${filteredProducts.length})`}>
+                    <div className="mb-4 pb-4 border-b border-slate-700 flex flex-col sm:flex-row justify-between items-stretch sm:items-center gap-3">
+                        <div className="flex flex-col sm:flex-row gap-2.5 flex-1">
+                            <div className="relative flex-1 sm:max-w-xs">
+                                <input
+                                    type="text"
+                                    value={searchTerm}
+                                    onChange={e => setSearchTerm(e.target.value)}
+                                    placeholder="Search promo product..."
+                                    className="w-full bg-slate-700 text-white pl-9 pr-3 py-2 rounded-xl border border-slate-600 text-xs sm:text-sm outline-none h-[40px]"
+                                />
+                                <i className="fas fa-search absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 text-xs"></i>
+                            </div>
+                            <select
+                                value={shopFilter}
+                                onChange={e => setShopFilter(e.target.value)}
+                                className="bg-slate-700 text-white px-3 py-2 rounded-xl border border-slate-600 text-xs sm:text-sm outline-none h-[40px]"
+                            >
+                                <option value="ALL">All Shops</option>
+                                {availableShops.map(s => (
+                                    <option key={s.id} value={s.name}>{s.name}</option>
+                                ))}
+                            </select>
+                        </div>
+
                         <button
                             type="button"
-                            onClick={() => { setEditingProduct(null); setIsModalOpen(true); }}
-                            className="bg-blue-600 hover:bg-blue-500 text-white font-bold py-2 px-4 rounded-lg transition flex items-center gap-2 text-sm shadow-lg shadow-blue-900/20"
+                            onClick={() => { setEditingProduct(null); setShowProductModal(true); }}
+                            className="bg-blue-600 hover:bg-blue-500 text-white font-bold py-2 px-4 rounded-xl text-xs sm:text-sm flex items-center justify-center gap-2 shadow-lg h-[40px] shrink-0"
                         >
-                            <i className="fas fa-plus"></i>
-                            <span>Add Product</span>
+                            <i className="fas fa-plus"></i> Add Promo Product
                         </button>
                     </div>
 
-                    <div className="overflow-x-auto max-h-[600px] border border-slate-700/50 rounded-lg">
-                        <table className="w-full text-left text-sm whitespace-nowrap">
-                            <thead className="text-xs text-slate-400 uppercase bg-slate-900/80 sticky top-0 z-10 shadow-sm">
-                                <tr>
-                                    <th className="p-3">Shops</th>
-                                    <th className="p-3">Product Name</th>
-                                    <th className="p-3 text-right">Cost (៛)</th>
-                                    <th className="p-3 text-right">Price (៛)</th>
-                                    <th className="p-3 text-right">Margin (%)</th>
-                                    <th className="p-3">Note</th>
-                                    <th className="p-3 text-center">Actions</th>
-                                </tr>
-                            </thead>
-                            <tbody className="text-sm text-slate-300 divide-y divide-slate-700/50 bg-slate-800/30">
-                                {crossPromoProductsLoading ? (
+                    {crossPromoProductsLoading ? (
+                        <div className="flex justify-center p-8"><div className="loader"></div></div>
+                    ) : filteredProducts.length === 0 ? (
+                        <p className="text-center p-6 text-slate-400">No cross-promotion products found.</p>
+                    ) : (
+                        <div className="overflow-x-auto">
+                            <table className="min-w-full divide-y divide-slate-700 whitespace-nowrap">
+                                <thead className="bg-slate-900/50">
                                     <tr>
-                                        <td colSpan="7" className="p-8 text-center">
-                                            <div className="loader mx-auto"></div>
-                                        </td>
+                                        <th className="px-4 py-3 text-left text-xs font-semibold text-slate-400 uppercase">Product Name</th>
+                                        <th className="px-4 py-3 text-left text-xs font-semibold text-slate-400 uppercase">Short Name</th>
+                                        <th className="px-4 py-3 text-left text-xs font-semibold text-slate-400 uppercase">Assigned Shops</th>
+                                        <th className="px-4 py-3 text-right text-xs font-semibold text-slate-400 uppercase">Cost (៛)</th>
+                                        <th className="px-4 py-3 text-right text-xs font-semibold text-slate-400 uppercase">Price (៛)</th>
+                                        <th className="px-4 py-3 text-center text-xs font-semibold text-slate-400 uppercase">Actions</th>
                                     </tr>
-                                ) : (!crossPromoProducts || crossPromoProducts.length === 0) ? (
-                                    <tr>
-                                        <td colSpan="7" className="p-8 text-center text-slate-500 italic">
-                                            No cross promotion products configured.
-                                        </td>
-                                    </tr>
-                                ) : (
-                                    crossPromoProducts.map(p => {
-                                        const cost = parseFloat(p.cost) || 0;
-                                        const price = parseFloat(p.price) || 0;
-                                        const margin = calculateMargin(price, cost);
-                                        const marginColor = margin > 0 ? 'text-emerald-400' : margin < 0 ? 'text-red-400' : 'text-slate-400';
-                                        const shopsDisplay = (p.shops && p.shops.length > 0) ? p.shops.join(', ') : (p.shop || '');
-
+                                </thead>
+                                <tbody className="divide-y divide-slate-700">
+                                    {filteredProducts.map(prod => {
+                                        const assignedShops = Array.isArray(prod.shops) ? prod.shops : (prod.shop ? [prod.shop] : []);
                                         return (
-                                            <tr key={p.id} className="hover:bg-slate-700/60 transition-colors">
-                                                <td className="p-3 font-semibold text-blue-300 max-w-[200px] truncate" title={shopsDisplay}>
-                                                    {shopsDisplay || '-'}
+                                            <tr key={prod.id} className="hover:bg-slate-700/50 transition-colors">
+                                                <td className="px-4 py-3 text-sm font-bold text-slate-100">
+                                                    <div>{prod.name}</div>
+                                                    {prod.note && <div className="text-[11px] text-slate-400 font-normal truncate max-w-xs">{prod.note}</div>}
                                                 </td>
-                                                <td className="p-3">
-                                                    <div className="font-semibold text-slate-200">{p.name}</div>
-                                                    {p.shortName && (
-                                                        <div className="text-[10px] text-slate-400 font-mono mt-0.5 uppercase">
-                                                            {p.shortName}
-                                                        </div>
-                                                    )}
+                                                <td className="px-4 py-3 text-xs font-mono text-blue-300">{prod.shortName || '-'}</td>
+                                                <td className="px-4 py-3 text-xs text-slate-300 max-w-[220px] truncate" title={assignedShops.join(', ')}>
+                                                    {assignedShops.length > 0 ? assignedShops.join(', ') : <span className="text-slate-500 italic">None</span>}
                                                 </td>
-                                                <td className="p-3 text-right font-mono text-orange-400">
-                                                    {formatKhrVal(cost)}
-                                                </td>
-                                                <td className="p-3 text-right font-mono text-emerald-400">
-                                                    {formatKhrVal(price)}
-                                                </td>
-                                                <td className={`p-3 text-right font-mono font-bold ${marginColor}`}>
-                                                    {margin}%
-                                                </td>
-                                                <td className="p-3 text-slate-400 max-w-[220px] truncate" title={p.note || ''}>
-                                                    {p.note || '-'}
-                                                </td>
-                                                <td className="p-3 text-center">
-                                                    <div className="flex justify-center gap-2">
-                                                        <button
-                                                            type="button"
-                                                            onClick={() => { setEditingProduct(p); setIsModalOpen(true); }}
-                                                            className="p-1.5 rounded-lg text-blue-400 hover:bg-blue-900/50 transition"
-                                                            title="Edit"
-                                                        >
-                                                            <i className="fas fa-pen-to-square"></i>
-                                                        </button>
-                                                        <button
-                                                            type="button"
-                                                            onClick={() => setDeletingProduct(p)}
-                                                            disabled={isDeleting && deletingProduct?.id === p.id}
-                                                            className="p-1.5 rounded-lg text-red-400 hover:bg-red-900/50 transition disabled:opacity-50"
-                                                            title="Delete"
-                                                        >
-                                                            <i className="fas fa-trash"></i>
-                                                        </button>
-                                                    </div>
+                                                <td className="px-4 py-3 text-sm text-right font-mono text-amber-400">៛{khrFormatter.format(prod.cost || 0)}</td>
+                                                <td className="px-4 py-3 text-sm text-right font-mono font-bold text-emerald-400">៛{khrFormatter.format(prod.price || 0)}</td>
+                                                <td className="px-4 py-3 text-center space-x-3">
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => { setEditingProduct(prod); setShowProductModal(true); }}
+                                                        className="p-1.5 text-blue-400 hover:text-blue-300 hover:bg-blue-900/30 rounded-lg transition"
+                                                        title="Edit Promo Product"
+                                                    >
+                                                        <i className="fas fa-edit"></i>
+                                                    </button>
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => setModal({ type: 'confirmDelete', data: prod.id })}
+                                                        className="p-1.5 text-red-500 hover:text-red-400 hover:bg-red-900/30 rounded-lg transition"
+                                                        title="Delete Promo Product"
+                                                    >
+                                                        <i className="fas fa-trash"></i>
+                                                    </button>
                                                 </td>
                                             </tr>
                                         );
-                                    })
-                                )}
-                            </tbody>
-                        </table>
-                    </div>
-                </Card>
+                                    })}
+                                </tbody>
+                            </table>
+                        </div>
+                    )}
+                </TableCard>
             </div>
         );
     };
@@ -30839,9 +31548,10 @@ PAYWAY_BOT_TOKEN=${secretFormData.paywayBotToken || ''}`}
         );
     }
 
-    // --- NEW: General Settings (Application Name) & Receipt Template Settings Components ---
+    // --- NEW: General Settings (Application Name & Appearance Theme) & Receipt Template Settings Components ---
     const GeneralSettings = ({ userProfile }) => {
         const { systemConfig } = useData();
+        const { themePreference, resolvedTheme, setThemePreference } = useTheme();
         const [appName, setAppName] = useState('');
         const [loading, setLoading] = useState(false);
         const [modal, setModal] = useState({ type: null, data: null });
@@ -30880,6 +31590,33 @@ PAYWAY_BOT_TOKEN=${secretFormData.paywayBotToken || ''}`}
                 setLoading(false);
             }
         };
+
+        const themeOptions = [
+            {
+                id: 'system',
+                label: 'System',
+                icon: 'fa-desktop',
+                desc: `Matches your device setting automatically (Currently ${resolvedTheme === 'light' ? 'Day' : 'Night'}).`,
+                activeBorder: 'border-blue-500 bg-blue-600/15',
+                iconBadge: 'bg-blue-500/20 text-blue-400 border-blue-500/40'
+            },
+            {
+                id: 'day',
+                label: 'Day (Light)',
+                icon: 'fa-sun',
+                desc: 'Crisp, high-contrast bright surfaces ideal for well-lit counters.',
+                activeBorder: 'border-amber-500 bg-amber-500/15',
+                iconBadge: 'bg-amber-500/20 text-amber-400 border-amber-500/40'
+            },
+            {
+                id: 'night',
+                label: 'Night (Dark)',
+                icon: 'fa-moon',
+                desc: 'Low-glare dark workspace designed for evening shifts and comfort.',
+                activeBorder: 'border-indigo-500 bg-indigo-500/15',
+                iconBadge: 'bg-indigo-500/20 text-indigo-400 border-indigo-500/40'
+            }
+        ];
 
         return (
             <div className="space-y-6 max-w-2xl">
@@ -30922,6 +31659,62 @@ PAYWAY_BOT_TOKEN=${secretFormData.paywayBotToken || ''}`}
                             </button>
                         </div>
                     </form>
+                </Card>
+
+                {/* Phase 4: Appearance & Theme Selector Card */}
+                <Card className="p-5 sm:p-6">
+                    <div className="border-b border-slate-700 pb-4 mb-5 flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                            <h3 className="text-lg sm:text-xl font-bold text-slate-100 flex items-center gap-2.5">
+                                <i className={`fas ${resolvedTheme === 'light' ? 'fa-sun text-amber-400' : 'fa-moon text-indigo-400'}`}></i>
+                                <span>Appearance &amp; Theme</span>
+                            </h3>
+                            <p className="text-xs sm:text-sm text-slate-400 mt-1">
+                                Choose between System, Day, or Night mode. Synced instantly across open tabs and preserved during Clean &amp; Reload.
+                            </p>
+                        </div>
+                        <span className={`px-3 py-1 rounded-full text-xs font-bold border ${
+                            resolvedTheme === 'light'
+                                ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
+                                : 'bg-indigo-500/15 text-indigo-300 border-indigo-500/40'
+                        }`}>
+                            <i className={`fas ${resolvedTheme === 'light' ? 'fa-sun' : 'fa-moon'} mr-1.5`}></i>
+                            {resolvedTheme === 'light' ? 'Day Mode Active' : 'Night Mode Active'}
+                        </span>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                        {themeOptions.map(opt => {
+                            const isActive = themePreference === opt.id;
+                            return (
+                                <button
+                                    key={opt.id}
+                                    type="button"
+                                    onClick={() => setThemePreference(opt.id)}
+                                    className={`p-4 rounded-xl border text-left transition-all flex flex-col justify-between gap-3 active:scale-[0.98] ${
+                                        isActive
+                                            ? `${opt.activeBorder} shadow-md`
+                                            : 'bg-slate-900/50 border-slate-700 hover:border-slate-500'
+                                    }`}
+                                >
+                                    <div className="flex items-center justify-between gap-2">
+                                        <div className={`w-9 h-9 rounded-xl border flex items-center justify-center ${opt.iconBadge}`}>
+                                            <i className={`fas ${opt.icon} text-sm`}></i>
+                                        </div>
+                                        {isActive && (
+                                            <span className="text-xs font-black text-emerald-400 flex items-center gap-1">
+                                                <i className="fas fa-check-circle"></i>
+                                            </span>
+                                        )}
+                                    </div>
+                                    <div>
+                                        <div className="text-sm font-black text-slate-100">{opt.label}</div>
+                                        <p className="text-[11px] text-slate-400 mt-1 leading-snug">{opt.desc}</p>
+                                    </div>
+                                </button>
+                            );
+                        })}
+                    </div>
                 </Card>
             </div>
         );
@@ -33246,6 +34039,8 @@ PAYWAY_BOT_TOKEN=${secretFormData.paywayBotToken || ''}`}
     const EMPTY_SALE_METRICS = {
         totalSales: 0,
         transactions: 0,
+        cashTxns: 0,
+        bankTxns: 0,
         cashAmount: 0,
         bankAmount: 0,
         splitCount: 0,
@@ -33309,7 +34104,10 @@ PAYWAY_BOT_TOKEN=${secretFormData.paywayBotToken || ''}`}
             : 'cursor-default text-left';
 
         const isAnySyncing = salesLoading || tgLoading || poLoading || transfersLoading;
-        const colPadCls = isGlobal ? 'p-4 sm:p-5' : 'p-3 sm:p-3.5';
+        // Uniform Typography Tokens across Sale Summary, Purchase PO & Transfer (ITT)
+        const labelCls = 'text-xs font-semibold text-slate-400 truncate';
+        const numberCls = 'text-sm font-black font-mono leading-tight shrink-0';
+        const secPadCls = isGlobal ? 'p-4 sm:p-5' : 'p-3.5 sm:p-4';
 
         return (
             <section className={`h-full flex flex-col rounded-2xl border overflow-hidden shadow-xl transition-all ${
@@ -33318,11 +34116,9 @@ PAYWAY_BOT_TOKEN=${secretFormData.paywayBotToken || ''}`}
                     : 'bg-slate-800/90 border-slate-700/90 hover:border-slate-600'
             }`}>
                 {/* Unified Shop Location / Global Header */}
-                <div className={`${isGlobal ? 'px-4 sm:px-5 py-3.5' : 'px-3.5 sm:px-4 py-3'} border-b border-slate-700/80 flex items-center justify-between gap-2 shrink-0 ${
-                    isGlobal ? 'bg-blue-950/30' : 'bg-slate-900/60'
-                }`}>
-                    <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
-                        <div className={`${isGlobal ? 'w-9 h-9 sm:w-10 sm:h-10' : 'w-8 h-8 sm:w-9 sm:h-9'} rounded-xl flex items-center justify-center shrink-0 border ${
+                <div className="px-4 py-3 border-b border-slate-700/80 flex items-center justify-between gap-2 shrink-0 bg-slate-900/60">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                        <div className={`w-8 h-8 sm:w-9 sm:h-9 rounded-xl flex items-center justify-center shrink-0 border ${
                             isGlobal
                                 ? 'bg-blue-600/20 text-blue-400 border-blue-500/40'
                                 : 'bg-orange-500/15 text-orange-400 border-orange-500/30'
@@ -33330,16 +34126,16 @@ PAYWAY_BOT_TOKEN=${secretFormData.paywayBotToken || ''}`}
                             <i className={`fas ${isGlobal ? 'fa-globe' : 'fa-store'} text-xs sm:text-sm`}></i>
                         </div>
                         <div className="min-w-0">
-                            <h3 className={`${isGlobal ? 'text-base sm:text-lg' : 'text-sm sm:text-base'} font-black text-white truncate tracking-tight leading-tight`}>
+                            <h3 className="text-sm sm:text-base font-black text-white truncate tracking-tight leading-tight">
                                 {title}
                             </h3>
                             {subtitle && (
-                                <p className="text-[11px] sm:text-xs text-slate-400 truncate mt-0.5">{subtitle}</p>
+                                <p className="text-xs text-slate-400 truncate mt-0.5">{subtitle}</p>
                             )}
                         </div>
                     </div>
                     <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-                        <span className="text-[10px] font-mono text-slate-400 flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-slate-900/80 border border-slate-700/80">
+                        <span className="text-[11px] font-mono text-slate-400 flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-slate-900/80 border border-slate-700/80">
                             {isAnySyncing ? (
                                 <><i className="fas fa-spinner fa-spin text-blue-400"></i> Syncing</>
                             ) : (
@@ -33347,7 +34143,7 @@ PAYWAY_BOT_TOKEN=${secretFormData.paywayBotToken || ''}`}
                             )}
                         </span>
                         {badgeText && (
-                            <span className={`px-2 py-0.5 rounded-full text-[10px] sm:text-[11px] font-bold border ${
+                            <span className={`px-2 py-0.5 rounded-full text-[11px] font-bold border ${
                                 isGlobal
                                     ? 'bg-blue-500/15 text-blue-300 border-blue-500/35'
                                     : 'bg-slate-900/80 text-slate-300 border-slate-700'
@@ -33358,187 +34154,154 @@ PAYWAY_BOT_TOKEN=${secretFormData.paywayBotToken || ''}`}
                     </div>
                 </div>
 
-                {/* Integrated Single-Card 3-Column Layout (Sale Summary | Purchase PO | Transfer ITT) */}
-                <div className={`flex-1 grid grid-cols-1 ${isGlobal ? 'md:grid-cols-3 divide-y md:divide-y-0 md:divide-x' : 'sm:grid-cols-3 divide-y sm:divide-y-0 sm:divide-x'} divide-slate-700/75`}>
-                    {/* Column 1: Sale Summary */}
-                    <div className={`${colPadCls} flex flex-col justify-between space-y-2.5 min-w-0`}>
-                        <div className="flex items-center justify-between gap-1.5">
+                {/* Top Section: Sale Summary (Full Width with Inline Total Sales & Cash/Bank Txns) */}
+                <div className={`${secPadCls} border-b border-slate-700/75 space-y-2.5`}>
+                    <div className="flex items-center justify-between gap-2">
+                        <button
+                            type="button"
+                            disabled={!canOpenSales}
+                            onClick={() => triggerDrillDown('sales-report', { activeTab: 'summary' })}
+                            className={`flex items-center gap-1.5 group min-w-0 ${canOpenSales ? 'cursor-pointer' : 'cursor-default'}`}
+                            title={canOpenSales ? `Open Sale Summary for ${title}` : 'Sale Summary'}
+                        >
+                            <span className="w-6 h-6 rounded-lg bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 flex items-center justify-center text-[11px] shrink-0">
+                                <i className="fas fa-cash-register"></i>
+                            </span>
+                            <h4 className="text-xs font-black uppercase tracking-wider text-emerald-300 group-hover:text-emerald-200 transition truncate">
+                                Sale Summary
+                            </h4>
+                            {canOpenSales && (
+                                <i className="fas fa-chevron-right text-[9px] text-emerald-400/60 group-hover:translate-x-0.5 transition-transform shrink-0"></i>
+                            )}
+                        </button>
+                        {salesLoading && <i className="fas fa-spinner fa-spin text-xs text-emerald-400 shrink-0"></i>}
+                    </div>
+
+                    {/* Row 1: Inline Total Sales & Transactions (Total + Cash/Bank Txns) */}
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <button
+                            type="button"
+                            disabled={!canOpenSales}
+                            onClick={() => triggerDrillDown('sales-report', { activeTab: 'summary' })}
+                            className={`w-full bg-slate-900/60 px-3 py-2 rounded-xl border border-slate-700/60 flex items-center justify-between gap-2 min-w-0 ${saleInteractiveCls}`}
+                            title={canOpenSales ? `View Sale Summary: ៛${khrFormatter.format(Math.round(metrics.totalSales))}` : undefined}
+                        >
+                            <span className={labelCls}>Total Sales</span>
+                            <span className={`${numberCls} text-emerald-400 truncate`}>
+                                ៛{khrFormatter.format(Math.round(metrics.totalSales))}
+                            </span>
+                        </button>
+
+                        <button
+                            type="button"
+                            disabled={!canOpenSales}
+                            onClick={() => triggerDrillDown('sales-report', { activeTab: 'details' })}
+                            className={`w-full bg-slate-900/60 px-3 py-2 rounded-xl border border-slate-700/60 flex items-center justify-between gap-2 min-w-0 ${saleInteractiveCls}`}
+                            title={canOpenSales ? `Total Transactions: ${metrics.transactions} (Cash: ${metrics.cashTxns}, Bank: ${metrics.bankTxns})` : undefined}
+                        >
+                            <span className={labelCls}>Txns (Cash / Bank)</span>
+                            <span className="flex items-center gap-1.5 shrink-0 font-mono">
+                                <span className={`${numberCls} text-emerald-300`} title="Cash Transactions">
+                                    {khrFormatter.format(metrics.cashTxns)}
+                                </span>
+                                <span className="text-xs text-slate-500 font-bold">/</span>
+                                <span className={`${numberCls} text-sky-300`} title="Bank (KHQR) Transactions">
+                                    {khrFormatter.format(metrics.bankTxns)}
+                                </span>
+                                <span className="text-xs text-slate-500">({khrFormatter.format(metrics.transactions)})</span>
+                            </span>
+                        </button>
+                    </div>
+
+                    {/* Row 2: Payment Breakdown (Cash & Bank) with Txns count + Ratio Bar */}
+                    <div className="space-y-1.5">
+                        <div className="grid grid-cols-2 gap-2">
                             <button
                                 type="button"
                                 disabled={!canOpenSales}
                                 onClick={() => triggerDrillDown('sales-report', { activeTab: 'summary' })}
-                                className={`flex items-center gap-1.5 group min-w-0 ${canOpenSales ? 'cursor-pointer' : 'cursor-default'}`}
-                                title={canOpenSales ? `Open Sale Summary for ${title}` : 'Sale Summary'}
+                                className={`w-full bg-slate-900/50 px-3 py-2 rounded-xl flex items-center justify-between gap-1.5 min-w-0 ${saleInteractiveCls}`}
+                                title={canOpenSales ? `Cash Payments: ៛${khrFormatter.format(Math.round(metrics.cashAmount))} • ${metrics.cashTxns} txns (${cashPct}%)` : undefined}
                             >
-                                <span className="w-5 h-5 sm:w-6 sm:h-6 rounded-lg bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 flex items-center justify-center text-[10px] shrink-0">
-                                    <i className="fas fa-cash-register"></i>
+                                <span className={`${labelCls} flex items-center gap-1.5`}>
+                                    <i className="fas fa-money-bill-wave text-emerald-400 text-[10px] shrink-0"></i>
+                                    <span className="truncate">Cash</span>
                                 </span>
-                                <h4 className="text-[11px] font-black uppercase tracking-wider text-emerald-300 group-hover:text-emerald-200 transition truncate">
-                                    Sale Summary
-                                </h4>
-                                {canOpenSales && (
-                                    <i className="fas fa-chevron-right text-[8px] text-emerald-400/60 group-hover:translate-x-0.5 transition-transform shrink-0"></i>
-                                )}
+                                <span className={`${numberCls} text-emerald-300 truncate`}>
+                                    ៛{khrFormatter.format(Math.round(metrics.cashAmount))}
+                                </span>
                             </button>
-                            {salesLoading && <i className="fas fa-spinner fa-spin text-[10px] text-emerald-400 shrink-0"></i>}
+
+                            <button
+                                type="button"
+                                disabled={!canOpenSales}
+                                onClick={() => triggerDrillDown('sales-report', { activeTab: 'summary' })}
+                                className={`w-full bg-slate-900/50 px-3 py-2 rounded-xl flex items-center justify-between gap-1.5 min-w-0 ${saleInteractiveCls}`}
+                                title={canOpenSales ? `Bank (KHQR) Payments: ៛${khrFormatter.format(Math.round(metrics.bankAmount))} • ${metrics.bankTxns} txns (${bankPct}%)` : undefined}
+                            >
+                                <span className={`${labelCls} flex items-center gap-1.5`}>
+                                    <i className="fas fa-university text-sky-400 text-[10px] shrink-0"></i>
+                                    <span className="truncate">Bank</span>
+                                </span>
+                                <span className={`${numberCls} text-sky-300 truncate`}>
+                                    ៛{khrFormatter.format(Math.round(metrics.bankAmount))}
+                                </span>
+                            </button>
                         </div>
 
-                        <div className="space-y-2.5 flex-1 flex flex-col justify-between">
-                            {/* Total Sales & Transactions */}
-                            <div className={`${isGlobal ? 'flex items-end justify-between gap-2' : 'space-y-1.5'} pb-2 border-b border-slate-700/60`}>
-                                <button
-                                    type="button"
-                                    disabled={!canOpenSales}
-                                    onClick={() => triggerDrillDown('sales-report', { activeTab: 'summary' })}
-                                    className={`w-full min-w-0 rounded-lg px-2 py-1 -mx-1 ${saleInteractiveCls}`}
-                                    title={canOpenSales ? `View Sale Summary: ៛${khrFormatter.format(Math.round(metrics.totalSales))}` : undefined}
-                                >
-                                    <div className="text-[10px] uppercase font-bold text-slate-400">Total Sales</div>
-                                    <div className={`${isGlobal ? 'text-lg sm:text-xl' : 'text-base sm:text-[17px]'} font-black font-mono text-emerald-400 leading-tight mt-0.5 truncate`}>
-                                        ៛{khrFormatter.format(Math.round(metrics.totalSales))}
-                                    </div>
-                                </button>
-                                <button
-                                    type="button"
-                                    disabled={!canOpenSales}
-                                    onClick={() => triggerDrillDown('sales-report', { activeTab: 'details' })}
-                                    className={`${isGlobal ? 'shrink-0 text-right px-2 py-1' : 'w-full flex items-center justify-between bg-slate-900/50 px-2.5 py-1.5'} rounded-lg ${canOpenSales ? 'cursor-pointer hover:bg-slate-800/80 active:scale-[0.99] transition-all' : 'cursor-default'}`}
-                                    title={canOpenSales ? `View Sale Detail Report (${metrics.transactions} transactions)` : undefined}
-                                >
-                                    <div className="text-[10px] uppercase font-bold text-slate-400">{isGlobal ? 'Txns' : 'Transactions'}</div>
-                                    <div className={`${isGlobal ? 'text-base sm:text-lg mt-0.5' : 'text-xs sm:text-sm'} font-black font-mono text-blue-400 leading-tight`}>
-                                        {khrFormatter.format(metrics.transactions)}
-                                    </div>
-                                </button>
+                        {paymentTotal > 0 && (
+                            <div className="w-full h-1.5 bg-slate-900 rounded-full overflow-hidden flex" title={`Cash ${cashPct}% • Bank ${bankPct}%`}>
+                                <div className="bg-emerald-500 h-full transition-all duration-300" style={{ width: `${cashPct}%` }}></div>
+                                <div className="bg-sky-500 h-full transition-all duration-300" style={{ width: `${bankPct}%` }}></div>
                             </div>
-
-                            {/* Payment Breakdown: Cash / Bank + Ratio Bar */}
-                            <div className="space-y-1.5">
-                                {isGlobal ? (
-                                    <div className="grid grid-cols-2 gap-2">
-                                        <button
-                                            type="button"
-                                            disabled={!canOpenSales}
-                                            onClick={() => triggerDrillDown('sales-report', { activeTab: 'summary' })}
-                                            className={`rounded-lg px-2.5 py-1.5 bg-slate-900/50 min-w-0 ${saleInteractiveCls}`}
-                                            title={canOpenSales ? `Cash Payments: ៛${khrFormatter.format(Math.round(metrics.cashAmount))} (${cashPct}%)` : undefined}
-                                        >
-                                            <div className="flex items-center justify-between text-[10px] uppercase font-bold text-slate-400">
-                                                <span className="flex items-center gap-1">
-                                                    <i className="fas fa-money-bill-wave text-emerald-400 text-[9px]"></i>
-                                                    <span>Cash</span>
-                                                </span>
-                                                {paymentTotal > 0 && <span className="font-mono text-emerald-400/80">{cashPct}%</span>}
-                                            </div>
-                                            <div className="text-xs sm:text-sm font-black font-mono text-emerald-300 mt-0.5 truncate">
-                                                ៛{khrFormatter.format(Math.round(metrics.cashAmount))}
-                                            </div>
-                                        </button>
-                                        <button
-                                            type="button"
-                                            disabled={!canOpenSales}
-                                            onClick={() => triggerDrillDown('sales-report', { activeTab: 'summary' })}
-                                            className={`rounded-lg px-2.5 py-1.5 bg-slate-900/50 min-w-0 ${saleInteractiveCls}`}
-                                            title={canOpenSales ? `Bank (KHQR) Payments: ៛${khrFormatter.format(Math.round(metrics.bankAmount))} (${bankPct}%)` : undefined}
-                                        >
-                                            <div className="flex items-center justify-between text-[10px] uppercase font-bold text-slate-400">
-                                                <span className="flex items-center gap-1">
-                                                    <i className="fas fa-university text-sky-400 text-[9px]"></i>
-                                                    <span>Bank</span>
-                                                </span>
-                                                {paymentTotal > 0 && <span className="font-mono text-sky-400/80">{bankPct}%</span>}
-                                            </div>
-                                            <div className="text-xs sm:text-sm font-black font-mono text-sky-300 mt-0.5 truncate">
-                                                ៛{khrFormatter.format(Math.round(metrics.bankAmount))}
-                                            </div>
-                                        </button>
-                                    </div>
-                                ) : (
-                                    <div className="space-y-1">
-                                        <button
-                                            type="button"
-                                            disabled={!canOpenSales}
-                                            onClick={() => triggerDrillDown('sales-report', { activeTab: 'summary' })}
-                                            className={`w-full rounded-lg px-2.5 py-1.5 bg-slate-900/50 flex items-center justify-between gap-1.5 min-w-0 ${saleInteractiveCls}`}
-                                            title={canOpenSales ? `Cash Payments: ៛${khrFormatter.format(Math.round(metrics.cashAmount))} (${cashPct}%)` : undefined}
-                                        >
-                                            <span className="text-[11px] font-semibold text-slate-400 flex items-center gap-1 shrink-0">
-                                                <i className="fas fa-money-bill-wave text-emerald-400 text-[9px]"></i>
-                                                <span>Cash</span>
-                                            </span>
-                                            <span className="text-xs font-black font-mono text-emerald-300 truncate">
-                                                ៛{khrFormatter.format(Math.round(metrics.cashAmount))}
-                                            </span>
-                                        </button>
-                                        <button
-                                            type="button"
-                                            disabled={!canOpenSales}
-                                            onClick={() => triggerDrillDown('sales-report', { activeTab: 'summary' })}
-                                            className={`w-full rounded-lg px-2.5 py-1.5 bg-slate-900/50 flex items-center justify-between gap-1.5 min-w-0 ${saleInteractiveCls}`}
-                                            title={canOpenSales ? `Bank (KHQR) Payments: ៛${khrFormatter.format(Math.round(metrics.bankAmount))} (${bankPct}%)` : undefined}
-                                        >
-                                            <span className="text-[11px] font-semibold text-slate-400 flex items-center gap-1 shrink-0">
-                                                <i className="fas fa-university text-sky-400 text-[9px]"></i>
-                                                <span>Bank</span>
-                                            </span>
-                                            <span className="text-xs font-black font-mono text-sky-300 truncate">
-                                                ៛{khrFormatter.format(Math.round(metrics.bankAmount))}
-                                            </span>
-                                        </button>
-                                    </div>
-                                )}
-                                {paymentTotal > 0 && (
-                                    <div className="w-full h-1.5 bg-slate-900 rounded-full overflow-hidden flex" title={`Cash ${cashPct}% • Bank ${bankPct}%`}>
-                                        <div className="bg-emerald-500 h-full transition-all duration-300" style={{ width: `${cashPct}%` }}></div>
-                                        <div className="bg-sky-500 h-full transition-all duration-300" style={{ width: `${bankPct}%` }}></div>
-                                    </div>
-                                )}
-                            </div>
-
-                            {/* TG Feed: Verify / Unverified */}
-                            <div className="pt-2 border-t border-slate-700/60 space-y-1.5">
-                                <button
-                                    type="button"
-                                    disabled={!canOpenSales}
-                                    onClick={() => triggerDrillDown('sales-report', { activeTab: 'bank-state', bankStateStatusFilter: 'ALL' })}
-                                    className={`text-[10px] font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1.5 ${canOpenSales ? 'hover:text-sky-300 cursor-pointer transition' : 'cursor-default'}`}
-                                    title={canOpenSales ? 'Open Bank Statement (TG Feed)' : undefined}
-                                >
-                                    <i className={`fab fa-telegram-plane text-sky-400 ${tgLoading ? 'animate-pulse' : ''}`}></i>
-                                    <span>TG Feed</span>
-                                </button>
-                                <div className="grid grid-cols-2 gap-1.5 font-mono">
-                                    <button
-                                        type="button"
-                                        disabled={!canOpenSales}
-                                        onClick={() => triggerDrillDown('sales-report', { activeTab: 'bank-state', bankStateStatusFilter: 'VERIFIED' })}
-                                        className={`px-2 py-1 rounded-lg bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 flex items-center justify-between gap-1 ${canOpenSales ? 'hover:bg-emerald-500/25 cursor-pointer transition' : 'cursor-default'}`}
-                                        title={canOpenSales ? 'View Verified TG Feed transactions' : undefined}
-                                    >
-                                        <span className="text-[9px] font-sans font-bold uppercase text-emerald-300/80">Verify</span>
-                                        <span className="text-xs font-black">{khrFormatter.format(metrics.tgVerified)}</span>
-                                    </button>
-                                    <button
-                                        type="button"
-                                        disabled={!canOpenSales}
-                                        onClick={() => triggerDrillDown('sales-report', { activeTab: 'bank-state', bankStateStatusFilter: 'UNVERIFIED' })}
-                                        className={`px-2 py-1 rounded-lg border flex items-center justify-between gap-1 ${
-                                            metrics.tgUnverified > 0
-                                                ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
-                                                : 'bg-slate-900/70 text-slate-400 border-slate-700'
-                                        } ${canOpenSales ? 'hover:brightness-125 cursor-pointer transition' : 'cursor-default'}`}
-                                        title={canOpenSales ? 'View Unverified TG Feed transactions' : undefined}
-                                    >
-                                        <span className="text-[9px] font-sans font-bold uppercase opacity-80">Unver.</span>
-                                        <span className="text-xs font-black">{khrFormatter.format(metrics.tgUnverified)}</span>
-                                    </button>
-                                </div>
-                            </div>
-                        </div>
+                        )}
                     </div>
 
-                    {/* Column 2: Purchase PO */}
-                    <div className={`${colPadCls} flex flex-col justify-between space-y-2.5 min-w-0`}>
+                    {/* Row 3: TG Feed (Verify / Unverified) Inline */}
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-700/60">
+                        <button
+                            type="button"
+                            disabled={!canOpenSales}
+                            onClick={() => triggerDrillDown('sales-report', { activeTab: 'bank-state', bankStateStatusFilter: 'ALL' })}
+                            className={`text-xs font-semibold text-slate-400 flex items-center gap-1.5 ${canOpenSales ? 'hover:text-sky-300 cursor-pointer transition' : 'cursor-default'}`}
+                            title={canOpenSales ? 'Open Bank Statement (TG Feed)' : undefined}
+                        >
+                            <i className={`fab fa-telegram-plane text-sky-400 ${tgLoading ? 'animate-pulse' : ''}`}></i>
+                            <span>TG Feed</span>
+                        </button>
+                        <div className="flex items-center gap-2">
+                            <button
+                                type="button"
+                                disabled={!canOpenSales}
+                                onClick={() => triggerDrillDown('sales-report', { activeTab: 'bank-state', bankStateStatusFilter: 'VERIFIED' })}
+                                className={`px-2.5 py-1 rounded-lg bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 flex items-center gap-2 ${canOpenSales ? 'hover:bg-emerald-500/25 cursor-pointer transition' : 'cursor-default'}`}
+                                title={canOpenSales ? 'View Verified TG Feed transactions' : undefined}
+                            >
+                                <span className="text-xs font-semibold text-emerald-300/90">Verify</span>
+                                <span className={`${numberCls} text-emerald-300`}>{khrFormatter.format(metrics.tgVerified)}</span>
+                            </button>
+                            <button
+                                type="button"
+                                disabled={!canOpenSales}
+                                onClick={() => triggerDrillDown('sales-report', { activeTab: 'bank-state', bankStateStatusFilter: 'UNVERIFIED' })}
+                                className={`px-2.5 py-1 rounded-lg border flex items-center gap-2 ${
+                                    metrics.tgUnverified > 0
+                                        ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                                        : 'bg-slate-900/70 text-slate-400 border-slate-700'
+                                } ${canOpenSales ? 'hover:brightness-125 cursor-pointer transition' : 'cursor-default'}`}
+                                title={canOpenSales ? 'View Unverified TG Feed transactions' : undefined}
+                            >
+                                <span className="text-xs font-semibold opacity-90">Unverified</span>
+                                <span className={numberCls}>{khrFormatter.format(metrics.tgUnverified)}</span>
+                            </button>
+                        </div>
+                    </div>
+                </div>
+
+                {/* Bottom Pair: Purchase PO (Left) & Transfer ITT (Right) */}
+                <div className="flex-1 grid grid-cols-2 divide-x divide-slate-700/75">
+                    {/* Left Half: Purchase PO */}
+                    <div className={`${secPadCls} flex flex-col justify-between space-y-2.5 min-w-0`}>
                         <div className="flex items-center justify-between gap-1.5">
                             <button
                                 type="button"
@@ -33547,85 +34310,78 @@ PAYWAY_BOT_TOKEN=${secretFormData.paywayBotToken || ''}`}
                                 className={`flex items-center gap-1.5 group min-w-0 ${canOpenInventory ? 'cursor-pointer' : 'cursor-default'}`}
                                 title={canOpenInventory ? 'Open Purchase Orders in Inventory' : 'Purchase PO'}
                             >
-                                <span className="w-5 h-5 sm:w-6 sm:h-6 rounded-lg bg-purple-500/15 text-purple-400 border border-purple-500/30 flex items-center justify-center text-[10px] shrink-0">
+                                <span className="w-6 h-6 rounded-lg bg-purple-500/15 text-purple-400 border border-purple-500/30 flex items-center justify-center text-[11px] shrink-0">
                                     <i className="fas fa-shopping-cart"></i>
                                 </span>
-                                <h4 className="text-[11px] font-black uppercase tracking-wider text-purple-300 group-hover:text-purple-200 transition truncate">
+                                <h4 className="text-xs font-black uppercase tracking-wider text-purple-300 group-hover:text-purple-200 transition truncate">
                                     Purchase PO
                                 </h4>
                                 {canOpenInventory && (
-                                    <i className="fas fa-chevron-right text-[8px] text-purple-400/60 group-hover:translate-x-0.5 transition-transform shrink-0"></i>
+                                    <i className="fas fa-chevron-right text-[9px] text-purple-400/60 group-hover:translate-x-0.5 transition-transform shrink-0"></i>
                                 )}
                             </button>
-                            {poLoading && <i className="fas fa-spinner fa-spin text-[10px] text-purple-400 shrink-0"></i>}
+                            {poLoading && <i className="fas fa-spinner fa-spin text-xs text-purple-400 shrink-0"></i>}
                         </div>
 
-                        <div className={`${isGlobal ? 'grid grid-cols-2 gap-2 content-center' : 'space-y-1.5 flex flex-col justify-center'} flex-1`}>
+                        <div className="space-y-1.5 flex-1 flex flex-col justify-between">
                             <button
                                 type="button"
                                 disabled={!canOpenInventory}
                                 onClick={() => triggerDrillDown('inventory', { activeTab: 'drafts-po' })}
-                                className={`w-full bg-slate-900/50 ${isGlobal ? 'px-3 py-2.5' : 'px-2.5 py-1.5'} rounded-lg flex items-center justify-between gap-1.5 ${invInteractiveCls}`}
+                                className={`w-full bg-slate-900/50 px-2.5 py-2 rounded-lg flex items-center justify-between gap-1.5 ${invInteractiveCls}`}
                                 title={canOpenInventory ? 'Open Draft POs' : undefined}
                             >
-                                <span className="text-[11px] sm:text-xs font-semibold text-slate-400 truncate">Drafts</span>
-                                <span className="text-xs sm:text-sm font-black font-mono text-yellow-300 shrink-0">{khrFormatter.format(po.drafts)}</span>
+                                <span className={labelCls}>Drafts</span>
+                                <span className={`${numberCls} text-yellow-300`}>{khrFormatter.format(po.drafts)}</span>
                             </button>
                             <button
                                 type="button"
                                 disabled={!canOpenInventory}
                                 onClick={() => triggerDrillDown('inventory', { activeTab: 'active-po' })}
-                                className={`w-full bg-slate-900/50 ${isGlobal ? 'px-3 py-2.5' : 'px-2.5 py-1.5'} rounded-lg flex items-center justify-between gap-1.5 ${invInteractiveCls}`}
+                                className={`w-full bg-slate-900/50 px-2.5 py-2 rounded-lg flex items-center justify-between gap-1.5 ${invInteractiveCls}`}
                                 title={canOpenInventory ? 'Open Active POs' : undefined}
                             >
-                                <span className="text-[11px] sm:text-xs font-semibold text-slate-400 truncate">Active PO</span>
-                                <span className="text-xs sm:text-sm font-black font-mono text-blue-400 shrink-0">{khrFormatter.format(po.activePO)}</span>
+                                <span className={labelCls}>Active PO</span>
+                                <span className={`${numberCls} text-blue-400`}>{khrFormatter.format(po.activePO)}</span>
                             </button>
                             <button
                                 type="button"
                                 disabled={!canOpenInventory}
                                 onClick={() => triggerDrillDown('inventory', { activeTab: 'auditing-po' })}
-                                className={`w-full bg-slate-900/50 ${isGlobal ? 'px-3 py-2.5' : 'px-2.5 py-1.5'} rounded-lg flex items-center justify-between gap-1.5 ${invInteractiveCls}`}
+                                className={`w-full bg-slate-900/50 px-2.5 py-2 rounded-lg flex items-center justify-between gap-1.5 ${invInteractiveCls}`}
                                 title={canOpenInventory ? 'Open Auditing POs' : undefined}
                             >
-                                <span className="text-[11px] sm:text-xs font-semibold text-slate-400 truncate">Auditing</span>
-                                <span className="text-xs sm:text-sm font-black font-mono text-purple-300 shrink-0">{khrFormatter.format(po.auditing)}</span>
+                                <span className={labelCls}>Auditing</span>
+                                <span className={`${numberCls} text-purple-300`}>{khrFormatter.format(po.auditing)}</span>
                             </button>
                             <button
                                 type="button"
                                 disabled={!canOpenInventory}
                                 onClick={() => triggerDrillDown('inventory', { activeTab: 'audited-po' })}
-                                className={`w-full bg-slate-900/50 ${isGlobal ? 'px-3 py-2.5' : 'px-2.5 py-1.5'} rounded-lg flex items-center justify-between gap-1.5 ${invInteractiveCls}`}
+                                className={`w-full bg-slate-900/50 px-2.5 py-2 rounded-lg flex items-center justify-between gap-1.5 ${invInteractiveCls}`}
                                 title={canOpenInventory ? 'Open Audited POs' : undefined}
                             >
-                                <span className="text-[11px] sm:text-xs font-semibold text-slate-400 truncate">Audited</span>
-                                <span className="text-xs sm:text-sm font-black font-mono text-emerald-400 shrink-0">{khrFormatter.format(po.audited)}</span>
+                                <span className={labelCls}>Audited</span>
+                                <span className={`${numberCls} text-emerald-400`}>{khrFormatter.format(po.audited)}</span>
                             </button>
                             <button
                                 type="button"
                                 disabled={!canOpenInventory}
                                 onClick={() => triggerDrillDown('inventory', { activeTab: 'loss-breakage' })}
-                                className={`w-full ${isGlobal ? 'col-span-2 px-3 py-2.5' : 'px-2.5 py-1.5'} bg-rose-950/30 rounded-lg border border-rose-500/25 flex items-center justify-between gap-1.5 ${canOpenInventory ? 'cursor-pointer hover:border-rose-400/50 hover:bg-rose-950/50 active:scale-[0.99] transition-all text-left' : 'cursor-default text-left'}`}
+                                className={`w-full px-2.5 py-2 bg-rose-950/30 rounded-lg border border-rose-500/25 flex items-center justify-between gap-1.5 ${canOpenInventory ? 'cursor-pointer hover:border-rose-400/50 hover:bg-rose-950/50 active:scale-[0.99] transition-all text-left' : 'cursor-default text-left'}`}
                                 title={canOpenInventory ? `Open Loss & Breakage Reports${po.lossValue > 0 ? ` (Value: ៛${khrFormatter.format(Math.round(po.lossValue))})` : ''}` : undefined}
                             >
-                                <span className="text-[11px] sm:text-xs font-bold text-rose-300 flex items-center gap-1 truncate">
-                                    <i className="fas fa-heart-broken text-[9px] shrink-0"></i>
+                                <span className="text-xs font-semibold text-rose-300 flex items-center gap-1 truncate">
+                                    <i className="fas fa-heart-broken text-[10px] shrink-0"></i>
                                     <span className="truncate">Loss &amp; Break</span>
                                 </span>
-                                <div className="flex items-center gap-1.5 font-mono shrink-0">
-                                    {isGlobal && po.lossValue > 0 && (
-                                        <span className="text-[10px] text-rose-300/80">
-                                            (៛{khrFormatter.format(Math.round(po.lossValue))})
-                                        </span>
-                                    )}
-                                    <span className="text-xs sm:text-sm font-black text-rose-400">{khrFormatter.format(po.lossAndBreak)}</span>
-                                </div>
+                                <span className={`${numberCls} text-rose-400`}>{khrFormatter.format(po.lossAndBreak)}</span>
                             </button>
                         </div>
                     </div>
 
-                    {/* Column 3: Transfer (ITT) */}
-                    <div className={`${colPadCls} flex flex-col justify-between space-y-2.5 min-w-0`}>
+                    {/* Right Half: Transfer (ITT) */}
+                    <div className={`${secPadCls} flex flex-col justify-between space-y-2.5 min-w-0`}>
                         <div className="flex items-center justify-between gap-1.5">
                             <button
                                 type="button"
@@ -33634,55 +34390,55 @@ PAYWAY_BOT_TOKEN=${secretFormData.paywayBotToken || ''}`}
                                 className={`flex items-center gap-1.5 group min-w-0 ${canOpenInventory ? 'cursor-pointer' : 'cursor-default'}`}
                                 title={canOpenInventory ? 'Open Internal Transfers in Inventory' : 'Transfer (ITT)'}
                             >
-                                <span className="w-5 h-5 sm:w-6 sm:h-6 rounded-lg bg-cyan-500/15 text-cyan-400 border border-cyan-500/30 flex items-center justify-center text-[10px] shrink-0">
+                                <span className="w-6 h-6 rounded-lg bg-cyan-500/15 text-cyan-400 border border-cyan-500/30 flex items-center justify-center text-[11px] shrink-0">
                                     <i className="fas fa-exchange-alt"></i>
                                 </span>
-                                <h4 className="text-[11px] font-black uppercase tracking-wider text-cyan-300 group-hover:text-cyan-200 transition truncate">
+                                <h4 className="text-xs font-black uppercase tracking-wider text-cyan-300 group-hover:text-cyan-200 transition truncate">
                                     Transfer (ITT)
                                 </h4>
                                 {canOpenInventory && (
-                                    <i className="fas fa-chevron-right text-[8px] text-cyan-400/60 group-hover:translate-x-0.5 transition-transform shrink-0"></i>
+                                    <i className="fas fa-chevron-right text-[9px] text-cyan-400/60 group-hover:translate-x-0.5 transition-transform shrink-0"></i>
                                 )}
                             </button>
-                            {transfersLoading && <i className="fas fa-spinner fa-spin text-[10px] text-cyan-400 shrink-0"></i>}
+                            {transfersLoading && <i className="fas fa-spinner fa-spin text-xs text-cyan-400 shrink-0"></i>}
                         </div>
 
-                        <div className="space-y-1.5 flex-1 flex flex-col justify-center">
+                        <div className="space-y-1.5 flex-1 flex flex-col justify-start">
                             <button
                                 type="button"
                                 disabled={!canOpenInventory}
                                 onClick={() => triggerDrillDown('inventory', { activeTab: 'drafts' })}
-                                className={`w-full bg-slate-900/50 ${isGlobal ? 'px-3 py-2.5' : 'px-2.5 py-2'} rounded-lg flex items-center justify-between gap-1.5 ${invInteractiveCls}`}
+                                className={`w-full bg-slate-900/50 px-2.5 py-2 rounded-lg flex items-center justify-between gap-1.5 ${invInteractiveCls}`}
                                 title={canOpenInventory ? 'Open Draft Transfers' : undefined}
                             >
-                                <span className="text-[11px] sm:text-xs font-semibold text-slate-400 truncate">No. Drafts</span>
-                                <span className="text-sm sm:text-base font-black font-mono text-yellow-300 shrink-0">{khrFormatter.format(tr.drafts)}</span>
+                                <span className={labelCls}>No. Drafts</span>
+                                <span className={`${numberCls} text-yellow-300`}>{khrFormatter.format(tr.drafts)}</span>
                             </button>
                             <button
                                 type="button"
                                 disabled={!canOpenInventory}
                                 onClick={() => triggerDrillDown('inventory', { activeTab: 'active-transfer' })}
-                                className={`w-full bg-slate-900/50 ${isGlobal ? 'px-3 py-2.5' : 'px-2.5 py-2'} rounded-lg flex items-center justify-between gap-1.5 ${invInteractiveCls}`}
+                                className={`w-full bg-slate-900/50 px-2.5 py-2 rounded-lg flex items-center justify-between gap-1.5 ${invInteractiveCls}`}
                                 title={canOpenInventory ? 'Open Active Transfers' : undefined}
                             >
-                                <span className="text-[11px] sm:text-xs font-semibold text-slate-400 truncate">Active ITT</span>
-                                <span className="text-sm sm:text-base font-black font-mono text-cyan-400 shrink-0">{khrFormatter.format(tr.activeITT)}</span>
+                                <span className={labelCls}>Active ITT</span>
+                                <span className={`${numberCls} text-cyan-400`}>{khrFormatter.format(tr.activeITT)}</span>
                             </button>
                             <button
                                 type="button"
                                 disabled={!canOpenInventory}
                                 onClick={() => triggerDrillDown('inventory', { activeTab: 'transfer-report' })}
-                                className={`w-full bg-slate-900/50 ${isGlobal ? 'px-3 py-2.5' : 'px-2.5 py-2'} rounded-lg flex items-center justify-between gap-1.5 ${invInteractiveCls}`}
+                                className={`w-full bg-slate-900/50 px-2.5 py-2 rounded-lg flex items-center justify-between gap-1.5 ${invInteractiveCls}`}
                                 title={canOpenInventory ? 'Open Completed Transfer Log' : undefined}
                             >
-                                <span className="text-[11px] sm:text-xs font-semibold text-slate-400 truncate">Completed ITT</span>
-                                <span className="text-sm sm:text-base font-black font-mono text-emerald-400 shrink-0">{khrFormatter.format(tr.completedITT)}</span>
+                                <span className={labelCls}>Completed ITT</span>
+                                <span className={`${numberCls} text-emerald-400`}>{khrFormatter.format(tr.completedITT)}</span>
                             </button>
                         </div>
 
-                        <div className="pt-2 border-t border-slate-700/60 flex items-center justify-between text-[10px] font-mono text-slate-400">
-                            <span className="uppercase font-sans font-bold">Total ITT</span>
-                            <span className="font-black text-slate-200">{khrFormatter.format(totalTransfers)}</span>
+                        <div className="pt-2 border-t border-slate-700/60 flex items-center justify-between gap-1.5">
+                            <span className={labelCls}>Total ITT</span>
+                            <span className={`${numberCls} text-slate-200`}>{khrFormatter.format(totalTransfers)}</span>
                         </div>
                     </div>
                 </div>
@@ -34034,6 +34790,8 @@ PAYWAY_BOT_TOKEN=${secretFormData.paywayBotToken || ''}`}
                     bucket.transactions += 1;
                     bucket.cashAmount += breakdown.cashAmount;
                     bucket.bankAmount += breakdown.khqrAmount;
+                    if (breakdown.hasCash) bucket.cashTxns += 1;
+                    if (breakdown.hasBank) bucket.bankTxns += 1;
                     if (breakdown.isSplit) bucket.splitCount += 1;
                 };
 
@@ -34214,11 +34972,11 @@ PAYWAY_BOT_TOKEN=${secretFormData.paywayBotToken || ''}`}
         }, [visibleShops, visibleShopMap, allTransfers, startDate, endDate, isAdmin]);
 
         const datePresets = [
-            { id: 'today', label: 'Today', icon: 'fa-calendar-day' },
-            { id: 'thisWeek', label: 'This Week', icon: 'fa-calendar-week' },
-            { id: 'monthly', label: 'Monthly', icon: 'fa-calendar-alt' },
-            { id: 'yearly', label: 'Yearly', icon: 'fa-calendar' },
-            { id: 'custom', label: 'Custom', icon: 'fa-sliders-h' }
+            { id: 'today', label: 'Today' },
+            { id: 'thisWeek', label: 'This Week' },
+            { id: 'monthly', label: 'Monthly' },
+            { id: 'yearly', label: 'Yearly' },
+            { id: 'custom', label: 'Custom Date' }
         ];
 
         const showGlobalCard = (isAdmin || visibleShops.length > 1) && (locationFilter === 'ALL' || locationFilter === 'GLOBAL');
@@ -34256,98 +35014,82 @@ PAYWAY_BOT_TOKEN=${secretFormData.paywayBotToken || ''}`}
 
         return (
             <div className="space-y-4 sm:space-y-5">
-                {/* Smart Filter Toolbar */}
-                <Card className="p-3.5 sm:p-4">
-                    <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-                        {/* Left: Smart Date Filter Pills */}
-                        <div className="space-y-2">
-                            <div className="flex flex-wrap items-center gap-2 text-xs font-bold uppercase tracking-wider text-slate-400">
-                                <i className="fas fa-filter text-blue-400"></i>
-                                <span>Smart Date Filter</span>
-                                <span className="px-2 py-0.5 rounded-md bg-slate-900 border border-slate-700 text-[11px] font-mono text-slate-300 normal-case">
-                                    {startDate === endDate ? startDate : `${startDate} → ${endDate}`}
-                                </span>
-                                {(canOpenSales || canOpenInventory) && (
-                                    <span className="hidden sm:inline-flex items-center gap-1 text-[10px] font-medium text-slate-500 normal-case">
-                                        <i className="fas fa-hand-pointer text-blue-400/70"></i>
-                                        Click any metric to drill down
-                                    </span>
-                                )}
-                            </div>
-                            <div className="flex flex-wrap items-center gap-1.5 bg-slate-900/90 p-1 rounded-xl border border-slate-700 w-fit max-w-full">
-                                {datePresets.map(p => (
-                                    <button
-                                        key={p.id}
-                                        type="button"
-                                        onClick={() => applySmartDateFilter(p.id)}
-                                        className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition whitespace-nowrap ${
-                                            datePreset === p.id
-                                                ? 'bg-blue-600 text-white shadow-md shadow-blue-900/40'
-                                                : 'text-slate-400 hover:text-white hover:bg-slate-800'
-                                        }`}
-                                    >
-                                        <i className={`fas ${p.icon} text-[11px]`}></i>
-                                        <span>{p.label}</span>
-                                    </button>
-                                ))}
-                            </div>
-                        </div>
-
-                        {/* Right: Global / Shop Location Filter + TG Feed Sync */}
-                        <div className="flex flex-col sm:flex-row items-stretch sm:items-end gap-2">
-                            <div className="min-w-[200px]">
-                                <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-400 mb-1">
-                                    <i className="fas fa-store text-orange-400 mr-1"></i>Layout Scope
-                                </label>
-                                <select
-                                    value={locationFilter}
-                                    onChange={(e) => setLocationFilter(e.target.value)}
-                                    className="w-full bg-slate-900 text-white px-3 py-2 rounded-xl border border-slate-600 focus:border-blue-500 outline-none text-xs sm:text-sm font-bold cursor-pointer h-[38px]"
-                                >
-                                    <option value="ALL">🌐 Global + All Shops ({visibleShops.length})</option>
-                                    {(isAdmin || visibleShops.length > 1) && (
-                                        <option value="GLOBAL">🌐 Global Summary Only</option>
-                                    )}
-                                    {visibleShops.map(s => (
-                                        <option key={s.id} value={s.id}>🏪 {s.name}</option>
-                                    ))}
-                                </select>
-                            </div>
-
-                            <button
-                                type="button"
-                                disabled={tgLoading}
-                                onClick={() => refreshDashboardTgFeed(true)}
-                                className="h-[38px] px-3.5 rounded-xl bg-sky-600/20 hover:bg-sky-600 text-sky-300 hover:text-white border border-sky-500/40 text-xs font-bold flex items-center justify-center gap-1.5 transition active:scale-95 disabled:opacity-50 shrink-0"
-                                title="Sync TG Feed (Verify / Unverified) for the selected date range"
+                {/* Smart Filter Toolbar (Phase 1: Single-Line Date Dropdown + Layout Scope + Sync TG Icon) */}
+                <Card className="p-2.5 sm:p-3.5">
+                    <div className="flex flex-nowrap items-center gap-2">
+                        {/* 1. Smart Date Filter Dropdown */}
+                        <div className="relative flex-1 min-w-0">
+                            <i className="fas fa-calendar-alt text-blue-400 text-xs absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"></i>
+                            <select
+                                aria-label="Smart Date Filter"
+                                value={datePreset}
+                                onChange={(e) => applySmartDateFilter(e.target.value)}
+                                className="w-full bg-slate-900 text-white pl-8 pr-7 py-2 rounded-xl border border-slate-600 focus:border-blue-500 outline-none text-xs sm:text-sm font-bold cursor-pointer appearance-none truncate h-[38px]"
+                                title={`Active Date Range: ${startDate === endDate ? startDate : `${startDate} → ${endDate}`}`}
                             >
-                                <i className={`fas fa-sync-alt ${tgLoading ? 'fa-spin' : ''}`}></i>
-                                <span>Sync TG</span>
-                            </button>
+                                {datePresets.map(p => (
+                                    <option key={p.id} value={p.id}>
+                                        {p.id === 'custom' && datePreset === 'custom'
+                                            ? `Custom (${startDate} → ${endDate})`
+                                            : p.label}
+                                    </option>
+                                ))}
+                            </select>
+                            <i className="fas fa-chevron-down text-slate-400 text-[10px] absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none"></i>
                         </div>
+
+                        {/* 2. Layout Scope Filter Dropdown */}
+                        <div className="relative flex-1 min-w-0">
+                            <i className="fas fa-store text-orange-400 text-xs absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"></i>
+                            <select
+                                aria-label="Layout Scope Filter"
+                                value={locationFilter}
+                                onChange={(e) => setLocationFilter(e.target.value)}
+                                className="w-full bg-slate-900 text-white pl-8 pr-7 py-2 rounded-xl border border-slate-600 focus:border-blue-500 outline-none text-xs sm:text-sm font-bold cursor-pointer appearance-none truncate h-[38px]"
+                            >
+                                <option value="ALL">Global + All Shops ({visibleShops.length})</option>
+                                {(isAdmin || visibleShops.length > 1) && (
+                                    <option value="GLOBAL">Global Summary Only</option>
+                                )}
+                                {visibleShops.map(s => (
+                                    <option key={s.id} value={s.id}>{s.name}</option>
+                                ))}
+                            </select>
+                            <i className="fas fa-chevron-down text-slate-400 text-[10px] absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none"></i>
+                        </div>
+
+                        {/* 3. Sync TG Icon Button */}
+                        <button
+                            type="button"
+                            disabled={tgLoading}
+                            onClick={() => refreshDashboardTgFeed(true)}
+                            className="w-[38px] h-[38px] rounded-xl bg-sky-600/20 hover:bg-sky-600 text-sky-300 hover:text-white border border-sky-500/40 flex items-center justify-center transition active:scale-95 disabled:opacity-50 shrink-0"
+                            title="Sync TG Feed (Verify / Unverified)"
+                            aria-label="Sync TG Feed"
+                        >
+                            <i className={`fab fa-telegram-plane text-sm ${tgLoading ? 'animate-pulse' : ''}`}></i>
+                        </button>
                     </div>
 
                     {/* Custom Date Picker Inputs */}
                     {datePreset === 'custom' && (
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 mt-3.5 pt-3.5 border-t border-slate-700/80 animate-fade-in-up">
+                        <div className="grid grid-cols-2 gap-2.5 mt-2.5 pt-2.5 border-t border-slate-700/80 animate-fade-in-up">
                             <div>
-                                <label className="block text-[11px] font-bold uppercase text-slate-400 mb-1">Start Date</label>
+                                <label className="block text-[10px] font-bold uppercase text-slate-400 mb-1">Start Date</label>
                                 <input
                                     type="date"
                                     value={startDate}
                                     onChange={(e) => setStartDate(e.target.value)}
-                                    className="w-full bg-slate-900 text-slate-100 px-3 py-2 rounded-xl border border-slate-600 focus:border-blue-500 outline-none text-xs sm:text-sm"
-                                    style={{ colorScheme: 'dark' }}
+                                    className="w-full bg-slate-900 text-slate-100 px-2.5 py-1.5 rounded-xl border border-slate-600 focus:border-blue-500 outline-none text-xs sm:text-sm"
                                 />
                             </div>
                             <div>
-                                <label className="block text-[11px] font-bold uppercase text-slate-400 mb-1">End Date</label>
+                                <label className="block text-[10px] font-bold uppercase text-slate-400 mb-1">End Date</label>
                                 <input
                                     type="date"
                                     value={endDate}
                                     onChange={(e) => setEndDate(e.target.value)}
-                                    className="w-full bg-slate-900 text-slate-100 px-3 py-2 rounded-xl border border-slate-600 focus:border-blue-500 outline-none text-xs sm:text-sm"
-                                    style={{ colorScheme: 'dark' }}
+                                    className="w-full bg-slate-900 text-slate-100 px-2.5 py-1.5 rounded-xl border border-slate-600 focus:border-blue-500 outline-none text-xs sm:text-sm"
                                 />
                             </div>
                         </div>
