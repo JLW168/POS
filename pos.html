@@ -1898,7 +1898,8 @@
                     const report = {
                         ok: isOk,
                         status: isOk ? 'completed' : (isOffline ? 'offline' : 'error'),
-                        mode,
+                        mode: productResult?.mode || mode,
+                        autoHealed: Boolean(productResult?.autoHealed),
                         offline: isOffline,
                         fromCache: Boolean(productResult?.fromCache),
                         beforeCount: Number(productResult?.beforeCount) || 0,
@@ -1982,7 +1983,7 @@
                 this.notify();
                 if (typeof db.enableNetwork === 'function') db.enableNetwork().catch(() => {});
                 this.flushRetryQueue();
-                window.SolarisSmartProductEngine?.catchUpDelta?.(false);
+                window.SolarisSmartProductEngine?.catchUpDelta?.(false, { checkCloudCount: true, autoHeal: true });
             };
             const handleOffline = () => {
                 this.isOnline = false;
@@ -1993,7 +1994,7 @@
                     this.isOnline = true;
                     if (typeof db.enableNetwork === 'function') db.enableNetwork().catch(() => {});
                     this.flushRetryQueue();
-                    window.SolarisSmartProductEngine?.catchUpDelta?.(false);
+                    window.SolarisSmartProductEngine?.catchUpDelta?.(false, { checkCloudCount: true, autoHeal: true });
                 }
             };
 
@@ -2509,20 +2510,55 @@
         _lastRenderPollMs: 0,
         _lastFirestoreFetchMs: 0,
         _serverClockOffsetMs: 0,
+        _clockListeners: new Set(),
+        CAMBODIA_UTC_OFFSET_MS: 7 * 60 * 60 * 1000, // Fixed Asia/Phnom_Penh (UTC+7, no DST)
+
+        subscribeClockOffset(fn) {
+            if (typeof fn !== 'function') return () => {};
+            this._clockListeners.add(fn);
+            return () => this._clockListeners.delete(fn);
+        },
 
         syncServerClock(serverMs) {
             const parsed = Number(serverMs);
             if (!isNaN(parsed) && parsed > 1700000000000) {
+                const prevOffset = this._serverClockOffsetMs || 0;
                 const offset = parsed - Date.now();
                 // Apply smooth server-time offset to eliminate POS device clock drift on Bakong/ACLEDA Tag 99
                 if (Math.abs(offset) < 24 * 60 * 60 * 1000) {
                     this._serverClockOffsetMs = offset;
+                    const deltaMs = offset - prevOffset;
+                    if (Math.abs(deltaMs) > 2000) {
+                        this._clockListeners.forEach(fn => {
+                            try { fn(offset, deltaMs); } catch (e) {}
+                        });
+                    }
                 }
             }
         },
 
         getServerNowMs() {
             return Date.now() + (this._serverClockOffsetMs || 0);
+        },
+
+        // Convert Cambodia wall-clock components (UTC+7) to true UTC epoch ms, immune to China UTC+8 OS timezone
+        fromCambodiaWallClockToUtcMs(year, monthIndex, day, hours, mins, secs = 0) {
+            return Date.UTC(year, monthIndex, day, hours, mins, secs, 0) - this.CAMBODIA_UTC_OFFSET_MS;
+        },
+
+        // Format any UTC epoch ms in fixed Cambodia time (UTC+7) regardless of POS device OS timezone
+        formatCambodiaTime(ms, use24Hour = true) {
+            const num = Number(ms);
+            if (!isFinite(num) || num <= 0) return '';
+            const d = new Date(num + this.CAMBODIA_UTC_OFFSET_MS);
+            const pad = (n) => String(n).padStart(2, '0');
+            const h24 = d.getUTCHours();
+            const m = pad(d.getUTCMinutes());
+            const s = pad(d.getUTCSeconds());
+            if (use24Hour) return `${pad(h24)}:${m}:${s}`;
+            const ampm = h24 >= 12 ? 'PM' : 'AM';
+            const h12 = h24 % 12 || 12;
+            return `${pad(h12)}:${m}:${s} ${ampm}`;
         },
 
         normalizeChatId(chatId) {
@@ -2905,13 +2941,12 @@
 
             const normalizedRef = this.normalizeEpochMs(referenceMs);
             const refMs = normalizedRef > 0 ? normalizedRef : this.getServerNowMs();
-            const refDate = new Date(refMs);
-            const currentYear = refDate.getFullYear();
+            const refCambodia = new Date(refMs + this.CAMBODIA_UTC_OFFSET_MS);
+            const currentYear = refCambodia.getUTCFullYear();
             const monthNames = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
 
-            const buildResult = (constructedDate, hasExplicitSeconds) => {
-                if (!constructedDate || isNaN(constructedDate.getTime())) return invalid;
-                const startMs = constructedDate.getTime();
+            const buildResult = (startMs, hasExplicitSeconds) => {
+                if (!isFinite(startMs) || startMs <= 1000000000000) return invalid;
                 if (hasExplicitSeconds) {
                     return { parsed: true, timestampMs: startMs, rangeStartMs: startMs, rangeEndMs: startMs, hasSeconds: true };
                 }
@@ -2937,7 +2972,7 @@
                 return { hours, mins, secs, hasSecs };
             };
 
-            // 1. "Dec 01, 05:30 PM" or "Dec 01, 2026 05:30:15 PM"
+            // 1. "Dec 01, 05:30 PM" or "Dec 01, 2026 05:30:15 PM" (ABA Cambodia UTC+7)
             const monthDayTimeMatch = clean.match(/^([A-Za-z]{3,9})\s+(\d{1,2})(?:[,\s]+(\d{4}))?,?\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?$/i);
             if (monthDayTimeMatch) {
                 const mIdx = monthNames.indexOf(monthDayTimeMatch[1].slice(0, 3).toLowerCase());
@@ -2945,18 +2980,21 @@
                 if (mIdx !== -1 && t) {
                     const day = parseInt(monthDayTimeMatch[2], 10);
                     const year = monthDayTimeMatch[3] ? parseInt(monthDayTimeMatch[3], 10) : currentYear;
-                    const constructed = new Date(year, mIdx, day, t.hours, t.mins, t.secs, 0);
-                    if (!isNaN(constructed.getTime())) {
+                    let startMs = this.fromCambodiaWallClockToUtcMs(year, mIdx, day, t.hours, t.mins, t.secs);
+                    if (isFinite(startMs)) {
                         if (!monthDayTimeMatch[3]) {
-                            if (constructed.getTime() - refMs > 60 * 24 * 60 * 60 * 1000) constructed.setFullYear(year - 1);
-                            else if (refMs - constructed.getTime() > 300 * 24 * 60 * 60 * 1000) constructed.setFullYear(year + 1);
+                            if (startMs - refMs > 60 * 24 * 60 * 60 * 1000) {
+                                startMs = this.fromCambodiaWallClockToUtcMs(year - 1, mIdx, day, t.hours, t.mins, t.secs);
+                            } else if (refMs - startMs > 300 * 24 * 60 * 60 * 1000) {
+                                startMs = this.fromCambodiaWallClockToUtcMs(year + 1, mIdx, day, t.hours, t.mins, t.secs);
+                            }
                         }
-                        return buildResult(constructed, t.hasSecs);
+                        return buildResult(startMs, t.hasSecs);
                     }
                 }
             }
 
-            // 2. "01-Dec-2026 05:30 PM" or "01 Dec 2026, 17:30:00"
+            // 2. "01-Dec-2026 05:30 PM" or "01 Dec 2026, 17:30:00" (ABA Cambodia UTC+7)
             const dayMonthTimeMatch = clean.match(/^(\d{1,2})[\s\-\/]([A-Za-z]{3,9})(?:[\s\-\/,]+(\d{4}))?,?\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?$/i);
             if (dayMonthTimeMatch) {
                 const mIdx = monthNames.indexOf(dayMonthTimeMatch[2].slice(0, 3).toLowerCase());
@@ -2964,18 +3002,21 @@
                 if (mIdx !== -1 && t) {
                     const day = parseInt(dayMonthTimeMatch[1], 10);
                     const year = dayMonthTimeMatch[3] ? parseInt(dayMonthTimeMatch[3], 10) : currentYear;
-                    const constructed = new Date(year, mIdx, day, t.hours, t.mins, t.secs, 0);
-                    if (!isNaN(constructed.getTime())) {
+                    let startMs = this.fromCambodiaWallClockToUtcMs(year, mIdx, day, t.hours, t.mins, t.secs);
+                    if (isFinite(startMs)) {
                         if (!dayMonthTimeMatch[3]) {
-                            if (constructed.getTime() - refMs > 60 * 24 * 60 * 60 * 1000) constructed.setFullYear(year - 1);
-                            else if (refMs - constructed.getTime() > 300 * 24 * 60 * 60 * 1000) constructed.setFullYear(year + 1);
+                            if (startMs - refMs > 60 * 24 * 60 * 60 * 1000) {
+                                startMs = this.fromCambodiaWallClockToUtcMs(year - 1, mIdx, day, t.hours, t.mins, t.secs);
+                            } else if (refMs - startMs > 300 * 24 * 60 * 60 * 1000) {
+                                startMs = this.fromCambodiaWallClockToUtcMs(year + 1, mIdx, day, t.hours, t.mins, t.secs);
+                            }
                         }
-                        return buildResult(constructed, t.hasSecs);
+                        return buildResult(startMs, t.hasSecs);
                     }
                 }
             }
 
-            // 3. "YYYY-MM-DD HH:MM[:SS] [AM|PM]" or ISO-like
+            // 3. "YYYY-MM-DD HH:MM[:SS] [AM|PM]" or ISO-like (ABA Cambodia UTC+7)
             const ymdTimeMatch = clean.match(/^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})[T\s,]+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?$/i);
             if (ymdTimeMatch) {
                 const t = resolveHour(ymdTimeMatch[4], ymdTimeMatch[5], ymdTimeMatch[6], ymdTimeMatch[7]);
@@ -2983,11 +3024,11 @@
                 const month = parseInt(ymdTimeMatch[2], 10);
                 const day = parseInt(ymdTimeMatch[3], 10);
                 if (t && month >= 1 && month <= 12 && day >= 1 && day <= 31) {
-                    return buildResult(new Date(year, month - 1, day, t.hours, t.mins, t.secs, 0), t.hasSecs);
+                    return buildResult(this.fromCambodiaWallClockToUtcMs(year, month - 1, day, t.hours, t.mins, t.secs), t.hasSecs);
                 }
             }
 
-            // 4. "DD/MM/YYYY HH:MM[:SS] [AM|PM]" or "DD-MM-YY HH:MM"
+            // 4. "DD/MM/YYYY HH:MM[:SS] [AM|PM]" or "DD-MM-YY HH:MM" (ABA Cambodia UTC+7)
             const dmyTimeMatch = clean.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})[\s,]+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?$/i);
             if (dmyTimeMatch) {
                 const t = resolveHour(dmyTimeMatch[4], dmyTimeMatch[5], dmyTimeMatch[6], dmyTimeMatch[7]);
@@ -2997,30 +3038,39 @@
                 if (year < 100) year += 2000;
                 if (day <= 12 && month > 12) { const tmp = day; day = month; month = tmp; }
                 if (t && month >= 1 && month <= 12 && day >= 1 && day <= 31) {
-                    return buildResult(new Date(year, month - 1, day, t.hours, t.mins, t.secs, 0), t.hasSecs);
+                    return buildResult(this.fromCambodiaWallClockToUtcMs(year, month - 1, day, t.hours, t.mins, t.secs), t.hasSecs);
                 }
             }
 
-            // 5. Time-only "05:30 PM" or "17:30:12" (anchored to reference day with midnight rollover guard)
+            // 5. Time-only "05:30 PM" or "17:30:12" (anchored to Cambodia reference day with midnight rollover guard)
             const timeOnlyMatch = clean.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?$/i);
             if (timeOnlyMatch) {
                 const t = resolveHour(timeOnlyMatch[1], timeOnlyMatch[2], timeOnlyMatch[3], timeOnlyMatch[4]);
                 if (t) {
-                    const constructed = new Date(refDate.getFullYear(), refDate.getMonth(), refDate.getDate(), t.hours, t.mins, t.secs, 0);
-                    if (constructed.getTime() - refMs > 6 * 60 * 60 * 1000) {
-                        constructed.setDate(constructed.getDate() - 1);
+                    let startMs = this.fromCambodiaWallClockToUtcMs(
+                        refCambodia.getUTCFullYear(),
+                        refCambodia.getUTCMonth(),
+                        refCambodia.getUTCDate(),
+                        t.hours,
+                        t.mins,
+                        t.secs
+                    );
+                    if (startMs - refMs > 6 * 60 * 60 * 1000) {
+                        startMs -= 24 * 60 * 60 * 1000;
                     }
-                    return buildResult(constructed, t.hasSecs);
+                    return buildResult(startMs, t.hasSecs);
                 }
             }
 
-            // 6. Native Date.parse fallback (only when an explicit time component is present)
+            // 6. Native Date.parse fallback (anchor to Cambodia +0700 when no explicit timezone is present)
             if (/\d{1,2}:\d{2}/.test(clean)) {
                 const hasYear = /\b20\d{2}\b/.test(clean);
-                const nativeParsed = Date.parse(hasYear ? clean : `${clean} ${currentYear}`);
+                const hasTz = /(?:Z|GMT|UTC|[+-]\d{2}:?\d{2})\s*$/i.test(clean);
+                const baseStr = hasYear ? clean : `${clean} ${currentYear}`;
+                const nativeParsed = Date.parse(hasTz ? baseStr : `${baseStr} +0700`);
                 if (!isNaN(nativeParsed) && nativeParsed > 1000000000000) {
                     const hasExplicitSecs = /\d{1,2}:\d{2}:\d{2}/.test(clean);
-                    return buildResult(new Date(nativeParsed), hasExplicitSecs);
+                    return buildResult(nativeParsed, hasExplicitSecs);
                 }
             }
 
@@ -3975,6 +4025,25 @@
                 });
             } catch (e) { return []; }
         },
+        async getAllKeys(storeName) {
+            try {
+                const idb = await this.open();
+                return await new Promise((resolve, reject) => {
+                    const store = idb.transaction(storeName, 'readonly').objectStore(storeName);
+                    if (typeof store.getAllKeys === 'function') {
+                        const req = store.getAllKeys();
+                        req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+                        req.onerror = () => reject(req.error);
+                    } else {
+                        const req = store.getAll();
+                        req.onsuccess = () => resolve(
+                            (Array.isArray(req.result) ? req.result : []).map(item => item?.id).filter(Boolean)
+                        );
+                        req.onerror = () => reject(req.error);
+                    }
+                });
+            } catch (e) { return []; }
+        },
         async putBatch(storeName, items = [], replaceAll = false) {
             if (!Array.isArray(items)) return;
             try {
@@ -4082,9 +4151,12 @@
         isInitialized: false,
         isSyncing: false,
         lastServerWatermarkMs: 0,
+        lastKnownSoftDeletedCount: 0,
         _notifyTimer: null,
         _metaSaveTimer: null,
         _lastCatchUpMs: 0,
+        _lastCountCheckMs: 0,
+        _lastAutoHealMs: 0,
         _reconcilePromise: null,
         _cacheLoadPromise: null,
         _cacheLoaded: false,
@@ -4234,8 +4306,9 @@
             this.isInitialized = true;
             this._initPromise = (async () => {
                 try {
-                    const [lastSyncMsRaw] = await Promise.all([
+                    const [lastSyncMsRaw, softDeletedCountRaw] = await Promise.all([
                         window.SolarisCatalogDB.getMeta('products_last_sync_ms'),
+                        window.SolarisCatalogDB.getMeta('products_soft_deleted_count'),
                         this._cacheLoadPromise
                             ? this._cacheLoadPromise
                             : (!this._cacheLoaded || this.productsMap.size === 0
@@ -4244,6 +4317,7 @@
                     ]);
                     const lastSyncMs = Number(lastSyncMsRaw) || 0;
                     this.lastServerWatermarkMs = lastSyncMs;
+                    this.lastKnownSoftDeletedCount = Math.max(0, Number(softDeletedCountRaw) || 0);
 
                     if (this.productsMap.size > 0) {
                         this._retryAttempt = 0;
@@ -4254,8 +4328,8 @@
                             this._bgInitTimer = null;
                             if (!this.isInitialized) return;
                             this.startDeltaListener(lastSyncMs || (Date.now() - 300000));
-                            // Defer background server-first delta catch-up so low-RAM devices stay 100% responsive on first paint
-                            this.catchUpDelta(false);
+                            // Defer background server-first delta catch-up + lightweight count-parity self-heal
+                            this.catchUpDelta(false, { checkCloudCount: true, autoHeal: true });
                         }, bgDelay);
                     } else {
                         this.setStatus('loading', { error: '', progressText: 'Loading catalog from Firebase Cloud...' });
@@ -4355,14 +4429,22 @@
                 Number(p.price) || 0,
                 Number(p.cost) || 0,
                 p.category || p.categoryName || '',
-                p.vendorId || '',
-                p.vendorName || p.vendor || p.brand || '',
+                p.vendorId || p.vendorName || p.vendor || p.brand || '',
                 p.imageUrl || p.image || p.photoUrl || '',
                 Number(p.minStock) || 0,
-                p.status || '',
                 this._serializeNumMap(p.stockByShop),
-                this._serializeNumMap(p.priceByShop)
+                this._serializeNumMap(p.priceByShop),
+                p.status || ''
             ].join('|');
+        },
+
+        isZombieProductDoc(docData) {
+            if (!docData || typeof docData !== 'object') return false;
+            const hasName = Boolean(String(docData.name || '').trim());
+            const hasCode = Boolean(String(docData.code || '').trim());
+            const hasBarcode = Boolean(String(docData.barcode || '').trim()) || (Array.isArray(docData.barcodes) && docData.barcodes.length > 0);
+            const hasPrice = docData.price !== undefined && docData.price !== null && docData.price !== '';
+            return !hasName && !hasCode && !hasBarcode && !hasPrice;
         },
 
         isSoftDeletedProduct(docData) {
@@ -4370,7 +4452,8 @@
             if (docData.isDeleted === true || docData.deleted === true) return true;
             if (docData.deletedAt) return true;
             const st = String(docData.status || '').trim().toLowerCase();
-            return st === 'deleted' || st === 'removed';
+            if (st === 'deleted' || st === 'removed') return true;
+            return this.isZombieProductDoc(docData);
         },
 
         // Translate raw Firebase / network errors into clear, actionable cashier messages
@@ -4572,6 +4655,95 @@
             }
         },
 
+        // Phase 3: Safe Local -> Cloud stock sync using update() ONLY (never set+merge) so deleted SKUs
+        // can never be resurrected as broken zombie documents in Cloud and never block sales/voids.
+        async syncCloudStockDeltas(adjustments = [], contextLabel = 'Stock Sync') {
+            if (!Array.isArray(adjustments) || adjustments.length === 0) {
+                return { updated: 0, skippedDeleted: 0 };
+            }
+
+            // Aggregate deltas by (productId, shopId) to avoid redundant writes for duplicate lines
+            const aggregated = new Map();
+            for (let i = 0; i < adjustments.length; i++) {
+                const adj = adjustments[i];
+                const productId = String(adj?.productId || '').trim();
+                const shopId = String(adj?.shopId || '').trim();
+                const qtyDelta = Number(adj?.qtyDelta) || 0;
+                if (!productId || !shopId || qtyDelta === 0) continue;
+                const key = `${productId}__${shopId}`;
+                const existing = aggregated.get(key);
+                if (existing) {
+                    existing.qtyDelta += qtyDelta;
+                } else {
+                    aggregated.set(key, { productId, shopId, qtyDelta });
+                }
+            }
+
+            const entries = Array.from(aggregated.values()).filter(e => e.qtyDelta !== 0);
+            if (entries.length === 0) return { updated: 0, skippedDeleted: 0 };
+
+            let updated = 0;
+            let skippedDeleted = 0;
+            const ghostIdsToPrune = [];
+
+            await Promise.all(entries.map(async ({ productId, shopId, qtyDelta }) => {
+                const prodRef = db.collection('products').doc(productId);
+                const runUpdate = () => {
+                    if (firebase?.firestore?.FieldPath) {
+                        return prodRef.update(
+                            new firebase.firestore.FieldPath('stockByShop', shopId),
+                            firebase.firestore.FieldValue.increment(qtyDelta),
+                            'updatedAt',
+                            firebase.firestore.FieldValue.serverTimestamp()
+                        );
+                    }
+                    return prodRef.update({
+                        [`stockByShop.${shopId}`]: firebase.firestore.FieldValue.increment(qtyDelta),
+                        updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+                    });
+                };
+
+                try {
+                    const writer = () => runUpdate().catch((err) => {
+                        const code = String(err?.code || '').toLowerCase();
+                        const msg = String(err?.message || '').toLowerCase();
+                        if (code.includes('not-found') || msg.includes('no document to update')) {
+                            return { __notFound: true };
+                        }
+                        throw err;
+                    });
+                    const res = window.SolarisSyncEngine?.trackWrite
+                        ? await window.SolarisSyncEngine.trackWrite(`${contextLabel} (${productId})`, writer, 3)
+                        : await writer();
+
+                    if (res && res.__notFound) {
+                        skippedDeleted += 1;
+                        ghostIdsToPrune.push(productId);
+                    } else {
+                        updated += 1;
+                    }
+                } catch (err) {
+                    console.warn(`[SolarisSmartProductEngine] Stock update queued/failed for ${productId}:`, err?.code || err?.message);
+                }
+            }));
+
+            // Prune any ghost SKU confirmed missing in Cloud from local memory + IndexedDB
+            if (ghostIdsToPrune.length > 0) {
+                let removedAny = false;
+                ghostIdsToPrune.forEach((gid) => {
+                    if (this.productsMap.has(gid)) {
+                        this.productsMap.delete(gid);
+                        this._fingerprints.delete(gid);
+                        removedAny = true;
+                    }
+                });
+                window.SolarisCatalogDB.deleteBatch('products', ghostIdsToPrune);
+                if (removedAny) this.notify(false);
+            }
+
+            return { updated, skippedDeleted };
+        },
+
         startDeltaListener(sinceMs) {
             if (this.unsubDelta) { try { this.unsubDelta(); } catch (e) {} }
             // Use 5-minute safety overlap to eliminate device-vs-server clock skew gaps
@@ -4670,9 +4842,14 @@
             }
 
             const startedAt = performance.now();
-            const checkCloudCount = Boolean(options?.checkCloudCount);
+            const wantCloudCount = Boolean(options?.checkCloudCount);
+            const shouldCheckCloudCount = wantCloudCount && (force || (now - this._lastCountCheckMs) >= 60000);
+            const autoHeal = options?.autoHeal !== false;
             const onProgress = typeof options?.onProgress === 'function' ? options.onProgress : null;
             this._lastCatchUpMs = now;
+            if (shouldCheckCloudCount) {
+                this._lastCountCheckMs = now;
+            }
 
             if (typeof navigator !== 'undefined' && !navigator.onLine) {
                 return {
@@ -4706,7 +4883,7 @@
                 const query = db.collection('products').where('updatedAt', '>', safeSince);
                 const [deltaSnap, countRes] = await Promise.all([
                     this.safeServerGet(query, 2, true),
-                    checkCloudCount ? this.getCloudProductCount() : Promise.resolve(null)
+                    shouldCheckCloudCount ? this.getCloudProductCount() : Promise.resolve(null)
                 ]);
 
                 const fromCache = Boolean(deltaSnap?.metadata?.fromCache);
@@ -4780,18 +4957,54 @@
 
                 const localCount = this.productsMap.size;
                 const countVerified = Boolean(countRes?.ok && typeof countRes.count === 'number');
-                const cloudCount = countVerified ? countRes.count : localCount;
+                const rawCloudCount = countVerified ? countRes.count : localCount;
+                const adjustedCloudCount = countVerified
+                    ? Math.max(0, rawCloudCount - (this.lastKnownSoftDeletedCount || 0))
+                    : localCount;
                 const estimatedReads = Math.max(1, (deltaSnap?.docs?.length || 0)) + (Number(countRes?.estimatedReads) || 0);
+                const hasCountMismatch = Boolean(countVerified && adjustedCloudCount !== localCount);
+
+                // Phase 2 Auto Self-Healing: if Cloud count !== POS Local count, automatically run a full server reconcile
+                const canAutoHealNow = Boolean(
+                    hasCountMismatch &&
+                    autoHeal &&
+                    !fromCache &&
+                    (force || (Date.now() - this._lastAutoHealMs) >= 30000)
+                );
+                if (canAutoHealNow) {
+                    this._lastAutoHealMs = Date.now();
+                    if (onProgress) {
+                        try {
+                            onProgress({
+                                stage: 'reconciling',
+                                message: `Count mismatch (Cloud ${adjustedCloudCount} vs Local ${localCount}) — auto-reconciling...`
+                            });
+                        } catch (e) {}
+                    }
+                    const healedRes = await this.reconcileWithCloud({
+                        mode: 'full',
+                        force: true,
+                        onProgress
+                    });
+                    if (healedRes?.ok) {
+                        return {
+                            ...healedRes,
+                            autoHealed: true,
+                            estimatedReads: (Number(healedRes.estimatedReads) || 0) + estimatedReads
+                        };
+                    }
+                }
 
                 return {
                     ok: true,
                     mode: 'delta',
+                    autoHealed: false,
                     fromCache,
                     beforeCount,
-                    cloudCount,
+                    cloudCount: adjustedCloudCount,
                     localCount,
                     countVerified,
-                    countMismatch: countVerified && cloudCount !== localCount,
+                    countMismatch: hasCountMismatch,
                     estimatedReads,
                     addedCount,
                     updatedCount,
@@ -4833,7 +5046,7 @@
             const onProgress = typeof options?.onProgress === 'function' ? options.onProgress : null;
 
             if (mode !== 'full' && this.productsMap.size > 0 && this.lastServerWatermarkMs > 0) {
-                return await this.catchUpDelta(force, { checkCloudCount: true, onProgress });
+                return await this.catchUpDelta(force, { checkCloudCount: true, autoHeal: true, onProgress });
             }
             if (this._reconcilePromise) {
                 return await this._reconcilePromise;
@@ -4901,9 +5114,10 @@
                             query = query.startAfter(lastDoc);
                         }
 
-                        const pageSnap = await this.safeServerGet(query, 2, true);
-                        if (pageSnap.metadata?.fromCache) {
-                            fromCache = true;
+                        // Strict server-only page read: never fall back to partial local cache during full reconciliation
+                        const pageSnap = await this.safeServerGet(query, 3, false);
+                        if (pageSnap?.metadata?.fromCache) {
+                            throw new Error('Firestore returned a cached page during full cloud sync — server fetch required.');
                         }
 
                         const docs = pageSnap.docs || [];
@@ -4937,32 +5151,10 @@
                         await new Promise(r => setTimeout(r, 0));
                     }
 
-                    // Safety guard: never wipe local catalog if an empty snapshot came strictly from cache
-                    if (fetchedDocs.length === 0 && fromCache && beforeCount > 0) {
-                        return {
-                            ok: false,
-                            mode: 'full',
-                            fromCache: true,
-                            error: 'Firestore returned cached empty snapshot — preserved local cached catalog.',
-                            beforeCount,
-                            cloudCount: beforeCount,
-                            localCount: beforeCount,
-                            countVerified: false,
-                            countMismatch: false,
-                            estimatedReads: 0,
-                            addedCount: 0,
-                            updatedCount: 0,
-                            deletedCount: 0,
-                            count: beforeCount,
-                            samples: { added: [], updated: [], deleted: [] },
-                            durationMs: Math.round(performance.now() - startedAt),
-                            syncedAt: Date.now()
-                        };
-                    }
-
                     const cloudIds = new Set();
                     const toPut = [];
                     const deletedIds = [];
+                    const deletedIdSet = new Set();
                     const addedSamples = [];
                     const updatedSamples = [];
                     const deletedSamples = [];
@@ -4971,6 +5163,20 @@
                     let deletedCount = 0;
                     let cloudActiveCount = 0;
                     let maxTs = 0;
+
+                    const queueDelete = (id, sampleProd = null) => {
+                        if (!id || deletedIdSet.has(id)) return;
+                        deletedIdSet.add(id);
+                        deletedIds.push(id);
+                        deletedCount++;
+                        if (sampleProd && deletedSamples.length < 10) {
+                            deletedSamples.push({
+                                id,
+                                code: sampleProd?.code || '',
+                                name: sampleProd?.name || 'Removed Product'
+                            });
+                        }
+                    };
 
                     for (let i = 0; i < fetchedDocs.length; i++) {
                         const doc = fetchedDocs[i];
@@ -4983,11 +5189,10 @@
                                 const prev = this.productsMap.get(doc.id);
                                 this.productsMap.delete(doc.id);
                                 this._fingerprints.delete(doc.id);
-                                deletedIds.push(doc.id);
-                                deletedCount++;
-                                if (deletedSamples.length < 10) {
-                                    deletedSamples.push({ id: doc.id, code: prev?.code || d.code || '', name: prev?.name || d.name || 'Deleted Product' });
-                                }
+                                queueDelete(doc.id, {
+                                    code: prev?.code || d.code || '',
+                                    name: prev?.name || d.name || 'Deleted Product'
+                                });
                             }
                             continue;
                         }
@@ -5021,17 +5226,26 @@
                         }
                     }
 
-                    // Prune hard-deleted ghost products only after all paginated server batches succeeded
-                    if (!fromCache) {
-                        for (const [localId, localProd] of Array.from(this.productsMap.entries())) {
-                            if (!cloudIds.has(localId)) {
-                                this.productsMap.delete(localId);
-                                this._fingerprints.delete(localId);
-                                deletedIds.push(localId);
-                                deletedCount++;
-                                if (deletedSamples.length < 10) {
-                                    deletedSamples.push({ id: localId, code: localProd?.code || '', name: localProd?.name || 'Removed Product' });
+                    // Prune hard-deleted ghost products from BOTH memory (productsMap) and IndexedDB (SolarisCatalogDB)
+                    for (const [localId, localProd] of Array.from(this.productsMap.entries())) {
+                        if (!cloudIds.has(localId)) {
+                            this.productsMap.delete(localId);
+                            this._fingerprints.delete(localId);
+                            queueDelete(localId, localProd);
+                        }
+                    }
+
+                    // Deep-verify all IndexedDB keys so orphan ghost records outside productsMap are also purged
+                    const storedIdbKeys = await window.SolarisCatalogDB.getAllKeys('products');
+                    if (Array.isArray(storedIdbKeys) && storedIdbKeys.length > 0) {
+                        for (let i = 0; i < storedIdbKeys.length; i++) {
+                            const idbKey = storedIdbKeys[i];
+                            if (idbKey && !cloudIds.has(idbKey)) {
+                                if (this.productsMap.has(idbKey)) {
+                                    this.productsMap.delete(idbKey);
+                                    this._fingerprints.delete(idbKey);
                                 }
+                                queueDelete(idbKey, { code: '', name: `Orphan Cache (${idbKey})` });
                             }
                         }
                     }
@@ -5047,7 +5261,12 @@
                         ? maxTs
                         : (this.lastServerWatermarkMs > 0 ? this.lastServerWatermarkMs : (Date.now() - 60000));
                     this.lastServerWatermarkMs = watermark;
-                    await window.SolarisCatalogDB.setMeta('products_last_sync_ms', watermark);
+                    const softDeletedCount = Math.max(0, fetchedDocs.length - cloudActiveCount);
+                    this.lastKnownSoftDeletedCount = softDeletedCount;
+                    await Promise.all([
+                        window.SolarisCatalogDB.setMeta('products_last_sync_ms', watermark),
+                        window.SolarisCatalogDB.setMeta('products_soft_deleted_count', softDeletedCount)
+                    ]);
 
                     const totalChanges = addedCount + updatedCount + deletedCount;
                     if (totalChanges > 0 || beforeCount === 0) {
@@ -5864,7 +6083,9 @@
                                     <div className="min-w-0 flex-1 space-y-1">
                                         <div className="flex items-center justify-between gap-2 flex-wrap">
                                             <span className="font-black text-emerald-300 text-xs sm:text-sm">
-                                                {report.mode === 'full' ? 'Full Reconcile Completed' : 'Smart Delta Synced'}
+                                                {report.autoHealed
+                                                    ? 'Auto-Healed & 100% Matched'
+                                                    : (report.mode === 'full' ? 'Full Reconcile Completed' : 'Smart Delta Synced')}
                                             </span>
                                             <div className="flex items-center gap-1.5">
                                                 {estimatedReads > 0 && (
@@ -8530,16 +8751,15 @@
                 // 1. Update Sale Document (Merge-Safe)
                 batch.set(saleRef, saleUpdateFirestore, { merge: true });
 
-                // 2. Restore Stock & Log Product Movement ONLY for the voided items & quantities
+                // 2. Restore Stock (Safe update-only outside batch) & Log Product Movement ONLY for the voided items
+                const voidStockAdjustments = [];
                 selectedEntries.forEach(({ item, voidQty }) => {
                     if (item.productId && targetShopId) {
-                        const productRef = db.collection('products').doc(item.productId);
-                        batch.set(productRef, {
-                            stockByShop: {
-                                [targetShopId]: firebase.firestore.FieldValue.increment(voidQty)
-                            },
-                            updatedAt: firebase.firestore.FieldValue.serverTimestamp()
-                        }, { merge: true });
+                        voidStockAdjustments.push({
+                            productId: item.productId,
+                            shopId: targetShopId,
+                            qtyDelta: voidQty
+                        });
                         if (window.SolarisSmartProductEngine) {
                             window.SolarisSmartProductEngine.applyLocalStockDelta(item.productId, targetShopId, voidQty);
                         }
@@ -8607,6 +8827,9 @@
 
                 // 5. Commit Batch & Sync Local Sales Ledger
                 await window.SolarisSyncEngine.trackWrite(`Void ${sale.receiptNo}`, () => batch.commit(), 3);
+                if (voidStockAdjustments.length > 0 && window.SolarisSmartProductEngine?.syncCloudStockDeltas) {
+                    window.SolarisSmartProductEngine.syncCloudStockDeltas(voidStockAdjustments, `Void Stock ${sale.receiptNo}`).catch(() => {});
+                }
 
                 if (window.SolarisLocalSalesStore) {
                     if (isFullVoid) {
@@ -13428,7 +13651,7 @@
         const isKhqrTimerExpired = Boolean(isKhqrTimerReady && remainingValidSec <= 0);
         const khqrWindowIntervalLabel = useMemo(() => {
             if (!isKhqrTimerReady || !khqrInitiatedAt || !khqrExpiresAt) return '';
-            const fmt = (ms) => new Date(ms).toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' });
+            const fmt = (ms) => window.SolarisKHQREngine?.formatCambodiaTime?.(ms, true) || '';
             return `${fmt(khqrInitiatedAt)} → ${fmt(khqrExpiresAt)}`;
         }, [isKhqrTimerReady, khqrInitiatedAt, khqrExpiresAt]);
 
@@ -13594,6 +13817,21 @@
             const timer = setInterval(tick, 1000);
             return () => clearInterval(timer);
         }, [isKhqrTimerReady, khqrExpiresAt]);
+
+        // Re-align active KHQR window if server clock offset calibrates mid-session (prevents China POS clock jump to 0:00)
+        useEffect(() => {
+            if (!window.SolarisKHQREngine?.subscribeClockOffset) return;
+            return window.SolarisKHQREngine.subscribeClockOffset((_newOffset, deltaMs) => {
+                setKhqrWindow(prev => {
+                    if (!prev.sessionKey || !prev.initiatedAt || !prev.expiresAt) return prev;
+                    return {
+                        ...prev,
+                        initiatedAt: prev.initiatedAt + deltaMs,
+                        expiresAt: prev.expiresAt + deltaMs
+                    };
+                });
+            });
+        }, []);
 
         const handleExtendValidTimer = () => {
             if (!activeKhqrSessionKey) return;
@@ -13954,14 +14192,14 @@
                         pollCount: pollCounterRef.current,
                         lastLatencyMs: window.SolarisPayWayVerifier?.lastPollTelemetry?.latencyMs || elapsedMs,
                         source: activeTransport,
-                        lastCheckedTime: new Date().toLocaleTimeString([], { hour12: false, hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+                        lastCheckedTime: window.SolarisKHQREngine?.formatCambodiaTime?.(window.SolarisKHQREngine.getServerNowMs(), true) || '',
                         lastSeenTrx: latestSeen ? `${latestSeen.currency === 'KHR' ? '៛' : '$'}${latestSeen.amount} (APV:${latestSeen.apv})` : null
                     });
                 }
 
                 if (includeClipboard) {
                     const startLabel = khqrInitiatedAt > 0
-                        ? new Date(khqrInitiatedAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+                        ? (window.SolarisKHQREngine?.formatCambodiaTime?.(khqrInitiatedAt, true) || 'now')
                         : 'now';
                     triggerToast(`No matching payment (${Number(khqrDueKhr || 0).toLocaleString()} ៛) inside active window since ${startLabel}.`);
                 }
@@ -15551,6 +15789,8 @@
         const [showQuickGroupModal, setShowQuickGroupModal] = useState(false);
         const [editingQuickGroup, setEditingQuickGroup] = useState(null);
         const [viewMode, setViewMode] = useState('list'); // 'list' (Default inline Code • Barcode • QTY) | 'grid' (1:1 photo grid)
+        const CATALOG_PAGE_STEP = window.__SOLARIS_LOW_RAM__ ? 60 : 120;
+        const [visibleLimit, setVisibleLimit] = useState(CATALOG_PAGE_STEP);
         const [activeMobileTab, setActiveMobileTab] = useState('products');
         const [cart, setCart] = useState([]);
 
@@ -16079,21 +16319,30 @@
             [activeQuickGroup]
         );
 
-        const filteredProducts = useMemo(() => {
+        // Reset visible pagination window whenever search or catalog filters change
+        useEffect(() => {
+            setVisibleLimit(CATALOG_PAGE_STEP);
+        }, [debouncedSearch, selectedVendor, selectedCategory, selectedQuickGroupId, CATALOG_PAGE_STEP]);
+
+        const { filteredProducts, totalMatchedProducts } = useMemo(() => {
             const q = debouncedSearch.trim().toLowerCase();
-            const maxVisible = (window.__SOLARIS_LOW_RAM__ && !q) ? 60 : 120;
             const out = [];
+            let totalMatched = 0;
             for (let i = 0; i < catalogSearchIndex.length; i++) {
                 const entry = catalogSearchIndex[i];
                 if (activeQuickGroupIdSet && !activeQuickGroupIdSet.has(entry.id)) continue;
                 if (selectedVendor !== 'All' && entry.vendor !== selectedVendor) continue;
                 if (selectedCategory !== 'All' && entry.category !== selectedCategory) continue;
                 if (q && entry.searchHaystack.indexOf(q) === -1) continue;
-                out.push(entry.product);
-                if (out.length >= maxVisible) break;
+                totalMatched += 1;
+                if (out.length < visibleLimit) {
+                    out.push(entry.product);
+                }
             }
-            return out;
-        }, [catalogSearchIndex, activeQuickGroupIdSet, selectedVendor, selectedCategory, debouncedSearch]);
+            return { filteredProducts: out, totalMatchedProducts: totalMatched };
+        }, [catalogSearchIndex, activeQuickGroupIdSet, selectedVendor, selectedCategory, debouncedSearch, visibleLimit]);
+
+        const remainingCatalogCount = Math.max(0, totalMatchedProducts - filteredProducts.length);
 
         const cartTotal = useMemo(
             () => cart.reduce((sum, i) => sum + ((Number(i.price) || 0) * (Number(i.quantity) || 1)), 0),
@@ -16726,17 +16975,16 @@
                     timestamp: firebase.firestore.FieldValue.serverTimestamp()
                 }, { merge: true });
 
+                const saleStockAdjustments = [];
                 workingCart.forEach(item => {
                     const soldQty = Math.max(1, parseInt(item.quantity, 10) || 1);
                     if (item.productId && activeShop.id) {
                         if (activeShop.manageStock !== false) {
-                            const prodRef = db.collection('products').doc(item.productId);
-                            batch.set(prodRef, {
-                                stockByShop: {
-                                    [activeShop.id]: firebase.firestore.FieldValue.increment(-soldQty)
-                                },
-                                updatedAt: firebase.firestore.FieldValue.serverTimestamp()
-                            }, { merge: true });
+                            saleStockAdjustments.push({
+                                productId: item.productId,
+                                shopId: activeShop.id,
+                                qtyDelta: -soldQty
+                            });
                             if (window.SolarisSmartProductEngine) {
                                 window.SolarisSmartProductEngine.applyLocalStockDelta(item.productId, activeShop.id, -soldQty);
                             }
@@ -16802,6 +17050,9 @@
                 window.SolarisSyncEngine.trackWrite(`Sale ${receiptNo}`, () => batch.commit(), 3).catch(err => {
                     console.warn('Sale cloud commit queued for retry:', err?.code || err?.message);
                 });
+                if (saleStockAdjustments.length > 0 && window.SolarisSmartProductEngine?.syncCloudStockDeltas) {
+                    window.SolarisSmartProductEngine.syncCloudStockDeltas(saleStockAdjustments, `Sale Stock ${receiptNo}`).catch(() => {});
+                }
             } catch (err) {
                 console.error('Process sale error:', err);
                 setModalMsg({
@@ -17573,6 +17824,40 @@
                                             </button>
                                         );
                                     })}
+                                </div>
+                            )}
+
+                            {/* Phase 4: Catalog Visibility Counter & Load More Pagination */}
+                            {filteredProducts.length > 0 && (
+                                <div className="mt-2.5 mb-1 px-3 py-2 rounded-xl bg-slate-900/75 border border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+                                    <div className="text-slate-400 font-medium">
+                                        Showing <strong className="text-white font-mono">{khrFormatter.format(filteredProducts.length)}</strong> of{' '}
+                                        <strong className="text-sky-400 font-mono">{khrFormatter.format(totalMatchedProducts)}</strong>{' '}
+                                        {totalMatchedProducts === 1 ? 'product' : 'products'}
+                                        {totalMatchedProducts !== products.length && (
+                                            <span className="text-slate-500"> ({khrFormatter.format(products.length)} total synced)</span>
+                                        )}
+                                    </div>
+                                    {remainingCatalogCount > 0 && (
+                                        <div className="flex items-center gap-1.5">
+                                            <button
+                                                type="button"
+                                                onClick={() => setVisibleLimit(prev => prev + CATALOG_PAGE_STEP)}
+                                                className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs flex items-center gap-1.5 transition active:scale-95"
+                                            >
+                                                <i className="fas fa-plus text-[10px]"></i>
+                                                <span>Load More (+{khrFormatter.format(Math.min(CATALOG_PAGE_STEP, remainingCatalogCount))})</span>
+                                            </button>
+                                            <button
+                                                type="button"
+                                                onClick={() => setVisibleLimit(totalMatchedProducts)}
+                                                className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white border border-slate-700 font-bold text-xs transition active:scale-95"
+                                                title="Display all matched products"
+                                            >
+                                                Show All ({khrFormatter.format(totalMatchedProducts)})
+                                            </button>
+                                        </div>
+                                    )}
                                 </div>
                             )}
                         </div>
