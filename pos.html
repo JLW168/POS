@@ -15793,6 +15793,9 @@
         const [visibleLimit, setVisibleLimit] = useState(CATALOG_PAGE_STEP);
         const [activeMobileTab, setActiveMobileTab] = useState('products');
         const [cart, setCart] = useState([]);
+        const [lastAddedProductId, setLastAddedProductId] = useState(null);
+        const cartListRef = useRef(null);
+        const lastAddedTimerRef = useRef(null);
 
         // Held Tickets (Firestore real-time listener matching index.html)
         const [heldTickets, setHeldTickets] = useState([]);
@@ -16493,6 +16496,10 @@
                 clearTimeout(scanFeedbackTimerRef.current);
                 scanFeedbackTimerRef.current = null;
             }
+            if (lastAddedTimerRef.current) {
+                clearTimeout(lastAddedTimerRef.current);
+                lastAddedTimerRef.current = null;
+            }
         }, []);
 
         const addToCart = useCallback((product) => {
@@ -16505,11 +16512,16 @@
             setCart(prev => {
                 const idx = prev.findIndex(i => i.productId === product.id);
                 if (idx !== -1) {
-                    const next = [...prev];
-                    next[idx] = { ...next[idx], quantity: (parseInt(next[idx].quantity, 10) || 0) + 1 };
-                    return next;
+                    const existing = prev[idx];
+                    const updatedItem = {
+                        ...existing,
+                        quantity: (parseInt(existing.quantity, 10) || 0) + 1
+                    };
+                    // Move updated item to top so the cashier immediately sees the latest scanned/tapped item
+                    return [updatedItem, ...prev.slice(0, idx), ...prev.slice(idx + 1)];
                 }
-                return [...prev, {
+                // Prepend newly added product to the top of the Ticket Cart
+                return [{
                     productId: product.id,
                     code: product.code || '',
                     name: product.name || 'Item',
@@ -16518,7 +16530,18 @@
                     cost: Number(product.cost) || 0,
                     quantity: 1,
                     note: ''
-                }];
+                }, ...prev];
+            });
+            setLastAddedProductId(product.id);
+            if (lastAddedTimerRef.current) clearTimeout(lastAddedTimerRef.current);
+            lastAddedTimerRef.current = setTimeout(() => {
+                lastAddedTimerRef.current = null;
+                setLastAddedProductId(null);
+            }, 1400);
+            requestAnimationFrame(() => {
+                if (cartListRef.current) {
+                    cartListRef.current.scrollTo({ top: 0, behavior: 'smooth' });
+                }
             });
             refocusSearchInput();
         }, [hasOwnOpenShift, showScanToast, setShowShiftModal, activeShop?.id, refocusSearchInput]);
@@ -17991,7 +18014,7 @@
                         </div>
 
                         {/* Cart Line Items List */}
-                        <div className="flex-1 overflow-y-auto p-2.5 space-y-2 min-h-0">
+                        <div ref={cartListRef} className="flex-1 overflow-y-auto p-2.5 space-y-2 min-h-0">
                             {cart.length === 0 ? (
                                 <div className="h-full flex flex-col items-center justify-center text-slate-500 p-6 text-center">
                                     <i className="fas fa-shopping-basket opacity-30 text-4xl mb-3"></i>
@@ -18007,11 +18030,16 @@
                                     const qty = Number(item.quantity) || 1;
                                     const lineSubtotal = (Number(item.price) || 0) * qty;
                                     const isPriceModified = item.originalPrice !== undefined && item.price !== item.originalPrice;
+                                    const isLatestAdded = item.productId === lastAddedProductId;
 
                                     return (
                                         <div
                                             key={item.productId}
-                                            className="bg-slate-900/70 p-2.5 rounded-xl border border-slate-700/80 hover:border-slate-600 transition flex flex-col gap-2"
+                                            className={`p-2.5 rounded-xl border transition-all duration-200 flex flex-col gap-2 ${
+                                                isLatestAdded
+                                                    ? 'bg-emerald-950/35 border-emerald-400 ring-1 ring-emerald-400/50 shadow-md shadow-emerald-950/30'
+                                                    : 'bg-slate-900/70 border-slate-700/80 hover:border-slate-600'
+                                            }`}
                                         >
                                             <div className="flex items-start justify-between gap-2">
                                                 <div
@@ -18019,8 +18047,13 @@
                                                     className="min-w-0 flex-1 cursor-pointer"
                                                     title="Tap to edit quantity, price (PIN), or note"
                                                 >
-                                                    <div className="text-sm sm:text-base font-bold text-slate-100 leading-snug break-words">
-                                                        {item.name}
+                                                    <div className="text-sm sm:text-base font-bold text-slate-100 leading-snug break-words flex items-center gap-1.5">
+                                                        <span className="min-w-0 break-words">{item.name}</span>
+                                                        {isLatestAdded && (
+                                                            <span className="px-1.5 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/50 text-emerald-300 text-[9px] font-black uppercase tracking-wider shrink-0">
+                                                                Latest
+                                                            </span>
+                                                        )}
                                                     </div>
                                                     <div className="flex flex-wrap items-center gap-1.5 text-[13px] font-mono text-slate-400 mt-0.5">
                                                         <span className={isPriceModified ? 'text-amber-400 font-bold' : 'text-emerald-400'}>
