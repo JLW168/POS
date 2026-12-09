@@ -1,13 +1,13 @@
 <!DOCTYPE html>
 <!-- ============================================================================
-     SOLARIS B2C — ONLINE COMMERCE & OMNICHANNEL PLATFORM
+     JLW B2C — ONLINE COMMERCE & OMNICHANNEL PLATFORM
      Refactored Modular Single-File Architecture (Zero Redundancy • Low-RAM Ready)
      ============================================================================ -->
 <html lang="en">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-    <title>Solaris B2C — Online Store & Omnichannel Platform</title>
+    <title>JLW B2C — Online Store & Omnichannel Platform</title>
     <meta name="theme-color" content="#f8fafc" id="solaris-theme-color">
     <meta name="mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-capable" content="yes">
@@ -302,7 +302,7 @@
                     }
                     h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
                     h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
-                    return `v5_react_${str.length}_${(h2 >>> 0).toString(16)}${(h1 >>> 0).toString(16)}`;
+                    return `v8_react_${str.length}_${(h2 >>> 0).toString(16)}${(h1 >>> 0).toString(16)}`;
                 },
 
                 async _readCompiledCache(key) {
@@ -737,7 +737,7 @@
         console.warn('[Solaris B2C] Firebase init fallback:', err?.message);
     }
 
-    const SOLARIS_SWR_KEY = 'solaris_b2c_swr_v2';
+    const SOLARIS_SWR_KEY = 'solaris_b2c_swr_v3';
     const SolarisSWRCache = {
         read() {
             try {
@@ -844,6 +844,7 @@
             priceByShop: raw.priceByShop && typeof raw.priceByShop === 'object' ? { ...raw.priceByShop } : {},
             stockByShop: raw.stockByShop && typeof raw.stockByShop === 'object' ? { ...raw.stockByShop } : {},
             imageUrl: String(raw.imageUrl || raw.image || raw.photoUrl || '').trim(),
+            b2c: raw.b2c === true,
             b2cPublished: raw.b2cPublished !== false,
             featured: Boolean(raw.b2cFeatured || raw.featured)
         };
@@ -1148,7 +1149,7 @@
         </form>
     ));
 
-    const ProductCard = memo(({ prod, unitPrice, avail, inCartQty, exchangeRate, dark, onAdd, onUpdateQty }) => {
+    const ProductCard = memo(({ prod, unitPrice, avail, inCartQty, exchangeRate, dark, isCustomerLoggedIn, onAdd, onUpdateQty }) => {
         const [imgFailed, setImgFailed] = useState(false);
         const [noteExpanded, setNoteExpanded] = useState(false);
 
@@ -1333,10 +1334,17 @@
                             <button
                                 type="button"
                                 onClick={() => onAdd(prod)}
-                                className="w-full h-8 sm:h-9 px-3 rounded-xl bg-blue-600 hover:bg-blue-700 active:scale-[0.98] text-white text-[11px] sm:text-xs font-extrabold flex items-center justify-center gap-1.5 shadow-xs shadow-blue-600/20 transition"
+                                title={isCustomerLoggedIn ? `Add ${prod.name} to ticket cart` : 'Sign in required to add items to cart'}
+                                className={`w-full h-8 sm:h-9 px-3 rounded-xl active:scale-[0.98] text-white text-[11px] sm:text-xs font-extrabold flex items-center justify-center gap-1.5 shadow-xs transition ${
+                                    isCustomerLoggedIn
+                                        ? 'bg-blue-600 hover:bg-blue-700 shadow-blue-600/20'
+                                        : dark
+                                            ? 'bg-slate-800 hover:bg-blue-600 border border-slate-700'
+                                            : 'bg-slate-800 hover:bg-blue-600 shadow-slate-900/10'
+                                }`}
                             >
-                                <i className="fas fa-cart-plus text-[11px]"></i>
-                                <span>Add</span>
+                                <i className={`fas ${isCustomerLoggedIn ? 'fa-cart-plus text-[11px]' : 'fa-lock text-[10px]'}`}></i>
+                                <span>{isCustomerLoggedIn ? 'Add' : 'Sign In'}</span>
                             </button>
                         )}
                     </div>
@@ -1726,6 +1734,7 @@
         // --- Modals, Tabs & PWA ---
         const [mobileStoreTab, setMobileStoreTab] = useState('catalog'); // 'catalog' | 'cart'
         const pendingCheckoutRef = useRef(false);
+        const pendingAddProductRef = useRef(null);
         const [showCheckoutModal, setShowCheckoutModal] = useState(false);
         const [showShopModal, setShowShopModal] = useState(false);
         const [showInstallModal, setShowInstallModal] = useState(false);
@@ -1971,9 +1980,9 @@
                     localStorage.setItem('solaris_b2c_customer_session', JSON.stringify(customerAccount));
                     setCheckoutForm(prev => ({
                         ...prev,
-                        customerName: prev.customerName || customerAccount.name || '',
-                        customerPhone: prev.customerPhone || customerAccount.phone || '',
-                        notes: prev.notes || customerAccount.note || ''
+                        customerName: customerAccount.name || '',
+                        customerPhone: customerAccount.phone || '',
+                        notes: customerAccount.note || prev.notes || ''
                     }));
                 } else {
                     localStorage.removeItem('solaris_b2c_customer_session');
@@ -2040,14 +2049,20 @@
 
         const categories = useMemo(() => {
             const set = new Set(['All']);
-            products.forEach(p => { if (p.b2cPublished && p.category) set.add(p.category); });
+            products.forEach(p => {
+                if (p.b2c === true && p.b2cPublished && p.category) {
+                    if (!activeShop || computeSellableQty(p, activeShop.id, activeReservationMap) > 0) {
+                        set.add(p.category);
+                    }
+                }
+            });
             return Array.from(set);
-        }, [products]);
+        }, [products, activeShop, activeReservationMap]);
 
         const visibleProducts = useMemo(() => {
             const q = debouncedSearch.trim().toLowerCase();
             return products.filter(p => {
-                if (!p.b2cPublished) return false;
+                if (p.b2c !== true || !p.b2cPublished) return false;
                 if (activeShop && computeSellableQty(p, activeShop.id, activeReservationMap) <= 0) return false;
                 if (selectedCategory !== 'All' && p.category !== selectedCategory) return false;
                 if (q && !`${p.name} ${p.category} ${p.brand} ${p.code} ${p.barcode} ${p.note} ${p.description}`.toLowerCase().includes(q)) return false;
@@ -2137,20 +2152,9 @@
             } catch (e) {}
         }, [isDbReady, employeeProfile, authMode, authUser]);
 
-        const handleTriggerPwaInstall = useCallback(async () => {
-            if (!window.SolarisB2CPWAManager?.deferredPrompt || installingApp) return;
-            setInstallingApp(true);
-            try {
-                const res = await window.SolarisB2CPWAManager.triggerInstall();
-                if (res?.outcome === 'accepted') {
-                    setShowInstallModal(false);
-                    showToast(`${appName} installed! Launch it anytime from your Home Screen.`, 'success');
-                }
-            } finally { setInstallingApp(false); }
-        }, [installingApp, appName, showToast]);
-
-        const addToCart = useCallback((product) => {
+        const commitAddToCart = useCallback((product) => {
             if (!activeShop) { showToast('Please select a branch first.', 'error'); return; }
+            if (product.b2c !== true) { showToast('This product is not enabled for the online store.', 'error'); return; }
             const avail = computeSellableQty(product, activeShop.id, activeReservationMap);
             setCart(prev => {
                 const existing = prev.find(i => i.productId === product.id);
@@ -2161,10 +2165,38 @@
                     ? prev.map(i => i.productId === product.id ? { ...i, quantity: nextQty, unitPrice } : i)
                     : [...prev, { productId: product.id, name: product.name, code: product.code || '', imageUrl: product.imageUrl || '', unitPrice, quantity: 1 }];
             });
-            showToast(`Added ${product.name} to bag.`, 'success');
+            showToast(`Added ${product.name} to ticket cart.`, 'success');
         }, [activeShop, activeReservationMap, showToast]);
 
+        const openCustomerAuth = useCallback((defaultTab = 'login') => {
+            setCustomerAuthError('');
+            setShowPinText(false);
+            setCustomerAuthTab(customerAccount ? 'profile' : defaultTab);
+            setShowCustomerAuthModal(true);
+        }, [customerAccount]);
+
+        const closeCustomerAuth = useCallback(() => {
+            pendingCheckoutRef.current = false;
+            pendingAddProductRef.current = null;
+            setShowCustomerAuthModal(false);
+        }, []);
+
+        const addToCart = useCallback((product) => {
+            if (!customerAccount) {
+                pendingAddProductRef.current = product;
+                showToast('Please sign in first to add products to your ticket cart.', 'info');
+                openCustomerAuth('login');
+                return;
+            }
+            commitAddToCart(product);
+        }, [customerAccount, commitAddToCart, openCustomerAuth, showToast]);
+
         const updateCartQty = useCallback((productId, delta) => {
+            if (!customerAccount) {
+                showToast('Please sign in first to update your ticket cart.', 'info');
+                openCustomerAuth('login');
+                return;
+            }
             setCart(prev => prev.map(item => {
                 if (item.productId !== productId) return item;
                 const nextQty = item.quantity + delta;
@@ -2176,7 +2208,7 @@
                 }
                 return { ...item, quantity: nextQty };
             }).filter(Boolean));
-        }, [productsById, activeShop, activeReservationMap, showToast]);
+        }, [customerAccount, openCustomerAuth, productsById, activeShop, activeReservationMap, showToast]);
 
         const removeFromCart = useCallback((productId) => {
             setCart(prev => prev.filter(item => item.productId !== productId));
@@ -2186,18 +2218,6 @@
             setCart([]);
             showToast('Ticket cart cleared.', 'info');
         }, [showToast]);
-
-        const openCustomerAuth = useCallback((defaultTab = 'login') => {
-            setCustomerAuthError('');
-            setShowPinText(false);
-            setCustomerAuthTab(customerAccount ? 'profile' : defaultTab);
-            setShowCustomerAuthModal(true);
-        }, [customerAccount]);
-
-        const closeCustomerAuth = useCallback(() => {
-            pendingCheckoutRef.current = false;
-            setShowCustomerAuthModal(false);
-        }, []);
 
         const handleDynamicCheckoutAction = useCallback(() => {
             if (!customerAccount) {
@@ -2260,6 +2280,11 @@
                 setCheckoutForm(prev => ({ ...prev, customerName: name, customerPhone: phoneDisplay, notes: note || prev.notes }));
                 setCustRegisterForm({ name: '', phone: '', pin: '', note: '' });
                 setShowCustomerAuthModal(false);
+                if (pendingAddProductRef.current) {
+                    const queuedProd = pendingAddProductRef.current;
+                    pendingAddProductRef.current = null;
+                    commitAddToCart(queuedProd);
+                }
                 if (pendingCheckoutRef.current) {
                     pendingCheckoutRef.current = false;
                     setShowCheckoutModal(true);
@@ -2300,6 +2325,11 @@
                 setCheckoutForm(prev => ({ ...prev, customerName: sessionObj.name, customerPhone: sessionObj.phone, notes: sessionObj.note || prev.notes }));
                 setCustLoginForm({ phone: '', pin: '' });
                 setShowCustomerAuthModal(false);
+                if (pendingAddProductRef.current) {
+                    const queuedProd = pendingAddProductRef.current;
+                    pendingAddProductRef.current = null;
+                    commitAddToCart(queuedProd);
+                }
                 if (pendingCheckoutRef.current) {
                     pendingCheckoutRef.current = false;
                     setShowCheckoutModal(true);
@@ -2314,6 +2344,9 @@
 
         const handleCustomerLogout = () => {
             setCustomerAccount(null);
+            setCart([]);
+            pendingAddProductRef.current = null;
+            pendingCheckoutRef.current = false;
             setShowCustomerAuthModal(false);
             setShowCustomerMenu(false);
             if (activeView === 'orders') setActiveView('store');
@@ -2323,15 +2356,25 @@
         const handleSubmitOrder = async (e) => {
             e.preventDefault();
             if (submittingOrder) return;
+            if (!customerAccount) {
+                setShowCheckoutModal(false);
+                openCustomerAuth('login');
+                showToast('Please sign in first to complete checkout.', 'info');
+                return;
+            }
             if (!activeShop) return showToast('No active branch selected.', 'error');
             if (cart.length === 0) return showToast('Your shopping bag is empty.', 'error');
-            if (!checkoutForm.customerName.trim() || !checkoutForm.customerPhone.trim()) return showToast('Please enter your name and phone number.', 'error');
+            const verifiedName = (customerAccount.name || checkoutForm.customerName || '').trim();
+            const verifiedPhone = (customerAccount.phone || checkoutForm.customerPhone || '').trim();
+            if (!verifiedName || !verifiedPhone) return showToast('Customer account details are incomplete. Please sign in again.', 'error');
             if (checkoutForm.fulfilmentType === 'delivery' && !checkoutForm.deliveryAddress.trim()) return showToast('Please enter your delivery address.', 'error');
 
             const effectivePaymentMethod = checkoutForm.fulfilmentType === 'delivery' ? 'KHQR' : checkoutForm.paymentMethod;
             const freshResMap = buildActiveReservationMap(reservations);
             for (const line of cart) {
-                const avail = computeSellableQty(productsById.get(line.productId), activeShop.id, freshResMap);
+                const prod = productsById.get(line.productId);
+                if (!prod || prod.b2c !== true) return showToast(`${line.name} is no longer available on the online store.`, 'error');
+                const avail = computeSellableQty(prod, activeShop.id, freshResMap);
                 if (avail < line.quantity) return showToast(`Insufficient stock for ${line.name} (${avail} left).`, 'error');
             }
 
@@ -2352,9 +2395,9 @@
                 const orderDoc = {
                     id: orderId, orderNo, shopId: activeShop.id, shopName: activeShop.name,
                     customerUid: authUser?.uid || null, customerAccountId: customerAccount?.id || null,
-                    customerName: checkoutForm.customerName.trim(), customerPhone: checkoutForm.customerPhone.trim(),
+                    customerName: verifiedName, customerPhone: verifiedPhone,
                     deliveryAddress: checkoutForm.fulfilmentType === 'delivery' ? checkoutForm.deliveryAddress.trim() : '',
-                    notes: checkoutForm.notes.trim(), fulfilmentType: checkoutForm.fulfilmentType,
+                    notes: (checkoutForm.notes || customerAccount.note || '').trim(), fulfilmentType: checkoutForm.fulfilmentType,
                     paymentMethod: effectivePaymentMethod, paymentStatus: isKhqr ? 'pending_khqr' : 'awaiting_store_payment',
                     orderStatus: 'submitted', fulfilmentStatus: 'queued', posSyncStatus: 'not_ready',
                     items: itemsPayload, subtotalKHR: cartSubtotal, deliveryFeeKHR: deliveryFee, totalKHR: grandTotal, exchangeRate,
@@ -2578,12 +2621,16 @@
 
         const handleToggleProductField = async (prod, field) => {
             if (authMode !== 'employee' || !employeeProfile) return showToast('Sign in as POS Staff to update catalog visibility.', 'error');
-            const nextVal = field === 'b2cFeatured' ? !Boolean(prod.featured) : prod.b2cPublished === false;
+            const isB2cToggle = field === 'b2c' || field === 'b2cPublished';
+            const nextVal = field === 'b2cFeatured' ? !Boolean(prod.featured) : prod.b2c !== true;
+            const firestorePatch = isB2cToggle
+                ? { b2c: nextVal, b2cPublished: nextVal, updatedAt: firebase.firestore.FieldValue.serverTimestamp() }
+                : { [field]: nextVal, updatedAt: firebase.firestore.FieldValue.serverTimestamp() };
             try {
-                if (isDbReady) await b2cDb.collection('products').doc(prod.id).update({ [field]: nextVal, updatedAt: firebase.firestore.FieldValue.serverTimestamp() });
-                setProducts(prev => prev.map(p => p.id === prod.id ? { ...p, ...(field === 'b2cFeatured' ? { featured: nextVal } : { b2cPublished: nextVal }) } : p));
-                await appendAuditLog('PRODUCT_VISIBILITY_UPDATED', { productId: prod.id, name: prod.name, field, value: nextVal });
-                showToast(`${prod.name}: ${field === 'b2cFeatured' ? (nextVal ? 'Featured' : 'Standard') : (nextVal ? 'Published' : 'Hidden')}.`, 'success');
+                if (isDbReady) await b2cDb.collection('products').doc(prod.id).update(firestorePatch);
+                setProducts(prev => prev.map(p => p.id === prod.id ? { ...p, ...(field === 'b2cFeatured' ? { featured: nextVal } : { b2c: nextVal, b2cPublished: nextVal }) } : p));
+                await appendAuditLog('PRODUCT_VISIBILITY_UPDATED', { productId: prod.id, name: prod.name, field: isB2cToggle ? 'b2c' : field, value: nextVal });
+                showToast(`${prod.name}: ${field === 'b2cFeatured' ? (nextVal ? 'Featured' : 'Standard') : (nextVal ? 'B2C Enabled' : 'Hidden from Storefront')}.`, 'success');
             } catch (err) { showToast(formatFirestoreErr(err, 'Failed to update product'), 'error'); }
         };
 
@@ -2685,6 +2732,20 @@
                 () => showToast('GPS permission denied. Choose a Phnom Penh area preset below.', 'info'),
                 { enableHighAccuracy: true, timeout: 8000 }
             );
+        };
+
+        const handleTriggerPwaInstall = async () => {
+            if (installingApp || !window.SolarisB2CPWAManager) return;
+            setInstallingApp(true);
+            try {
+                const choice = await window.SolarisB2CPWAManager.triggerInstall();
+                if (choice?.outcome === 'accepted') {
+                    setShowInstallModal(false);
+                    showToast(`${appName} installed to your Home Screen!`, 'success');
+                }
+            } finally {
+                setInstallingApp(false);
+            }
         };
 
         // =====================================================================
@@ -2943,8 +3004,8 @@
                                         <div className="text-base font-bold">{products.length === 0 ? 'No live products available' : 'No available products match your filter'}</div>
                                         <p className="text-xs opacity-65 max-w-md mx-auto leading-relaxed">
                                             {products.length === 0
-                                                ? 'Products are loaded strictly from your live store database. Add published products with available stock to display them here.'
-                                                : 'Out-of-stock items at this branch are automatically hidden to prevent overselling.'}
+                                                ? 'Products are loaded strictly from your live store database. Enable b2c: true on products with available stock to display them here.'
+                                                : 'Only products enabled for online storefront (b2c: true) with available stock at this branch are displayed.'}
                                         </p>
                                     </div>
                                 ) : (
@@ -2960,6 +3021,7 @@
                                                     inCartQty={cartQtyByProductId.get(prod.id) || 0}
                                                     exchangeRate={exchangeRate}
                                                     dark={dark}
+                                                    isCustomerLoggedIn={Boolean(customerAccount)}
                                                     onAdd={addToCart}
                                                     onUpdateQty={updateCartQty}
                                                 />
@@ -3130,19 +3192,33 @@
                                     {cart.length === 0 ? (
                                         <div className="h-full min-h-[200px] flex flex-col items-center justify-center text-center px-4 py-8 space-y-2">
                                             <div className="w-12 h-12 rounded-2xl bg-slate-500/10 flex items-center justify-center opacity-50">
-                                                <i className="fas fa-shopping-basket text-xl"></i>
+                                                <i className={`fas ${customerAccount ? 'fa-shopping-basket' : 'fa-user-lock'} text-xl`}></i>
                                             </div>
-                                            <div className="text-xs font-extrabold">Your Ticket Cart is Empty</div>
-                                            <p className="text-[11px] opacity-60 max-w-[210px] leading-relaxed">
-                                                Tap any product from the catalog to add it to your ticket.
+                                            <div className="text-xs font-extrabold">
+                                                {customerAccount ? 'Your Ticket Cart is Empty' : 'Sign In to Start Ordering'}
+                                            </div>
+                                            <p className="text-[11px] opacity-60 max-w-[220px] leading-relaxed">
+                                                {customerAccount
+                                                    ? 'Tap any product from the catalog to add it to your ticket.'
+                                                    : 'Log in with your phone & 6-digit PIN first to add products and check out instantly.'}
                                             </p>
-                                            <button
-                                                type="button"
-                                                onClick={() => setMobileStoreTab('catalog')}
-                                                className="md:hidden mt-1 min-h-[36px] px-4 py-1.5 rounded-xl bg-blue-600 text-white text-xs font-bold"
-                                            >
-                                                Browse Catalog
-                                            </button>
+                                            {!customerAccount ? (
+                                                <button
+                                                    type="button"
+                                                    onClick={() => openCustomerAuth('login')}
+                                                    className="mt-1 min-h-[36px] px-4 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold transition"
+                                                >
+                                                    <i className="fas fa-right-to-bracket mr-1.5"></i>Sign In / Register
+                                                </button>
+                                            ) : (
+                                                <button
+                                                    type="button"
+                                                    onClick={() => setMobileStoreTab('catalog')}
+                                                    className="md:hidden mt-1 min-h-[36px] px-4 py-1.5 rounded-xl bg-blue-600 text-white text-xs font-bold"
+                                                >
+                                                    Browse Catalog
+                                                </button>
+                                            )}
                                         </div>
                                     ) : cart.map(item => {
                                         const prod = productsById.get(item.productId);
@@ -3468,7 +3544,7 @@
                                                             <div className="text-xs font-black text-blue-600 shrink-0">{formatKHR(p.price)}</div>
                                                         </div>
                                                         <div className="grid grid-cols-2 gap-2 pt-1">
-                                                            <button type="button" onClick={() => handleToggleProductField(p, 'b2cPublished')} className={`min-h-[36px] px-2.5 py-1.5 rounded-xl text-[11px] font-extrabold ${p.b2cPublished ? 'bg-emerald-500/15 text-emerald-600' : 'bg-slate-500/15 text-slate-500'}`}>{p.b2cPublished ? 'Published' : 'Hidden'}</button>
+                                                            <button type="button" onClick={() => handleToggleProductField(p, 'b2c')} className={`min-h-[36px] px-2.5 py-1.5 rounded-xl text-[11px] font-extrabold ${p.b2c === true ? 'bg-emerald-500/15 text-emerald-600' : 'bg-slate-500/15 text-slate-500'}`}>{p.b2c === true ? 'B2C Live' : 'Hidden'}</button>
                                                             <button type="button" onClick={() => handleToggleProductField(p, 'b2cFeatured')} className={`min-h-[36px] px-2.5 py-1.5 rounded-xl text-[11px] font-extrabold ${p.featured ? 'bg-amber-500/15 text-amber-600' : 'bg-slate-500/15 text-slate-500'}`}>{p.featured ? 'Featured' : 'Standard'}</button>
                                                         </div>
                                                     </div>
@@ -3493,7 +3569,7 @@
                                                                 <td className="p-3.5 font-bold">{p.name}</td>
                                                                 <td className="p-3.5 opacity-75">{p.category}</td>
                                                                 <td className="p-3.5 font-bold text-blue-600">{formatKHR(p.price)}</td>
-                                                                <td className="p-3.5"><button type="button" onClick={() => handleToggleProductField(p, 'b2cPublished')} className={`px-3 py-1 rounded-full text-[10px] font-extrabold ${p.b2cPublished ? 'bg-emerald-500/15 text-emerald-600' : 'bg-slate-500/15 text-slate-500'}`}>{p.b2cPublished ? 'Published' : 'Hidden'}</button></td>
+                                                                <td className="p-3.5"><button type="button" onClick={() => handleToggleProductField(p, 'b2c')} className={`px-3 py-1 rounded-full text-[10px] font-extrabold ${p.b2c === true ? 'bg-emerald-500/15 text-emerald-600' : 'bg-slate-500/15 text-slate-500'}`}>{p.b2c === true ? 'B2C Live' : 'Hidden'}</button></td>
                                                                 <td className="p-3.5"><button type="button" onClick={() => handleToggleProductField(p, 'b2cFeatured')} className={`px-3 py-1 rounded-full text-[10px] font-extrabold ${p.featured ? 'bg-amber-500/15 text-amber-600' : 'bg-slate-500/15 text-slate-500'}`}>{p.featured ? 'Featured' : 'Standard'}</button></td>
                                                             </tr>
                                                         ))}
@@ -3794,26 +3870,65 @@
                             <button
                                 key={ev.shop.id}
                                 type="button"
-                                onClick={() => { setSelectedShopId(ev.shop.id); setShowShopModal(false); }}
-                                className={`w-full text-left p-4 rounded-2xl border transition ${ev.shop.id === activeShop?.id ? 'border-blue-600 bg-blue-600/10' : dark ? 'border-slate-800 bg-slate-950' : 'border-slate-200 bg-slate-50'}`}
+                                onClick={() => {
+                                    setSelectedShopId(ev.shop.id);
+                                    setShowShopModal(false);
+                                    showToast(`Switched branch to ${ev.shop.name}.`, 'success');
+                                }}
+                                className={`w-full p-3.5 rounded-2xl border text-left flex items-center justify-between gap-3 transition ${
+                                    ev.shop.id === activeShop?.id
+                                        ? 'border-blue-600 bg-blue-600/10'
+                                        : dark
+                                            ? 'border-slate-800 bg-slate-950 hover:border-slate-700'
+                                            : 'border-slate-200 bg-slate-50 hover:border-blue-300'
+                                }`}
                             >
-                                <div className="flex items-center justify-between gap-2">
-                                    <div className="font-bold text-sm">{ev.shop.name}</div>
-                                    {idx === 0 && ev.eligible && <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-600 text-[10px] font-extrabold shrink-0">Nearest Eligible</span>}
+                                <div className="min-w-0">
+                                    <div className="flex items-center gap-1.5">
+                                        <span className="font-black text-xs sm:text-sm truncate">{ev.shop.name}</span>
+                                        {idx === 0 && ev.eligible && (
+                                            <span className="px-1.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-600 text-[9px] font-black uppercase shrink-0">
+                                                Nearest
+                                            </span>
+                                        )}
+                                    </div>
+                                    <div className="text-[11px] opacity-65 truncate mt-0.5">{ev.shop.address || 'Phnom Penh'}</div>
                                 </div>
-                                <div className="text-xs opacity-65 mt-0.5">{ev.shop.address}</div>
-                                {ev.distanceKm !== null && <div className="text-[11px] text-blue-600 font-bold mt-1">{ev.distanceKm.toFixed(2)} km away</div>}
+                                <div className="text-right shrink-0">
+                                    {ev.distanceKm !== null && (
+                                        <div className="text-xs font-extrabold text-blue-600 tabular-nums">{ev.distanceKm.toFixed(1)} km</div>
+                                    )}
+                                    <div className={`text-[10px] font-bold ${ev.eligible ? 'text-emerald-600' : 'text-amber-600'}`}>
+                                        {ev.eligible ? 'Available' : 'Limited'}
+                                    </div>
+                                </div>
                             </button>
                         ))}
                     </div>
                 </ModalShell>
 
-                {/* Checkout Modal */}
+                {/* Checkout Modal (Streamlined Pay & Complete for Signed-In Customers) */}
                 <ModalShell open={showCheckoutModal} onClose={() => setShowCheckoutModal(false)} dark={dark} maxWidth="sm:max-w-lg" asForm onSubmit={handleSubmitOrder}>
                     <div className="flex items-center justify-between">
-                        <h3 className="font-black text-base truncate pr-2">Checkout • {activeShop?.name}</h3>
+                        <h3 className="font-black text-base truncate pr-2">Pay & Complete • {activeShop?.name}</h3>
                         <button type="button" onClick={() => setShowCheckoutModal(false)} className="w-9 h-9 rounded-xl bg-slate-500/10 flex items-center justify-center shrink-0"><i className="fas fa-times"></i></button>
                     </div>
+                    {customerAccount && (
+                        <div className={`p-3 rounded-2xl border flex items-center justify-between gap-2.5 text-xs ${dark ? 'bg-slate-950 border-slate-800' : 'bg-emerald-50/70 border-emerald-200/80'}`}>
+                            <div className="flex items-center gap-2.5 min-w-0">
+                                <span className="w-8 h-8 rounded-xl bg-emerald-500/15 text-emerald-600 flex items-center justify-center shrink-0">
+                                    <i className="fas fa-user-check text-xs"></i>
+                                </span>
+                                <div className="min-w-0">
+                                    <div className="font-extrabold truncate">{customerAccount.name}</div>
+                                    <div className="text-[11px] opacity-70 truncate">{customerAccount.phone}</div>
+                                </div>
+                            </div>
+                            <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-600 text-[10px] font-black uppercase shrink-0">
+                                Verified
+                            </span>
+                        </div>
+                    )}
                     <div className="grid grid-cols-2 gap-2">
                         {[{ id: 'pickup', label: 'Store Pickup', icon: 'fa-store' }, { id: 'delivery', label: 'Delivery', icon: 'fa-motorcycle' }].map(opt => (
                             <button key={opt.id} type="button" onClick={() => setCheckoutForm(f => ({ ...f, fulfilmentType: opt.id, paymentMethod: opt.id === 'delivery' ? 'KHQR' : f.paymentMethod }))} className={`min-h-[44px] p-3 rounded-2xl border text-xs font-bold flex items-center justify-center gap-2 ${checkoutForm.fulfilmentType === opt.id ? 'border-blue-600 bg-blue-600/10 text-blue-600' : dark ? 'border-slate-800' : 'border-slate-200'}`}>
@@ -3832,23 +3947,23 @@
                             </button>
                         </div>
                     </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                        <input type="text" required value={checkoutForm.customerName} onChange={e => setCheckoutForm(f => ({ ...f, customerName: e.target.value }))} placeholder="Your full name" className={inputClass(dark)} />
-                        <input type="tel" required value={checkoutForm.customerPhone} onChange={e => setCheckoutForm(f => ({ ...f, customerPhone: e.target.value }))} placeholder="Phone (e.g. 012 345 678)" className={inputClass(dark)} />
-                    </div>
                     {checkoutForm.fulfilmentType === 'delivery' && (
                         <input type="text" required value={checkoutForm.deliveryAddress} onChange={e => setCheckoutForm(f => ({ ...f, deliveryAddress: e.target.value }))} placeholder="Full Phnom Penh delivery address & landmark" className={inputClass(dark, 'w-full')} />
                     )}
                     <div className="p-3.5 rounded-2xl bg-slate-500/10 text-xs space-y-1">
-                        <div className="flex justify-between"><span>Subtotal</span><span>{formatKHR(cartSubtotal)}</span></div>
+                        <div className="flex justify-between"><span>Items ({cartCount})</span><span>{formatKHR(cartSubtotal)}</span></div>
                         {deliveryFee > 0 && <div className="flex justify-between"><span>Delivery Fee</span><span>{formatKHR(deliveryFee)}</span></div>}
                         <div className="flex justify-between font-black text-sm pt-1">
-                            <span>Grand Total</span>
+                            <span>Total to Pay</span>
                             <span className="text-blue-600">{formatKHR(grandTotal)} ({formatUSD(grandTotal, exchangeRate)})</span>
                         </div>
                     </div>
-                    <button type="submit" disabled={submittingOrder} className="w-full min-h-[46px] py-3 rounded-2xl bg-blue-600 hover:bg-blue-700 text-white text-xs sm:text-sm font-bold disabled:opacity-50">
-                        {submittingOrder ? 'Submitting Order...' : 'Confirm & Place Order'}
+                    <button type="submit" disabled={submittingOrder} className="w-full min-h-[46px] py-3 rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs sm:text-sm font-extrabold shadow-md shadow-emerald-600/20 disabled:opacity-50 transition">
+                        {submittingOrder
+                            ? 'Processing Order...'
+                            : (checkoutForm.fulfilmentType === 'delivery' || checkoutForm.paymentMethod === 'KHQR')
+                                ? `Pay via KHQR • ${formatKHR(grandTotal)}`
+                                : `Complete Pickup Order • ${formatKHR(grandTotal)}`}
                     </button>
                 </ModalShell>
 
