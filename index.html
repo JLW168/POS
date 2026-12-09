@@ -2334,16 +2334,16 @@
                     this._qrDataUrlCache.set(cacheKey, dataUrl);
                     return dataUrl;
                 }
-            } catch (err) {
-                console.warn('Local QR generator warning, using fallback:', err);
+            } catch (e) {
+                console.warn('Instant QR render warning:', e);
             }
-
-            return `https://api.qrserver.com/v1/create-qr-code/?size=${sizePx}x${sizePx}&ecc=${ecLevel}&margin=${safeMargin * 4}&data=${encodeURIComponent(cleanPayload)}`;
+            return '';
         },
 
-        // Standard EMVCo CRC-16/CCITT-FALSE (Polynomial 0x1021, Initial 0xFFFF)
-        crc16(str) {
+        // Computes standard EMVCo CRC-16/CCITT-FALSE (Poly 0x1021, Init 0xFFFF) as 4 uppercase hex chars
+        crc16(payload) {
             let crc = 0xFFFF;
+            const str = String(payload || '');
             for (let i = 0; i < str.length; i++) {
                 crc ^= (str.charCodeAt(i) & 0xFF) << 8;
                 for (let j = 0; j < 8; j++) {
@@ -3316,13 +3316,13 @@
             }
         }
 
-        // SOURCE 5: Direct Render Listener Bridge (https://pos-bh4o.onrender.com)
+        // SOURCE 5: Direct Render Listener Bridge (Dynamically configured from Firestore payway_secrets/)
         // Bypasses Firestore Daily Write Quota limits and wakes up sleeping Render instances automatically!
-        if (window.SolarisRenderBridge) {
+        if (window.SolarisRenderBridge && window.SolarisRenderBridge.getEndpointForShop(shopId)) {
             window.SolarisRenderBridge.ensureConnected();
             if (isActiveCheckout || forceCloudRead || (!this._lastRenderPollMs || (nowMs - this._lastRenderPollMs > 2500))) {
                 this._lastRenderPollMs = nowMs;
-                await window.SolarisRenderBridge.pollRecentFromRender(forceCloudRead || isActiveCheckout).catch(() => {});
+                await window.SolarisRenderBridge.pollRecentFromRender(forceCloudRead || isActiveCheckout, shopId).catch(() => {});
                 if (window.SolarisPayWayVerifier?.inMemoryAbaPayments) {
                     window.SolarisPayWayVerifier.inMemoryAbaPayments.forEach((entry, trxId) => {
                         const isClaimed = entry.claimedByOrderId || window.SolarisPayWayVerifier.processedTrxIdsMemory.has(trxId);
@@ -3920,10 +3920,13 @@
         }
     };
 
-    // --- Direct Render.com SSE & HTTP Bridge (Global Config Synced via KHQR Settings UI, RAM-only) ---
+    // --- Direct Render.com SSE & HTTP Bridge (Dynamically Configured from Firestore payway_secrets/, RAM-only) ---
     // Ensures 0ms payment delivery with 0 Firebase Reads/Writes when Bypass Mode is ON!
     window.SolarisRenderBridge = {
-        baseUrl: 'https://pos-bh4o.onrender.com',
+        baseUrl: '',
+        fallbackUrl: '',
+        source: 'unconfigured', // 'unconfigured' | 'payway_secrets' | 'system_config' | 'manual'
+        urlByShopId: new Map(),
         eventSource: null,
         isConnected: false,
         lastPingAt: 0,
@@ -3931,11 +3934,44 @@
         _keepAliveTimer: null,
         _pollInFlight: false,
 
-        setBaseUrl(url, reconnect = true) {
-            const clean = String(url || 'https://pos-bh4o.onrender.com').trim().replace(/\/+$/, '');
-            if (!clean) return;
+        normalizeEndpointUrl(rawUrl) {
+            const clean = String(rawUrl || '').trim().replace(/\/+$/, '');
+            if (!/^https?:\/\/[^/\s]+/i.test(clean)) return '';
+            return clean;
+        },
+
+        extractUrlFromSecretDoc(secretDoc) {
+            if (!secretDoc || typeof secretDoc !== 'object') return '';
+            return this.normalizeEndpointUrl(
+                secretDoc.renderListenerUrl || secretDoc.khqrConfigBackup?.renderListenerUrl || ''
+            );
+        },
+
+        getEndpointForShop(shopId = '') {
+            if (shopId && shopId !== 'All' && this.urlByShopId.has(String(shopId))) {
+                return this.urlByShopId.get(String(shopId)) || this.baseUrl || this.fallbackUrl || '';
+            }
+            return this.baseUrl || this.fallbackUrl || '';
+        },
+
+        setBaseUrl(url, reconnect = true, source = 'manual') {
+            const clean = this.normalizeEndpointUrl(url);
+            if (!clean) return '';
+
+            // Keep `payway_secrets/` as primary source; store `system/config` only as secondary fallback
+            if (source === 'system_config' && this.source === 'payway_secrets' && this.baseUrl) {
+                this.fallbackUrl = clean;
+                return this.baseUrl;
+            }
+
+            if (source === 'system_config') {
+                this.fallbackUrl = clean;
+            }
+
             const changed = clean !== this.baseUrl;
             this.baseUrl = clean;
+            this.source = source || 'manual';
+
             if (changed && this.eventSource) {
                 try { this.eventSource.close(); } catch (e) {}
                 this.eventSource = null;
@@ -3944,14 +3980,63 @@
             if (reconnect && (changed || !this.eventSource)) {
                 this.ensureConnected();
             }
+            return this.baseUrl;
         },
 
-        getCandidateUrls() {
-            const urls = [this.baseUrl];
-            if (this.fallbackUrl && this.fallbackUrl !== this.baseUrl) {
-                urls.push(this.fallbackUrl);
+        // Resolves per-shop & latest global Render endpoint directly from Firestore `payway_secrets/` docs
+        syncFromPaywaySecretsDocs(secretDocs = [], preferredShopId = '') {
+            const nextMap = new Map();
+            let latestUrl = '';
+            let latestUpdatedAt = -1;
+
+            (Array.isArray(secretDocs) ? secretDocs : []).forEach(doc => {
+                if (!doc || typeof doc !== 'object') return;
+                const url = this.extractUrlFromSecretDoc(doc);
+                if (!url) return;
+                const docShopId = String(doc.shopId || doc.id || '').trim();
+                if (docShopId) {
+                    nextMap.set(docShopId, url);
+                }
+                const updatedAt = Number(doc.updatedAt || doc.khqrConfigBackup?.updatedAt || 0);
+                if (!latestUrl || updatedAt >= latestUpdatedAt) {
+                    latestUrl = url;
+                    latestUpdatedAt = updatedAt;
+                }
+            });
+
+            this.urlByShopId = nextMap;
+
+            const preferredKey = preferredShopId && preferredShopId !== 'All' ? String(preferredShopId).trim() : '';
+            const resolvedUrl = (preferredKey && nextMap.get(preferredKey)) || latestUrl || '';
+
+            if (resolvedUrl) {
+                return this.setBaseUrl(resolvedUrl, !!this.eventSource, 'payway_secrets');
             }
-            return urls.filter(Boolean);
+
+            // If no `payway_secrets/` doc specifies a URL, gracefully fall back to `system/config` fallbackUrl if present
+            if (this.source === 'payway_secrets') {
+                const nextFallback = this.fallbackUrl || '';
+                const changed = nextFallback !== this.baseUrl;
+                this.baseUrl = nextFallback;
+                this.source = nextFallback ? 'system_config' : 'unconfigured';
+                if (changed && this.eventSource) {
+                    try { this.eventSource.close(); } catch (e) {}
+                    this.eventSource = null;
+                    this.isConnected = false;
+                    if (nextFallback) this.ensureConnected();
+                }
+            }
+            return this.baseUrl;
+        },
+
+        getCandidateUrls(shopId = '') {
+            const urls = [];
+            if (shopId && shopId !== 'All' && this.urlByShopId.has(String(shopId))) {
+                urls.push(this.urlByShopId.get(String(shopId)));
+            }
+            if (this.baseUrl) urls.push(this.baseUrl);
+            if (this.fallbackUrl) urls.push(this.fallbackUrl);
+            return Array.from(new Set(urls.filter(Boolean)));
         },
 
         ingestRenderPayload(rawItem, sourceTag = 'Render Live SSE') {
@@ -4117,12 +4202,12 @@
             }
         },
 
-        async pollRecentFromRender(forceWake = false) {
-            if (!this.baseUrl || this._pollInFlight) return { count: 0 };
+        async pollRecentFromRender(forceWake = false, shopId = '') {
+            const candidateBaseUrls = this.getCandidateUrls(shopId);
+            if (candidateBaseUrls.length === 0 || this._pollInFlight) return { count: 0 };
             this._pollInFlight = true;
             try {
                 let totalIngested = 0;
-                const candidateBaseUrls = this.getCandidateUrls();
                 const jsonEndpoints = [
                     forceWake ? '/recent?scan=1&limit=400' : '/recent?limit=300',
                     '/recent'
@@ -4160,9 +4245,9 @@
         },
 
         // Fetches historical ABA PayWay transactions from Render `/history` endpoint for any date/time range
-        async fetchHistoryFromRender({ chatId = '', startMs = 0, endMs = Date.now(), limit = 800 } = {}) {
-            if (!this.baseUrl) return { ok: false, items: [] };
-            const candidateBaseUrls = this.getCandidateUrls();
+        async fetchHistoryFromRender({ chatId = '', startMs = 0, endMs = Date.now(), limit = 800, shopId = '' } = {}) {
+            const candidateBaseUrls = this.getCandidateUrls(shopId);
+            if (candidateBaseUrls.length === 0) return { ok: false, items: [] };
             const qs = `?chatId=${encodeURIComponent(chatId || '')}&startMs=${Number(startMs) || 0}&endMs=${Number(endMs) || Date.now()}&limit=${Number(limit) || 800}`;
 
             for (const base of candidateBaseUrls) {
@@ -5955,9 +6040,14 @@
 
         // --- Fetch System Config (RAM-only; Includes Global Render Bridge URL & Remote Cache Purge Listener) ---
         const activeShopIdRef = useRef('');
+        const paywaySecretsDocsRef = useRef([]);
         useEffect(() => {
             const devObj = (devices || []).find(d => d.id === currentDeviceId);
-            activeShopIdRef.current = devObj?.shopId || shops?.[0]?.id || '';
+            const nextShopId = devObj?.shopId || shops?.[0]?.id || '';
+            activeShopIdRef.current = nextShopId;
+            if (paywaySecretsDocsRef.current.length > 0 && window.SolarisRenderBridge?.syncFromPaywaySecretsDocs) {
+                window.SolarisRenderBridge.syncFromPaywaySecretsDocs(paywaySecretsDocsRef.current, nextShopId);
+            }
         }, [devices, currentDeviceId, shops]);
 
         useEffect(() => {
@@ -5968,7 +6058,8 @@
                     if (data.renderListenerUrl && window.SolarisRenderBridge) {
                         window.SolarisRenderBridge.setBaseUrl(
                             data.renderListenerUrl,
-                            !!window.SolarisRenderBridge.eventSource
+                            !!window.SolarisRenderBridge.eventSource,
+                            'system_config'
                         );
                     }
                     if (data.cachePurgeCommand && window.SolarisCacheClearEngine?.handleIncomingRemoteCommand) {
@@ -5981,6 +6072,20 @@
             }, (error) => {
                 // Silently handle permission errors if rules are strict
                 console.warn("System config sync paused:", error.code);
+            });
+            return () => unsubscribe();
+        }, []);
+
+        // --- Dynamically Configure Render Listener Endpoint Directly from Firestore `payway_secrets/` (RAM-only) ---
+        useEffect(() => {
+            const unsubscribe = db.collection('payway_secrets').onSnapshot(snapshot => {
+                const secretDocs = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+                paywaySecretsDocsRef.current = secretDocs;
+                if (window.SolarisRenderBridge?.syncFromPaywaySecretsDocs) {
+                    window.SolarisRenderBridge.syncFromPaywaySecretsDocs(secretDocs, activeShopIdRef.current);
+                }
+            }, (error) => {
+                console.warn("PayWay secrets endpoint sync paused:", error?.code || error?.message);
             });
             return () => unsubscribe();
         }, []);
