@@ -1,13 +1,16 @@
 /**
- * ABA PayWay Telegram Group Listener Bridge — Smart Firebase Bypass & Deep History Edition (listener.mjs)
+ * ABA PayWay Telegram Group Listener Bridge — Smart Firebase Bypass, Dynamic Endpoint & Deep History Edition (listener.mjs)
  *
- * NEW IN THIS VERSION (Phase B-1):
- * 1. SMART FIREBASE DATABASE BYPASS (`bypassFirebaseDb` Default ON):
+ * NEW IN THIS VERSION:
+ * 1. DYNAMIC RENDER ENDPOINT FROM FIRESTORE `payway_secrets/`:
+ *    - Automatically resolves `renderListenerUrl` / `khqrConfigBackup.renderListenerUrl` directly from
+ *      Firestore `payway_secrets/` on boot, on `/sync-config`, and every 10 minutes.
+ *    - Updates the self-keep-alive ping target dynamically without redeploying.
+ * 2. SMART FIREBASE DATABASE BYPASS (`bypassFirebaseDb` Default ON):
  *    - When `bypassFirebaseDb !== false` (Default ON), `listener.mjs` completely skips writing to
  *      Firestore `aba_payments` (0 Firebase Writes!) and serves 1,000+ daily transactions directly
  *      from its 2,000-item in-memory ring buffer via SSE (`/events`), `/recent`, and `/history`.
  *    - When `bypassFirebaseDb === false` (OFF), it saves all transactions to Firestore `aba_payments`.
- * 2. UPGRADED RENDER URL DEFAULT (`https://pos-payway.onrender.com`) & 2,000-ITEM MEMORY VAULT.
  * 3. DEEP HISTORICAL BACKFILL (`/history?chatId=...&startMs=...&endMs=...&limit=1000`).
  */
 import http from "node:http";
@@ -42,13 +45,19 @@ db.settings({ ignoreUndefinedProperties: true, preferRest: false });
 // Quota Circuit Breaker for Firestore Writes
 let firestoreQuotaExhaustedUntil = 0;
 
-// 2. Strict Whitelist of Configured & Enabled Shop PayWay Chat IDs + Per-Chat Bypass DB Flag
+// 2. Strict Whitelist of Configured & Enabled Shop PayWay Chat IDs + Per-Chat Bypass DB Flag + Dynamic Render Endpoint
 const normalizeChatId = (rawId) =>
   String(rawId || "")
     .trim()
     .replace(/^-100/, "")
     .replace(/^-/, "")
     .trim();
+
+const normalizeEndpointUrl = (rawUrl) => {
+  const clean = String(rawUrl || "").trim().replace(/\/+$/, "");
+  if (!/^https?:\/\/[^/\s]+/i.test(clean)) return "";
+  return clean;
+};
 
 const rawTargetChats = String(process.env.PAYWAY_CHAT_ID || "").trim();
 const envAllowedChatIds = rawTargetChats
@@ -60,11 +69,20 @@ const envAllowedChatIds = rawTargetChats
 const envBypassDefault =
   String(process.env.BYPASS_FIREBASE_DB || "true").toLowerCase() !== "false";
 
+const fallbackExternalUrl = normalizeEndpointUrl(process.env.RENDER_EXTERNAL_URL);
+let dynamicRenderListenerUrl = fallbackExternalUrl;
+let dynamicRenderUrlSource = fallbackExternalUrl ? "env" : "unconfigured";
+const renderUrlByShopIdMap = new Map();
+
 let dynamicFirestoreChatIds = new Set();
 // Map of normalizedChatId -> raw configured chatId string
 const configuredRawChatIdMap = new Map();
 // Map of normalizedChatId -> boolean (true = Bypass Firebase DB, false = Save to Firebase DB)
 const bypassDbByChatIdMap = new Map();
+
+function getEffectiveRenderListenerUrl() {
+  return dynamicRenderListenerUrl || fallbackExternalUrl || "";
+}
 
 async function refreshConfiguredShopChatIds() {
   try {
@@ -99,6 +117,10 @@ async function refreshConfiguredShopChatIds() {
     };
 
     bypassDbByChatIdMap.clear();
+    renderUrlByShopIdMap.clear();
+
+    let resolvedSecretRenderUrl = "";
+    let resolvedSecretUpdatedAt = -1;
 
     if (shopsSnap) {
       shopsSnap.forEach((doc) => {
@@ -116,6 +138,20 @@ async function refreshConfiguredShopChatIds() {
       secretsSnap.forEach((doc) => {
         const sec = doc.data() || {};
         const backupCfg = sec.khqrConfigBackup || {};
+
+        // Dynamically resolve Render listener endpoint from `payway_secrets/` (`renderListenerUrl` / `khqrConfigBackup.renderListenerUrl`)
+        const candidateUrl = normalizeEndpointUrl(
+          sec.renderListenerUrl || backupCfg.renderListenerUrl || ""
+        );
+        if (candidateUrl) {
+          renderUrlByShopIdMap.set(doc.id, candidateUrl);
+          const docUpdatedAt = Number(sec.updatedAt || backupCfg.updatedAt || 0);
+          if (!resolvedSecretRenderUrl || docUpdatedAt >= resolvedSecretUpdatedAt) {
+            resolvedSecretRenderUrl = candidateUrl;
+            resolvedSecretUpdatedAt = docUpdatedAt;
+          }
+        }
+
         if (backupCfg.paywayVerifyEnabled !== false) {
           const bypassDb =
             sec.bypassFirebaseDb !== undefined
@@ -124,6 +160,17 @@ async function refreshConfiguredShopChatIds() {
           registerRawChatIds(sec.paywayChatId || backupCfg.paywayChatId, bypassDb);
         }
       });
+    }
+
+    if (resolvedSecretRenderUrl) {
+      dynamicRenderListenerUrl = resolvedSecretRenderUrl;
+      dynamicRenderUrlSource = "payway_secrets";
+    } else if (fallbackExternalUrl) {
+      dynamicRenderListenerUrl = fallbackExternalUrl;
+      dynamicRenderUrlSource = "env";
+    } else {
+      dynamicRenderListenerUrl = "";
+      dynamicRenderUrlSource = "unconfigured";
     }
 
     envAllowedChatIds.forEach((id) => {
@@ -138,12 +185,14 @@ async function refreshConfiguredShopChatIds() {
     console.log(
       `🔒 Active Shop PayWay Chat ID Whitelist Synced:`,
       Array.from(getEffectiveAllowedChatIds()),
+      `| Render Endpoint (${dynamicRenderUrlSource}):`,
+      getEffectiveRenderListenerUrl() || "(unconfigured)",
       `| Bypass Firebase DB Map:`,
       Object.fromEntries(bypassDbByChatIdMap)
     );
   } catch (err) {
     console.warn(
-      "Could not refresh shop Chat IDs from Firestore (using env whitelist):",
+      "Could not refresh shop Chat IDs / Render endpoint from Firestore (using fallback):",
       err.message
     );
   }
@@ -465,6 +514,7 @@ await client.connect();
 console.log("==================================================================");
 console.log("⚡ Connected to Telegram MTProto (Smart Bypass + Deep History)!");
 console.log("   Allowed Shop Chat IDs:", Array.from(getEffectiveAllowedChatIds()));
+console.log("   Render Endpoint (payway_secrets):", getEffectiveRenderListenerUrl());
 console.log("==================================================================");
 
 // 8. Target Dialog & Direct Peer Resolver Cache
@@ -644,6 +694,9 @@ http
       res.end(
         JSON.stringify({
           ok: true,
+          renderListenerUrl: getEffectiveRenderListenerUrl(),
+          renderListenerSource: dynamicRenderUrlSource,
+          renderUrlByShopId: Object.fromEntries(renderUrlByShopIdMap),
           allowedChatIds: Array.from(getEffectiveAllowedChatIds()),
           bypassFirebaseDbMap: Object.fromEntries(bypassDbByChatIdMap),
         })
@@ -774,6 +827,8 @@ http
         status: "ok",
         service: "solaris-aba-listener-v6-bypass",
         uptimeSeconds: Math.round(process.uptime()),
+        renderListenerUrl: getEffectiveRenderListenerUrl(),
+        renderListenerSource: dynamicRenderUrlSource,
         allowedChatIds: Array.from(getEffectiveAllowedChatIds()),
         bypassFirebaseDbMap: Object.fromEntries(bypassDbByChatIdMap),
         cachedPayments: allowedPayments.length,
@@ -786,13 +841,15 @@ http
     console.log(`🌐 Listener HTTP, History & SSE server active on port ${port}`);
   });
 
-// Self-Keep-Alive Ping every 4 minutes (Defaults to https://pos-payway.onrender.com)
-const selfExternalUrl =
-  process.env.RENDER_EXTERNAL_URL || "https://pos-payway.onrender.com";
+// Dynamic Self-Keep-Alive Ping every 4 minutes using endpoint from Firestore `payway_secrets/`
 setInterval(() => {
   try {
-    https
-      .get(`${selfExternalUrl}/?keepalive=${Date.now()}`, (res) => {
+    const targetBase = getEffectiveRenderListenerUrl();
+    if (!targetBase) return;
+    const pingUrl = `${targetBase}/?keepalive=${Date.now()}`;
+    const transport = targetBase.startsWith("http://") ? http : https;
+    transport
+      .get(pingUrl, (res) => {
         res.resume();
       })
       .on("error", () => {});
