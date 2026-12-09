@@ -14234,16 +14234,25 @@
         const qtyInputRef = useRef(null);
         const noteInputRef = useRef(null);
         const searchContainerRef = useRef(null);
+        const importInputRef = useRef(null);
 
         const fuse = useProductSearch();
         const debouncedSearchTerm = useDebounce(productSearch, 250);
 
-        const productMap = useMemo(() => {
-            const map = new Map();
+        const { productMap, productByCodeMap } = useMemo(() => {
+            const byId = new Map();
+            const byCode = new Map();
             (products || []).forEach(p => {
-                if (p && p.id) map.set(p.id, p);
+                if (!p) return;
+                if (p.id) byId.set(p.id, p);
+                const cleanCode = String(p.code || '').trim();
+                if (cleanCode) byCode.set(cleanCode.toLowerCase(), p);
+                const cleanBarcode = String(p.barcode || '').trim();
+                if (cleanBarcode && !byCode.has(cleanBarcode.toLowerCase())) {
+                    byCode.set(cleanBarcode.toLowerCase(), p);
+                }
             });
-            return map;
+            return { productMap: byId, productByCodeMap: byCode };
         }, [products]);
 
         const shopMap = useMemo(() => {
@@ -14457,6 +14466,215 @@
             searchInputRef.current?.focus();
         };
 
+        // --- Template, Import & Export Functions (Matches Create New PO Workflow) ---
+        const handleDownloadTemplate = async () => {
+            try {
+                await window.SolarisBackgroundLibs.ensure('xlsx');
+            } catch (err) {
+                setModalInfo({ show: true, title: 'Library Error', message: 'Failed to load Excel library. Please check your internet connection.', isError: true });
+                return;
+            }
+            const XLSX = window.XLSX;
+            const wb = XLSX.utils.book_new();
+            const ws_data = [
+                ['Product Code', 'Quantity', 'Note'],
+                ['P001', 10, 'Sample Item'],
+                ['P002', 5, '']
+            ];
+            const ws = XLSX.utils.aoa_to_sheet(ws_data);
+            ws['!cols'] = [{ wch: 20 }, { wch: 10 }, { wch: 30 }];
+            XLSX.utils.book_append_sheet(wb, ws, 'Transfer_Template');
+            XLSX.writeFile(wb, 'Transfer_Import_Template.xlsx');
+        };
+
+        const handleImport = (e) => {
+            const file = e.target.files?.[0];
+            if (!file) return;
+
+            const reader = new FileReader();
+            reader.onload = async (evt) => {
+                try {
+                    await window.SolarisBackgroundLibs.ensure('xlsx');
+                    const XLSX = window.XLSX;
+                    const wb = XLSX.read(evt.target.result, { type: 'array' });
+                    const wsname = wb.SheetNames[0];
+                    const ws = wb.Sheets[wsname];
+                    const data = XLSX.utils.sheet_to_json(ws, { header: 1 });
+
+                    if (!data || data.length === 0) throw new Error('File is empty.');
+
+                    const headers = data[0].map(h => (h !== undefined && h !== null ? String(h).toLowerCase().trim() : ''));
+                    let codeIdx = headers.indexOf('product code');
+                    if (codeIdx === -1) codeIdx = headers.indexOf('code');
+                    if (codeIdx === -1) codeIdx = headers.indexOf('barcode');
+
+                    if (codeIdx === -1) {
+                        setModalInfo({ show: true, title: 'Import Error', message: 'Invalid template. "Product Code" column is missing.', isError: true });
+                        return;
+                    }
+
+                    let qtyIdx = headers.indexOf('quantity');
+                    if (qtyIdx === -1) qtyIdx = headers.indexOf('qty');
+                    let noteIdx = headers.indexOf('note');
+                    if (noteIdx === -1) noteIdx = headers.indexOf('remark');
+
+                    const importedByProductId = new Map();
+                    let importedRowCount = 0;
+                    let skippedCount = 0;
+
+                    for (let i = 1; i < data.length; i++) {
+                        const row = data[i];
+                        if (!row || row.length === 0) continue;
+
+                        const rawCode = row[codeIdx];
+                        if (rawCode === undefined || rawCode === null || String(rawCode).trim() === '') continue;
+
+                        const codeStr = String(rawCode).trim();
+                        const product = productByCodeMap.get(codeStr.toLowerCase());
+
+                        if (product) {
+                            const qty = Math.max(1, qtyIdx !== -1 ? (parseInt(row[qtyIdx], 10) || 1) : 1);
+                            const noteText = noteIdx !== -1 && row[noteIdx] !== undefined && row[noteIdx] !== null
+                                ? String(row[noteIdx]).trim()
+                                : '';
+
+                            if (importedByProductId.has(product.id)) {
+                                const existing = importedByProductId.get(product.id);
+                                existing.quantity += qty;
+                                existing.requestedQty += qty;
+                                existing.receivedQty += qty;
+                                if (noteText && !existing.note) existing.note = noteText;
+                            } else {
+                                importedByProductId.set(product.id, {
+                                    productId: product.id,
+                                    code: product.code,
+                                    barcode: product.barcode || '',
+                                    name: product.name,
+                                    quantity: qty,
+                                    requestedQty: qty,
+                                    receivedQty: qty,
+                                    cost: Number(product.cost) || 0,
+                                    note: noteText
+                                });
+                            }
+                            importedRowCount++;
+                        } else {
+                            skippedCount++;
+                        }
+                    }
+
+                    const newItems = Array.from(importedByProductId.values());
+                    if (newItems.length > 0) {
+                        const merged = [...items];
+                        const indexByProductId = new Map(merged.map((it, idx) => [it.productId, idx]));
+                        newItems.forEach(item => {
+                            if (indexByProductId.has(item.productId)) {
+                                const idx = indexByProductId.get(item.productId);
+                                const nextQty = (Number(merged[idx].quantity) || 0) + item.quantity;
+                                merged[idx] = {
+                                    ...merged[idx],
+                                    quantity: nextQty,
+                                    requestedQty: nextQty,
+                                    receivedQty: nextQty,
+                                    note: merged[idx].note || item.note
+                                };
+                            } else {
+                                indexByProductId.set(item.productId, merged.length);
+                                merged.push(item);
+                            }
+                        });
+                        setItems(merged);
+
+                        let stockWarning = '';
+                        const fromShop = fromShopId ? shopMap.get(fromShopId) : null;
+                        if (fromShop && fromShop.manageStock !== false) {
+                            const overStockCount = merged.filter(it => {
+                                const liveProd = productMap.get(it.productId);
+                                const physicalStock = Number(liveProd?.stockByShop?.[fromShopId]) || 0;
+                                const committedStock = demandedStock[it.productId] || 0;
+                                return (Number(it.quantity) || 0) > (physicalStock - committedStock);
+                            }).length;
+                            if (overStockCount > 0) {
+                                stockWarning = ` Warning: ${overStockCount} item(s) exceed available stock at ${fromShop.name}.`;
+                            }
+                        }
+
+                        setModalInfo({
+                            show: true,
+                            title: 'Import Successful',
+                            message: `Successfully imported ${importedRowCount} row(s) (${newItems.length} unique item(s)).${skippedCount > 0 ? ` Skipped ${skippedCount} row(s) (code not found).` : ''}${stockWarning}`
+                        });
+                    } else {
+                        setModalInfo({ show: true, title: 'Import Failed', message: 'No valid products found in the file matching your system codes.', isError: true });
+                    }
+                } catch (error) {
+                    console.error('Transfer import error:', error);
+                    setModalInfo({ show: true, title: 'Import Error', message: 'Failed to read file. Please ensure it is a valid Excel or CSV file.', isError: true });
+                } finally {
+                    if (importInputRef.current) importInputRef.current.value = '';
+                }
+            };
+            reader.readAsArrayBuffer(file);
+        };
+
+        const handleExport = async () => {
+            if (items.length === 0) {
+                setModalInfo({ show: true, title: 'Nothing to Export', message: 'Please add at least one product to the transfer list before exporting.', isError: true });
+                return;
+            }
+            try {
+                await window.SolarisBackgroundLibs.ensure('xlsx');
+                const XLSX = window.XLSX;
+                const fromShopName = fromShopId ? (shopMap.get(fromShopId)?.name || '') : 'Not Selected';
+                const toShopName = toShopId ? (shopMap.get(toShopId)?.name || '') : 'Not Selected';
+                const wb = XLSX.utils.book_new();
+                const headerStyle = { font: { bold: true } };
+
+                const ws_data = [
+                    [{ v: 'Internal Transfer Request', s: { font: { sz: 16, bold: true } } }],
+                    [],
+                    [{ v: 'From Shop:', s: headerStyle }, fromShopName, null, { v: 'Transfer No.:', s: headerStyle }, transferNo || 'N/A'],
+                    [{ v: 'To Shop:', s: headerStyle }, toShopName, null, { v: 'Date:', s: headerStyle }, transferDate || getLocalDateString()],
+                    [],
+                    ['No', 'Product Code', 'Barcode', 'Name', 'Available QTY', 'Quantity', 'Cost (៛)', 'Sub-Total (៛)', 'Note'].map(h => ({ v: h, s: headerStyle }))
+                ];
+
+                items.forEach((item, index) => {
+                    const prod = productMap.get(item.productId);
+                    const physicalStock = fromShopId ? (Number(prod?.stockByShop?.[fromShopId]) || 0) : 0;
+                    const committedStock = fromShopId ? (demandedStock[item.productId] || 0) : 0;
+                    const availableStock = fromShopId ? (physicalStock - committedStock) : '';
+                    const qty = Number(item.quantity) || 0;
+                    const cost = Number(item.cost) || 0;
+                    const subTotal = qty * cost;
+
+                    ws_data.push([
+                        index + 1,
+                        item.code || '',
+                        item.barcode || '',
+                        item.name || '',
+                        availableStock,
+                        qty,
+                        { t: 'n', v: cost, z: '#,##0' },
+                        { t: 'n', v: subTotal, z: '#,##0' },
+                        item.note || ''
+                    ]);
+                });
+
+                ws_data.push([]);
+                ws_data.push([null, null, null, null, null, null, { v: 'Grand Total (៛):', s: headerStyle }, { t: 'n', v: totalAmount, z: '#,##0' }]);
+
+                const ws = XLSX.utils.aoa_to_sheet(ws_data);
+                ws['!cols'] = [{ wch: 6 }, { wch: 16 }, { wch: 16 }, { wch: 36 }, { wch: 14 }, { wch: 10 }, { wch: 14 }, { wch: 16 }, { wch: 24 }];
+                XLSX.utils.book_append_sheet(wb, ws, 'Transfer_Items');
+                const safeFileNo = (transferNo || getLocalCompactDateString()).replace(/[^a-zA-Z0-9_-]/g, '_');
+                XLSX.writeFile(wb, `Internal_Transfer_${safeFileNo}.xlsx`);
+            } catch (error) {
+                console.error('Transfer export error:', error);
+                setModalInfo({ show: true, title: 'Export Error', message: 'Failed to export transfer items to Excel.', isError: true });
+            }
+        };
+
         const handleSaveTransfer = async (status) => {
             if (isSaving) return;
             if (!fromShopId || !toShopId) {
@@ -14561,7 +14779,39 @@
                 <MessageModal {...modalInfo} show={modalInfo.show} onClose={() => setModalInfo({ show: false })} />
                 
                 <Card className="p-3 md:p-5">
-                    <h3 className="text-base md:text-xl font-semibold text-slate-100 mb-3 border-b border-slate-600 pb-2.5">{transferId ? 'Edit Internal Transfer' : 'New Internal Transfer'}</h3>
+                    <div className="flex flex-wrap items-center justify-between gap-2 mb-3 md:mb-4 border-b border-slate-600 pb-2.5 md:pb-3">
+                        <h3 className="text-base md:text-xl font-semibold text-slate-100 truncate">
+                            {transferId ? 'Edit Internal Transfer' : 'New Internal Transfer'}
+                        </h3>
+                        <div className="flex items-center gap-1.5 sm:gap-2">
+                            <button
+                                type="button"
+                                onClick={handleDownloadTemplate}
+                                className="bg-cyan-600/20 text-cyan-300 border border-cyan-500/30 hover:bg-cyan-600 hover:text-white font-semibold py-1.5 px-2.5 sm:px-3 rounded-lg transition text-xs flex items-center gap-1.5"
+                                title="Download Excel Template"
+                            >
+                                <i className="fas fa-download"></i> <span>Template</span>
+                            </button>
+                            <input type="file" ref={importInputRef} onChange={handleImport} accept=".xlsx, .xls, .csv" className="hidden" />
+                            <button
+                                type="button"
+                                onClick={() => importInputRef.current?.click()}
+                                className="bg-indigo-600/20 text-indigo-300 border border-indigo-500/30 hover:bg-indigo-600 hover:text-white font-semibold py-1.5 px-2.5 sm:px-3 rounded-lg transition text-xs flex items-center gap-1.5"
+                                title="Import Excel / CSV"
+                            >
+                                <i className="fas fa-file-import"></i> <span>Import</span>
+                            </button>
+                            <button
+                                type="button"
+                                onClick={handleExport}
+                                disabled={items.length === 0}
+                                className="bg-emerald-600/20 text-emerald-300 border border-emerald-500/30 hover:bg-emerald-600 hover:text-white font-semibold py-1.5 px-2.5 sm:px-3 rounded-lg transition text-xs flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed"
+                                title="Export Transfer Items to Excel"
+                            >
+                                <i className="fas fa-file-excel"></i> <span>Export</span>
+                            </button>
+                        </div>
+                    </div>
                     <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5 md:gap-4">
                         <div>
                             <label className="block text-xs font-medium text-slate-300 mb-1">
@@ -33278,8 +33528,8 @@ PAYWAY_BOT_TOKEN=${secretFormData.paywayBotToken || ''}`}
 
     const ShopManagement = () => {
         const { shops, loading } = useData();
-        // FIX: Added mappedShop, latitude, longitude, per-branch discountPin, and b2cPlatform to the initial form state
-        const initialFormState = { name: '', location: '', mappedShop: '', latitude: '', longitude: '', discountPin: '', manageStock: true, b2cPlatform: false, floatCash: '', saleMargin: 0 };
+        // FIX: Added mappedShop, contactNo, latitude, longitude, per-branch discountPin, and b2cPlatform to the initial form state
+        const initialFormState = { name: '', location: '', contactNo: '', mappedShop: '', latitude: '', longitude: '', discountPin: '', manageStock: true, b2cPlatform: false, floatCash: '', saleMargin: 0 };
         const [formData, setFormData] = useState(initialFormState);
         const [editId, setEditId] = useState(null);
         const [modal, setModal] = useState({ type: null, data: null });
@@ -33292,8 +33542,13 @@ PAYWAY_BOT_TOKEN=${secretFormData.paywayBotToken || ''}`}
         const filteredShops = useMemo(() => {
             if (!searchTerm) return shops;
             const lower = searchTerm.toLowerCase();
-            // FIX: Search now also filters by mappedShop
-            return shops.filter(s => s.name.toLowerCase().includes(lower) || (s.location && s.location.toLowerCase().includes(lower)) || (s.mappedShop && s.mappedShop.toLowerCase().includes(lower)));
+            // FIX: Search now also filters by mappedShop and contactNo
+            return shops.filter(s =>
+                s.name.toLowerCase().includes(lower) ||
+                (s.location && s.location.toLowerCase().includes(lower)) ||
+                (s.contactNo && String(s.contactNo).toLowerCase().includes(lower)) ||
+                (s.mappedShop && s.mappedShop.toLowerCase().includes(lower))
+            );
         }, [shops, searchTerm]);
     
         const handleInputChange = (e) => {
@@ -33333,7 +33588,7 @@ PAYWAY_BOT_TOKEN=${secretFormData.paywayBotToken || ''}`}
         };
     
         const resetForm = () => { setFormData(initialFormState); setEditId(null); setShowShopModal(false); setShowDiscountPin(false); setIsGettingGps(false); setGpsStatus({ type: '', text: '' }); };
-        const handleEdit = (shop) => { setEditId(shop.id); setFormData({ ...initialFormState, ...shop, manageStock: shop.manageStock !== false, b2cPlatform: Boolean(shop.b2cPlatform), discountPin: shop.discountPin || '', floatCash: shop.floatCash || '', saleMargin: shop.saleMargin || 0 }); setShowDiscountPin(false); setGpsStatus({ type: '', text: '' }); setShowShopModal(true); };
+        const handleEdit = (shop) => { setEditId(shop.id); setFormData({ ...initialFormState, ...shop, contactNo: shop.contactNo || '', manageStock: shop.manageStock !== false, b2cPlatform: Boolean(shop.b2cPlatform), discountPin: shop.discountPin || '', floatCash: shop.floatCash || '', saleMargin: shop.saleMargin || 0 }); setShowDiscountPin(false); setGpsStatus({ type: '', text: '' }); setShowShopModal(true); };
         const handleAddNew = () => { setFormData(initialFormState); setEditId(null); setShowDiscountPin(false); setGpsStatus({ type: '', text: '' }); setShowShopModal(true); };
     
         const handleDelete = (id) => {
@@ -33358,6 +33613,7 @@ PAYWAY_BOT_TOKEN=${secretFormData.paywayBotToken || ''}`}
             }
             const dataToSave = { 
                 ...formData, 
+                contactNo: String(formData.contactNo || '').trim(),
                 manageStock: formData.manageStock !== false,
                 b2cPlatform: Boolean(formData.b2cPlatform),
                 discountPin: cleanPin,
@@ -33395,7 +33651,13 @@ PAYWAY_BOT_TOKEN=${secretFormData.paywayBotToken || ''}`}
                                         </label>
                                         <input type="text" name="mappedShop" value={formData.mappedShop} onChange={handleInputChange} placeholder="e.g. BKK" className="w-full bg-slate-700 text-white px-3 py-2 rounded-xl border border-slate-600 focus:border-blue-500 outline-none text-sm font-mono" />
                                     </div>
-                                    <div className="sm:col-span-2">
+                                    <div>
+                                        <label className="block text-xs sm:text-sm font-medium text-slate-300 mb-1">
+                                            <i className="fas fa-phone text-sky-400 mr-1.5"></i>Contact No
+                                        </label>
+                                        <input type="tel" name="contactNo" value={formData.contactNo} onChange={handleInputChange} placeholder="e.g. 012 345 678" className="w-full bg-slate-700 text-white px-3 py-2 rounded-xl border border-slate-600 focus:border-blue-500 outline-none text-sm font-mono" />
+                                    </div>
+                                    <div>
                                         <label className="block text-xs sm:text-sm font-medium text-slate-300 mb-1">
                                             <i className="fas fa-map-marker-alt text-emerald-400 mr-1.5"></i>Address / Location
                                         </label>
@@ -33484,7 +33746,7 @@ PAYWAY_BOT_TOKEN=${secretFormData.paywayBotToken || ''}`}
                         <div className="relative flex-1 sm:max-w-sm">
                             <input
                                 type="text"
-                                placeholder="Search shop name, code, or location..."
+                                placeholder="Search shop name, code, contact, or location..."
                                 value={searchTerm}
                                 onChange={e => setSearchTerm(e.target.value)}
                                 className="w-full bg-slate-700 text-white pl-9 pr-3 py-2 rounded-xl border border-slate-600 focus:border-blue-500 outline-none text-sm"
@@ -33502,6 +33764,7 @@ PAYWAY_BOT_TOKEN=${secretFormData.paywayBotToken || ''}`}
                                     <tr>
                                         <th className="px-4 py-3 text-left text-xs font-semibold text-slate-400 uppercase">Shop Name</th>
                                         <th className="px-4 py-3 text-left text-xs font-semibold text-slate-400 uppercase">Code</th>
+                                        <th className="px-4 py-3 text-left text-xs font-semibold text-slate-400 uppercase">Contact No</th>
                                         <th className="px-4 py-3 text-left text-xs font-semibold text-slate-400 uppercase">Location</th>
                                         <th className="px-4 py-3 text-center text-xs font-semibold text-slate-400 uppercase">Margin</th>
                                         <th className="px-4 py-3 text-center text-xs font-semibold text-slate-400 uppercase">Stock</th>
@@ -33515,6 +33778,16 @@ PAYWAY_BOT_TOKEN=${secretFormData.paywayBotToken || ''}`}
                                         <tr key={shop.id} className="hover:bg-slate-700/50 transition-colors">
                                             <td className="px-4 py-3 text-sm font-bold text-slate-200">{shop.name}</td>
                                             <td className="px-4 py-3 text-sm font-mono text-blue-300">{shop.mappedShop || '-'}</td>
+                                            <td className="px-4 py-3 text-sm font-mono text-sky-300">
+                                                {shop.contactNo ? (
+                                                    <span className="inline-flex items-center gap-1.5">
+                                                        <i className="fas fa-phone text-[10px] text-sky-400"></i>
+                                                        <span>{shop.contactNo}</span>
+                                                    </span>
+                                                ) : (
+                                                    <span className="text-slate-500">-</span>
+                                                )}
+                                            </td>
                                             <td className="px-4 py-3 text-sm text-slate-400 max-w-[200px] truncate">{shop.location || '-'}</td>
                                             <td className="px-4 py-3 text-sm text-center font-mono text-cyan-400 font-bold">{Number(shop.saleMargin) || 0}%</td>
                                             <td className="px-4 py-3 text-center">
