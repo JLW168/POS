@@ -302,7 +302,7 @@
                     }
                     h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
                     h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
-                    return `v27_react_${str.length}_${(h2 >>> 0).toString(16)}${(h1 >>> 0).toString(16)}`;
+                    return `v31_react_${str.length}_${(h2 >>> 0).toString(16)}${(h1 >>> 0).toString(16)}`;
                 },
 
                 async _readCompiledCache(key) {
@@ -623,6 +623,7 @@
             address: 'St. 310, BKK1, Chamkarmon, Phnom Penh',
             latitude: 11.5517,
             longitude: 104.9255,
+            b2cPlatform: true,
             b2cEnabled: true,
             b2cPickupEnabled: true,
             b2cDeliveryEnabled: true,
@@ -802,6 +803,9 @@
             raw.description ??
             ''
         ).trim();
+        const rawStockByShop = (raw.stockByShop && typeof raw.stockByShop === 'object')
+            ? raw.stockByShop
+            : (raw.Stockbyshop && typeof raw.Stockbyshop === 'object' ? raw.Stockbyshop : {});
         return {
             id: raw.id,
             name: String(raw.name || 'Unnamed Product').trim(),
@@ -813,7 +817,7 @@
             description: String(raw.b2cDescription || raw.description || '').trim(),
             price: Math.max(0, Number(raw.price) || 0),
             priceByShop: raw.priceByShop && typeof raw.priceByShop === 'object' ? { ...raw.priceByShop } : {},
-            stockByShop: raw.stockByShop && typeof raw.stockByShop === 'object' ? { ...raw.stockByShop } : {},
+            stockByShop: { ...rawStockByShop },
             imageUrl: String(raw.imageUrl || raw.image || raw.photoUrl || '').trim(),
             b2c: raw.b2c === true,
             b2cPublished: raw.b2cPublished !== false,
@@ -854,14 +858,14 @@
     const computeSellableQty = (product, shopId, reservationMap) => {
         if (!product || !shopId) return 0;
         const raw = Number(product.stockByShop?.[shopId]);
-        if (isNaN(raw)) return 0;
+        if (isNaN(raw) || raw <= 0) return 0;
         const reserved = reservationMap?.get(`${shopId}__${product.id}`) || 0;
         return Math.max(0, Math.floor(raw - reserved));
     };
 
     const evaluateShopsForBasket = ({ shops, customerCoords, fulfilmentType, basket, productsById, reservationMap, deliveryZones }) => {
         const activeZones = (deliveryZones || []).filter(z => z.active !== false).sort((a, b) => Number(a.maxRadiusKm) - Number(b.maxRadiusKm));
-        return (shops || []).filter(s => s.b2cEnabled !== false).map(shop => {
+        return (shops || []).filter(s => s.b2cPlatform === true).map(shop => {
             const coords = getShopCoords(shop);
             const distanceKm = (customerCoords && coords) ? computeHaversineKm(customerCoords.lat, customerCoords.lng, coords.lat, coords.lng) : null;
             let matchedZone = activeZones[0] || FALLBACK_DELIVERY_ZONES[0];
@@ -1440,30 +1444,18 @@
     });
 
     // Isolated Banner Designer (state changes inside designer never re-render the product grid or queue)
-    const BannerDesignerSection = memo(({ dark, appName, greetingMeta, banners, onSaveBanner, onToggleActive, onDeleteBanner }) => {
+    const BannerDesignerSection = memo(({ dark, appName, activeShopName, greetingMeta, banners, onSaveBanner, onToggleActive, onDeleteBanner }) => {
         const [draft, setDraft] = useState(() => ({ ...DEFAULT_BANNER_DRAFT }));
         const [saving, setSaving] = useState(false);
-        const [confirmDeleteId, setConfirmDeleteId] = useState(null);
+        const [confirmDeleteId, setConfirmDeleteId] = useState('');
 
         const previewSize = BANNER_FONT_SIZES[draft.fontSize] || BANNER_FONT_SIZES.md;
         const previewText = draft.textColor || '#ffffff';
         const previewAccent = draft.accentColor || '#fcd34d';
         const previewIcon = draft.icon || 'fa-bolt';
 
-        const handleSubmit = async (e) => {
-            e.preventDefault();
-            if (saving) return;
-            setSaving(true);
-            try {
-                const savedId = await onSaveBanner(draft);
-                if (savedId) setDraft(d => ({ ...d, id: savedId }));
-            } finally {
-                setSaving(false);
-            }
-        };
-
         const loadForEdit = (b) => {
-            setConfirmDeleteId(null);
+            setConfirmDeleteId('');
             setDraft({
                 id: b.id || '',
                 title: b.title || '',
@@ -1478,80 +1470,76 @@
             });
         };
 
+        const handleSubmit = async (e) => {
+            e.preventDefault();
+            if (saving) return;
+            setSaving(true);
+            try {
+                const savedId = await onSaveBanner(draft);
+                if (savedId) {
+                    setDraft({ ...DEFAULT_BANNER_DRAFT });
+                }
+            } finally {
+                setSaving(false);
+            }
+        };
+
         const handleDelete = async (b) => {
+            setConfirmDeleteId('');
             await onDeleteBanner(b);
             if (draft.id === b.id) setDraft({ ...DEFAULT_BANNER_DRAFT });
-            setConfirmDeleteId(null);
         };
 
         const ColorSwatchPicker = ({ label, value, swatches, onChange }) => (
-            <div className={`p-3 rounded-2xl border space-y-2 ${dark ? 'bg-slate-950 border-slate-800' : 'bg-slate-50 border-slate-200'}`}>
-                <div className="flex items-center justify-between">
-                    <span className="text-[11px] font-bold">{label}</span>
-                    <span className="text-[10px] font-mono opacity-65 uppercase">{value}</span>
-                </div>
-                <div className="flex items-center gap-1.5 flex-wrap">
+            <div>
+                <label className="block text-[11px] font-bold mb-1.5">{label}</label>
+                <div className="flex flex-wrap items-center gap-1.5">
                     {swatches.map(hex => (
                         <button
                             key={hex}
                             type="button"
                             onClick={() => onChange(hex)}
                             title={hex}
-                            className={`w-6 h-6 rounded-full border-2 transition ${value === hex ? 'border-blue-500 scale-110' : 'border-slate-400/40'}`}
+                            className={`w-7 h-7 rounded-lg border transition ${
+                                value === hex ? 'ring-2 ring-blue-500 ring-offset-2 dark:ring-offset-slate-900 scale-105' : 'border-slate-300 dark:border-slate-700'
+                            }`}
                             style={{ backgroundColor: hex }}
                         />
                     ))}
-                    <label className="w-6 h-6 rounded-full border border-dashed border-slate-400 flex items-center justify-center cursor-pointer overflow-hidden relative" title={`Custom ${label}`}>
-                        <i className="fas fa-eyedropper text-[9px] opacity-70"></i>
-                        <input type="color" value={value} onChange={e => onChange(e.target.value)} className="absolute inset-0 opacity-0 cursor-pointer" />
-                    </label>
                 </div>
             </div>
         );
 
         return (
             <div className={`xl:col-span-2 p-4 sm:p-5 rounded-3xl border space-y-5 ${dark ? 'bg-slate-900 border-slate-800' : 'bg-white border-slate-200'}`}>
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2.5">
-                        <div className="w-9 h-9 rounded-2xl bg-blue-600/15 text-blue-600 flex items-center justify-center">
-                            <i className="fas fa-palette"></i>
-                        </div>
+                <div className="space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                         <div>
-                            <h3 className="font-black text-sm sm:text-base leading-tight">Banner Designer & Live Preview</h3>
-                            <p className="text-[11px] opacity-65">Customize typography, colors, gradient, and icon — Apply updates the live storefront banner immediately.</p>
+                            <h3 className="font-black text-sm sm:text-base">Storefront Banner Designer</h3>
+                            <p className="text-[11px] opacity-65">Live preview of your top-left branch banner and promo headline.</p>
                         </div>
-                    </div>
-                    <div className="flex items-center gap-2">
-                        {draft.id && <span className="px-2.5 py-1 rounded-full bg-blue-600/15 text-blue-600 text-[10px] font-extrabold">Editing Saved Banner</span>}
-                        <button
-                            type="button"
-                            onClick={() => { setConfirmDeleteId(null); setDraft({ ...DEFAULT_BANNER_DRAFT }); }}
-                            className="min-h-[34px] px-3 py-1 rounded-xl bg-slate-500/10 hover:bg-slate-500/20 text-xs font-bold flex items-center gap-1.5 transition"
-                        >
-                            <i className="fas fa-plus text-[10px]"></i><span>New Banner</span>
-                        </button>
-                    </div>
-                </div>
-
-                {/* Live Preview */}
-                <div className="space-y-1.5">
-                    <div className="flex items-center justify-between text-[10px] font-extrabold uppercase tracking-wider opacity-60 px-1">
-                        <span><i className="fas fa-eye mr-1"></i>Live Storefront Preview</span>
-                        <span>Font: {previewSize.label} • Icon: {previewIcon}</span>
+                        {draft.id && (
+                            <span className="px-2.5 py-1 rounded-full bg-blue-600/15 text-blue-600 text-[10px] font-black uppercase">
+                                Editing Saved Banner
+                            </span>
+                        )}
                     </div>
                     <div className={`relative rounded-3xl bg-gradient-to-br ${draft.gradient || BANNER_GRADIENT_PRESETS[0].gradient} text-white shadow-lg px-4 py-3.5 sm:px-6 sm:py-4 transition-all`}>
                         <div className="flex flex-wrap lg:flex-nowrap items-center justify-between gap-3 sm:gap-4">
                             <div className="flex items-center gap-2.5 shrink-0">
-                                <div className="w-9 h-9 rounded-2xl bg-white/15 backdrop-blur border border-white/20 flex items-center justify-center">
+                                <div className="w-9 h-9 rounded-2xl bg-white/15 backdrop-blur border border-white/20 flex items-center justify-center shrink-0">
                                     <i className={`fas ${greetingMeta.icon} ${greetingMeta.iconColor} text-sm`}></i>
                                 </div>
-                                <div>
-                                    <div className="text-[11px] font-bold text-white/90 leading-tight">{greetingMeta.label}</div>
-                                    <div className="flex items-center gap-1.5 mt-0.5">
-                                        <span className="font-extrabold text-sm tracking-tight">{appName}</span>
-                                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-white/15 border border-white/20 text-[9px] font-bold">
+                                <div className="min-w-0">
+                                    <div className="flex items-center gap-1.5">
+                                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-white/15 border border-white/20 text-[9px] font-bold shrink-0">
                                             <span className="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>Live
                                         </span>
+                                        <span className="text-[11px] font-bold text-white/90 leading-tight truncate">{greetingMeta.label}</span>
+                                    </div>
+                                    <div className="flex items-center gap-1.5 mt-0.5 min-w-0">
+                                        <i className="fas fa-location-dot text-emerald-300 text-[11px] shrink-0"></i>
+                                        <span className="font-extrabold text-sm tracking-tight truncate">{activeShopName || 'Nearest Branch'}</span>
                                     </div>
                                 </div>
                             </div>
@@ -1573,6 +1561,13 @@
                                 <p className={`${previewSize.subClass} leading-snug line-clamp-1 opacity-85`} style={{ color: previewText }}>
                                     {draft.subtitle.trim() || 'Live branch inventory synced directly with Solaris POS — zero overselling.'}
                                 </p>
+                            </div>
+                            <div className="hidden sm:flex items-center shrink-0">
+                                <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white/15 backdrop-blur border border-white/20 text-[11px] font-bold text-white">
+                                    <i className="fas fa-user-circle text-emerald-300 text-xs"></i>
+                                    <span>Customer</span>
+                                    <i className="fas fa-chevron-down text-[9px] opacity-80"></i>
+                                </span>
                             </div>
                         </div>
                     </div>
@@ -1883,7 +1878,8 @@
         // Phase 1–6: SolarisKHQREngine + SolarisRenderBridge + SolarisPayWayVerifier (Production Hardened)
         if (!window.SolarisKHQREngine || !window.SolarisKHQREngine.__phase6Bound) {
             const CAMBODIA_UTC_OFFSET_MS = 7 * 60 * 60 * 1000;
-            const DEFAULT_RENDER_LISTENER_URL = 'https://pos-payway.onrender.com';
+            // Dynamic Render listener URL resolved from Firestore payway_secrets/{shopId} (renderListenerUrl)
+            const DEFAULT_RENDER_LISTENER_URL = '';
             const MAX_CLIENT_MEMORY_PAYMENTS = 500;
             const INTENT_STORAGE_KEY = 'solaris_khqr_active_intents_v1';
             const CLAIMED_TRX_STORAGE_KEY = 'solaris_claimed_aba_trx_v1';
@@ -2283,6 +2279,10 @@
                         }
                         if (normalized) {
                             this._paywaySecretsCache.set(cleanShopId, normalized);
+                            const listenerUrl = String(normalized.khqrConfigBackup?.renderListenerUrl || normalized.renderListenerUrl || '').trim();
+                            if (listenerUrl) {
+                                window.SolarisRenderBridge?.setBaseUrl?.(listenerUrl, true);
+                            }
                         }
                         return normalized;
                     } catch (err) {
@@ -2298,9 +2298,57 @@
                         const normalized = normalizePaywaySecretDoc(snap.data(), snap.id);
                         if (normalized) {
                             this._paywaySecretsCache.set(cleanShopId, normalized);
+                            const listenerUrl = String(normalized.khqrConfigBackup?.renderListenerUrl || normalized.renderListenerUrl || '').trim();
+                            if (listenerUrl) {
+                                window.SolarisRenderBridge?.setBaseUrl?.(listenerUrl, true);
+                            }
                             onUpdate(normalized);
                         }
                     }, () => {});
+                },
+                async resolveRenderListenerUrl(shopId = '') {
+                    const existing = window.SolarisRenderBridge?.baseUrl || '';
+                    if (existing && /^https?:\/\//i.test(existing)) return existing;
+                    const cleanShopId = String(shopId || '').trim();
+                    if (cleanShopId && this._paywaySecretsCache.has(cleanShopId)) {
+                        const cached = this._paywaySecretsCache.get(cleanShopId);
+                        const cachedUrl = String(cached?.khqrConfigBackup?.renderListenerUrl || cached?.renderListenerUrl || '').trim();
+                        if (cachedUrl && /^https?:\/\//i.test(cachedUrl)) {
+                            window.SolarisRenderBridge?.setBaseUrl?.(cachedUrl, true);
+                            return cachedUrl;
+                        }
+                    }
+                    for (const cached of this._paywaySecretsCache.values()) {
+                        const cachedUrl = String(cached?.khqrConfigBackup?.renderListenerUrl || cached?.renderListenerUrl || '').trim();
+                        if (cachedUrl && /^https?:\/\//i.test(cachedUrl)) {
+                            window.SolarisRenderBridge?.setBaseUrl?.(cachedUrl, true);
+                            return cachedUrl;
+                        }
+                    }
+                    if (cleanShopId) {
+                        const sec = await this.getStaffPaywaySecrets(cleanShopId, false);
+                        const secUrl = String(sec?.khqrConfigBackup?.renderListenerUrl || sec?.renderListenerUrl || '').trim();
+                        if (secUrl && /^https?:\/\//i.test(secUrl)) {
+                            window.SolarisRenderBridge?.setBaseUrl?.(secUrl, true);
+                            return secUrl;
+                        }
+                    }
+                    if (!b2cDb) return '';
+                    try {
+                        const snap = await b2cDb.collection('payway_secrets').limit(10).get();
+                        for (const d of snap.docs) {
+                            const norm = normalizePaywaySecretDoc(d.data(), d.id);
+                            const url = String(norm?.khqrConfigBackup?.renderListenerUrl || norm?.renderListenerUrl || '').trim();
+                            if (url && /^https?:\/\//i.test(url)) {
+                                if (norm?.id) this._paywaySecretsCache.set(norm.id, norm);
+                                window.SolarisRenderBridge?.setBaseUrl?.(url, true);
+                                return url;
+                            }
+                        }
+                    } catch (err) {
+                        console.warn('[Solaris KHQR] payway_secrets renderListenerUrl lookup warning:', err?.message || err);
+                    }
+                    return '';
                 },
                 extractMerchantInfoFromEMV: (payload) => SolarisB2CKHQR.extractMerchantInfo(payload),
                 generateDynamicKHQR: (baseEmvPayload, amount, billNumber, currency = 'KHR', expMins = 15, customTs = null) => {
@@ -2333,6 +2381,7 @@
                         try {
                             const renderRes = await bridge.fetchRecent({
                                 chatId: cleanChatId,
+                                shopId,
                                 scan: Boolean(triggerScan),
                                 limit: 150
                             });
@@ -2407,12 +2456,13 @@
 
             window.SolarisKHQREngine = engine;
 
-            // Phase 2A: Live Render Listener SSE & HTTP Bridge (https://pos-payway.onrender.com)
+            // Phase 2A: Live Render Listener SSE & HTTP Bridge (Configured dynamically via Firestore payway_secrets.renderListenerUrl)
             const renderBridge = {
                 baseUrl: DEFAULT_RENDER_LISTENER_URL,
                 isConnected: false,
                 _eventSource: null,
                 _activeChatId: '',
+                _pendingConnect: false,
                 _reconnectTimer: null,
                 _reconnectAttempt: 0,
                 _lastFetchAt: 0,
@@ -2420,9 +2470,14 @@
                 setBaseUrl(url, reconnect = true) {
                     const clean = String(url || '').trim().replace(/\/+$/, '');
                     if (!clean || !/^https?:\/\//i.test(clean)) return;
-                    if (clean === this.baseUrl) return;
+                    const changed = clean !== this.baseUrl;
                     this.baseUrl = clean;
-                    if (reconnect && this._eventSource) {
+                    if (this._pendingConnect && window.SolarisPayWayVerifier?._subscribers?.size > 0) {
+                        this._pendingConnect = false;
+                        this.connect(this._activeChatId);
+                        return;
+                    }
+                    if (changed && reconnect && this._eventSource) {
                         this.disconnect();
                         this.connect(this._activeChatId);
                     }
@@ -2434,6 +2489,12 @@
                     this.disconnect();
                     this._activeChatId = cleanChat;
                     if (typeof window.EventSource !== 'function') return;
+                    if (!this.baseUrl || !/^https?:\/\//i.test(this.baseUrl)) {
+                        this._pendingConnect = true;
+                        engine.resolveRenderListenerUrl?.().catch(() => {});
+                        return;
+                    }
+                    this._pendingConnect = false;
 
                     const qs = cleanChat ? `?chatId=${encodeURIComponent(cleanChat)}` : '';
                     const sseUrl = `${this.baseUrl}/events${qs}`;
@@ -2489,6 +2550,7 @@
                 disconnect() {
                     clearTimeout(this._reconnectTimer);
                     this._reconnectTimer = null;
+                    this._pendingConnect = false;
                     if (this._eventSource) {
                         try { this._eventSource.close(); } catch (e) {}
                         this._eventSource = null;
@@ -2496,7 +2558,13 @@
                     this.isConnected = false;
                 },
 
-                async fetchRecent({ chatId = '', scan = false, limit = 120 } = {}) {
+                async fetchRecent({ chatId = '', shopId = '', scan = false, limit = 120 } = {}) {
+                    if (!this.baseUrl || !/^https?:\/\//i.test(this.baseUrl)) {
+                        await engine.resolveRenderListenerUrl?.(shopId);
+                    }
+                    if (!this.baseUrl || !/^https?:\/\//i.test(this.baseUrl)) {
+                        return { ok: false, payments: [] };
+                    }
                     const params = new URLSearchParams();
                     if (chatId) params.set('chatId', String(chatId).trim());
                     if (scan) params.set('scan', '1');
@@ -2532,7 +2600,7 @@
 
                 claimPayment(trxId, orderId = 'CLAIMED', invoiceNo = '') {
                     const cleanTrx = String(trxId || '').trim();
-                    if (!cleanTrx) return;
+                    if (!cleanTrx || !this.baseUrl || !/^https?:\/\//i.test(this.baseUrl)) return;
                     const params = new URLSearchParams({
                         trxId: cleanTrx,
                         orderId: String(orderId || 'CLAIMED')
@@ -5733,24 +5801,24 @@
             setDataSourceMode('connecting');
 
             b2cDb.collection('system_settings').doc('config').get()
-                .then(doc => {
-                    const liveName = !cancelled && doc?.exists ? doc.data()?.appName : '';
-                    if (liveName) {
-                        const clean = String(liveName);
-                        setAppName(clean);
-                        SolarisSWRCache.write({ appName: clean });
-                    }
-                }).catch(() => {});
+            const shopsQuery = authMode === 'employee'
+                ? b2cDb.collection('shops')
+                : b2cDb.collection('shops').where('b2cPlatform', '==', true);
+
+            const productsQuery = authMode === 'employee'
+                ? b2cDb.collection('products')
+                : b2cDb.collection('products').where('b2c', '==', true);
 
             const unsubs = [
-                b2cDb.collection('shops').onSnapshot(snap => {
+                shopsQuery.onSnapshot(snap => {
                     if (cancelled) return;
                     setDataSourceMode('live');
                     const list = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-                    if (list.length > 0) { setShops(list); SolarisSWRCache.write({ shops: list }); }
+                    setShops(list);
+                    SolarisSWRCache.write({ shops: list });
                 }, () => {}),
 
-                b2cDb.collection('products').onSnapshot(snap => {
+                productsQuery.onSnapshot(snap => {
                     if (cancelled) return;
                     setDataSourceMode('live');
                     const safeList = snap.docs.map(d => projectCustomerSafeProduct({ id: d.id, ...d.data() })).filter(Boolean);
@@ -5782,7 +5850,7 @@
             ];
 
             return () => { cancelled = true; unsubs.forEach(u => { try { u(); } catch (e) {} }); };
-        }, [isDbReady]);
+        }, [isDbReady, authMode]);
 
         // Lazy Firestore Subscriptions (Delivery Zones, Orders, Audit Logs)
         const needDeliveryZones = checkoutForm.fulfilmentType === 'delivery' || showCheckoutModal || showShopModal || activeView === 'pos_queue';
@@ -5794,9 +5862,13 @@
             return () => { try { unsub(); } catch (e) {} };
         }, [needDeliveryZones, isDbReady]);
 
-        const needOrdersStream = activeView === 'orders' || activeView === 'pos_queue' || showCheckoutModal || Boolean(activeKhqrOrder) || authMode === 'employee';
+        const needOrdersStream = Boolean(customerAccount) || activeView === 'pos_queue' || Boolean(activeKhqrOrder) || authMode === 'employee';
         useEffect(() => {
-            if (!needOrdersStream || !isDbReady) return;
+            if (!needOrdersStream) {
+                setOrders([]);
+                return;
+            }
+            if (!isDbReady) return;
             const unsub = b2cDb.collection('b2c_orders').onSnapshot(snap => {
                 const cloudOrders = snap.docs.map(d => ({ id: d.id, ...d.data() }));
                 let localFallbackOrders = [];
@@ -5879,11 +5951,12 @@
         }), [shops, customerCoords, checkoutForm.fulfilmentType, cart, productsById, activeReservationMap, deliveryZones]);
 
         useEffect(() => {
-            if (!selectedShopId || !shopsById.has(selectedShopId)) {
+            const validIds = new Set(evaluatedShops.map(e => e.shop.id));
+            if (!selectedShopId || !validIds.has(selectedShopId)) {
                 const preferred = evaluatedShops.find(e => e.eligible) || evaluatedShops[0];
-                if (preferred?.shop?.id) setSelectedShopId(preferred.shop.id);
+                setSelectedShopId(preferred?.shop?.id || '');
             }
-        }, [selectedShopId, evaluatedShops, shopsById]);
+        }, [selectedShopId, evaluatedShops]);
 
         const activeShopEval = useMemo(
             () => evaluatedShops.find(e => e.shop.id === selectedShopId) || evaluatedShops[0] || null,
@@ -5900,12 +5973,16 @@
                 setActivePaywaySecret(null);
                 return;
             }
-            window.SolarisKHQREngine.getStaffPaywaySecrets(activeShop.id).then(sec => {
-                if (active && sec) setActivePaywaySecret(sec);
-            }).catch(() => {});
-            const unsub = window.SolarisKHQREngine.subscribePaywaySecrets?.(activeShop.id, (sec) => {
-                if (active && sec) setActivePaywaySecret(sec);
-            });
+            const applyPrewarmedSecret = (sec) => {
+                if (!active || !sec) return;
+                setActivePaywaySecret(sec);
+                const listenerUrl = String(sec.khqrConfigBackup?.renderListenerUrl || sec.renderListenerUrl || '').trim();
+                if (listenerUrl) {
+                    window.SolarisRenderBridge?.setBaseUrl?.(listenerUrl, false);
+                }
+            };
+            window.SolarisKHQREngine.getStaffPaywaySecrets(activeShop.id).then(applyPrewarmedSecret).catch(() => {});
+            const unsub = window.SolarisKHQREngine.subscribePaywaySecrets?.(activeShop.id, applyPrewarmedSecret);
             return () => {
                 active = false;
                 if (typeof unsub === 'function') unsub();
@@ -5927,9 +6004,11 @@
 
         const categories = useMemo(() => {
             const set = new Set(['All']);
+            if (!activeShop || activeShop.b2cPlatform !== true) return Array.from(set);
             products.forEach(p => {
                 if (p.b2c === true && p.b2cPublished && p.category) {
-                    if (!activeShop || computeSellableQty(p, activeShop.id, activeReservationMap) > 0) {
+                    const rawStock = Number(p.stockByShop?.[activeShop.id]);
+                    if (!isNaN(rawStock) && rawStock > 0 && computeSellableQty(p, activeShop.id, activeReservationMap) > 0) {
                         set.add(p.category);
                     }
                 }
@@ -5938,10 +6017,13 @@
         }, [products, activeShop, activeReservationMap]);
 
         const visibleProducts = useMemo(() => {
+            if (!activeShop || activeShop.b2cPlatform !== true) return [];
             const q = debouncedSearch.trim().toLowerCase();
             return products.filter(p => {
                 if (p.b2c !== true || !p.b2cPublished) return false;
-                if (activeShop && computeSellableQty(p, activeShop.id, activeReservationMap) <= 0) return false;
+                const rawStock = Number(p.stockByShop?.[activeShop.id]);
+                if (isNaN(rawStock) || rawStock <= 0) return false;
+                if (computeSellableQty(p, activeShop.id, activeReservationMap) <= 0) return false;
                 if (selectedCategory !== 'All' && p.category !== selectedCategory) return false;
                 if (q && !`${p.name} ${p.category} ${p.brand} ${p.code} ${p.barcode} ${p.note} ${p.description}`.toLowerCase().includes(q)) return false;
                 return true;
@@ -5980,6 +6062,19 @@
             if (o.posSyncStatus === 'synced') acc.syncedOrdersCount++;
             return acc;
         }, { pendingOrdersCount: 0, syncedOrdersCount: 0 }), [orders]);
+
+        // Strictly scope customer-facing "My Orders" to the active customer login session
+        const customerOrders = useMemo(() => {
+            if (!customerAccount) return [];
+            const acctId = String(customerAccount.id || '').trim();
+            const acctPhoneKey = normalizePhoneKey(customerAccount.phone || acctId);
+            return orders.filter(o => {
+                if (!o) return false;
+                if (acctId && o.customerAccountId && String(o.customerAccountId).trim() === acctId) return true;
+                if (acctPhoneKey && normalizePhoneKey(o.customerPhone) === acctPhoneKey) return true;
+                return false;
+            });
+        }, [orders, customerAccount]);
 
         const activeReservationsCount = useMemo(() => {
             const now = Date.now();
@@ -6243,8 +6338,11 @@
 
         const handleCustomerLogout = () => {
             setCustomerAccount(null);
+            setActiveKhqrOrder(null);
+            setCompletedOrderTicket(null);
             setShowCustomerMenu(false);
             setShowCustomerAuthModal(false);
+            if (activeView === 'orders') setActiveView('store');
             showToast('Signed out of customer account.', 'info');
         };
 
@@ -6795,7 +6893,7 @@
 
         const handleToggleShopField = async (shop, field) => {
             if (!isAdminRole(employeeProfile)) return showToast('Admin role required to update shop capabilities.', 'error');
-            const nextVal = shop[field] === false;
+            const nextVal = field === 'b2cPlatform' ? shop.b2cPlatform !== true : shop[field] === false;
             try {
                 if (isDbReady) await b2cDb.collection('shops').doc(shop.id).update({ [field]: nextVal, updatedAt: firebase.firestore.FieldValue.serverTimestamp() });
                 setShops(prev => prev.map(s => s.id === shop.id ? { ...s, [field]: nextVal } : s));
@@ -6935,39 +7033,73 @@
                 <header className="w-full max-w-7xl mx-auto px-safe-x pt-safe-header">
                     <div className={`relative rounded-3xl bg-gradient-to-br ${currentBanner?.gradient || BANNER_GRADIENT_PRESETS[0].gradient} text-white shadow-lg transition-all px-4 py-3.5 sm:px-6 sm:py-4`}>
                         <div className="relative z-20 flex flex-wrap lg:flex-nowrap items-center justify-between gap-3 sm:gap-4">
-                            {/* Left: Greeting + Store Name + Live/POS Toggle */}
+                            {/* Left: Live Status + Greeting & Nearest Shop Location */}
                             <div className="flex items-center gap-2.5 sm:gap-3 min-w-0 shrink-0">
                                 <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-2xl bg-white/15 backdrop-blur border border-white/20 flex items-center justify-center shrink-0 shadow-sm" title={greetingMeta.label}>
                                     <i className={`fas ${greetingMeta.icon} ${greetingMeta.iconColor} text-sm sm:text-base`}></i>
                                 </div>
                                 <div className="min-w-0">
-                                    <div className="text-[11px] sm:text-xs font-bold text-white/90 leading-tight truncate">
-                                        {isPosLoggedIn
-                                            ? `${greetingMeta.label}, ${employeeProfile.name || authUser?.email || 'Staff'}`
-                                            : `${greetingMeta.label}${customerAccount?.name ? `, ${customerAccount.name}` : ''}`}
-                                    </div>
-                                    <div className="flex items-center gap-2 min-w-0 mt-0.5">
-                                        <span className="font-extrabold text-sm sm:text-base tracking-tight leading-tight truncate text-white">{appName}</span>
+                                    <div className="flex items-center gap-1.5 min-w-0">
                                         <button
                                             type="button"
                                             onClick={() => (authMode === 'employee' && employeeProfile) ? setActiveView(v => v === 'pos_queue' ? 'store' : 'pos_queue') : (setLoginError(''), setShowStaffLoginModal(true))}
                                             title={authMode === 'employee' ? 'Toggle POS Workspace' : 'Staff Sign In'}
-                                            className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-white/15 hover:bg-white/25 backdrop-blur border border-white/20 text-[10px] font-bold text-white shrink-0 cursor-pointer transition"
+                                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-white/15 hover:bg-white/25 backdrop-blur border border-white/20 text-[9.5px] font-extrabold text-white shrink-0 cursor-pointer transition"
                                         >
                                             <span className={`w-1.5 h-1.5 shrink-0 rounded-full ${statusBadgeMeta.dot}`}></span>
                                             <span>{statusBadgeMeta.text}</span>
                                         </button>
-                                        {isPosLoggedIn && (
-                                            <span className="hidden sm:inline-flex items-center px-2 py-0.5 rounded-full bg-white/20 border border-white/25 text-[9px] font-black uppercase tracking-wider text-white shrink-0">
-                                                {employeeProfile.role || 'Staff'}
+                                        <span className="text-[11px] sm:text-xs font-bold text-white/90 leading-tight truncate">
+                                            {greetingMeta.label}
+                                        </span>
+                                    </div>
+                                    <button
+                                        type="button"
+                                        onClick={() => setShowShopModal(true)}
+                                        title={activeShop?.address ? `${activeShop.name} — ${activeShop.address}` : 'Select nearest branch'}
+                                        className="mt-0.5 inline-flex items-center gap-1.5 max-w-[180px] sm:max-w-[240px] text-left group cursor-pointer"
+                                    >
+                                        <i className="fas fa-location-dot text-emerald-300 text-[11px] shrink-0 group-hover:scale-110 transition-transform"></i>
+                                        <span className="font-extrabold text-xs sm:text-sm tracking-tight text-white truncate group-hover:underline">
+                                            {activeShop?.name || 'Select Branch'}
+                                        </span>
+                                        {activeShopEval?.distanceKm !== null && activeShopEval?.distanceKm !== undefined && (
+                                            <span className="hidden sm:inline-block px-1.5 py-0.5 rounded-md bg-white/15 text-[9.5px] font-bold text-white/90 shrink-0 tabular-nums">
+                                                {activeShopEval.distanceKm.toFixed(1)} km
                                             </span>
                                         )}
-                                    </div>
+                                        <i className="fas fa-chevron-down text-[9px] text-white/70 shrink-0"></i>
+                                    </button>
                                 </div>
                             </div>
 
-                            {/* Center: Storefront Promo OR Back Office Tabs */}
-                            {isStorefront && (
+                            {/* Center: POS Back-Office Tabs OR Storefront Promo Banner */}
+                            {isPosLoggedIn ? (
+                                <div className="order-3 lg:order-2 w-full lg:w-auto lg:flex-1 flex items-center gap-1.5 overflow-x-auto no-scrollbar pt-1 lg:pt-0 lg:px-4 lg:border-l lg:border-white/15">
+                                    {posNavTabs.map(tab => (
+                                        <button
+                                            key={tab.id}
+                                            type="button"
+                                            onClick={() => setPosTab(tab.id)}
+                                            className={`inline-flex items-center gap-1.5 min-h-[34px] px-3 py-1.5 rounded-xl text-xs font-bold whitespace-nowrap transition shrink-0 ${
+                                                posTab === tab.id
+                                                    ? 'bg-white text-slate-900 shadow-sm'
+                                                    : 'bg-white/10 hover:bg-white/20 text-white border border-white/15'
+                                            }`}
+                                        >
+                                            <i className={`fas ${tab.icon} text-[11px]`}></i>
+                                            <span>{tab.label}</span>
+                                            {tab.count !== null && (
+                                                <span className={`px-1.5 py-0.5 rounded-full text-[10px] font-black leading-none ${
+                                                    posTab === tab.id ? 'bg-blue-600 text-white' : 'bg-white/20 text-white'
+                                                }`}>
+                                                    {tab.count}
+                                                </span>
+                                            )}
+                                        </button>
+                                    ))}
+                                </div>
+                            ) : (
                                 <div className="order-3 lg:order-2 w-full lg:w-auto lg:flex-1 min-w-0 lg:px-4 lg:border-l lg:border-white/15 space-y-0.5">
                                     <div className="flex flex-wrap items-center gap-2">
                                         {currentBanner?.badge && (
@@ -6979,12 +7111,12 @@
                                                 {currentBanner.badge}
                                             </span>
                                         )}
-                                        <h1 className={`${bannerSizeCfg.titleClass} font-black tracking-tight leading-snug truncate`} style={{ color: bannerTextColor }}>
+                                        <span className={`${bannerSizeCfg.titleClass} font-black tracking-tight leading-snug truncate`} style={{ color: bannerTextColor }}>
                                             {currentBanner?.title}
-                                        </h1>
+                                        </span>
                                     </div>
-                                    <div className="flex items-center gap-2.5">
-                                        <p className={`${bannerSizeCfg.subClass} leading-snug line-clamp-1 opacity-85`} style={{ color: bannerTextColor }}>
+                                    <div className="flex items-center justify-between gap-2">
+                                        <p className={`${bannerSizeCfg.subClass} leading-snug line-clamp-1 opacity-85 min-w-0 flex-1`} style={{ color: bannerTextColor }}>
                                             {currentBanner?.subtitle}
                                         </p>
                                         {activeBanners.length > 1 && (
@@ -6995,7 +7127,9 @@
                                                         type="button"
                                                         onClick={() => setBannerIdx(i)}
                                                         aria-label={`Banner ${i + 1}`}
-                                                        className={`h-1.5 rounded-full transition-all ${i === bannerIdx % activeBanners.length ? 'w-4 bg-white' : 'w-1.5 bg-white/40'}`}
+                                                        className={`h-1.5 rounded-full transition-all ${
+                                                            i === (bannerIdx % activeBanners.length) ? 'w-4 bg-white' : 'w-1.5 bg-white/40 hover:bg-white/70'
+                                                        }`}
                                                     />
                                                 ))}
                                             </div>
@@ -7004,30 +7138,7 @@
                                 </div>
                             )}
 
-                            {isPosLoggedIn && (
-                                <div className="order-3 lg:order-2 w-full lg:w-auto lg:flex-1 min-w-0 lg:px-4 lg:border-l lg:border-white/15 flex items-center gap-1.5 overflow-x-auto no-scrollbar">
-                                    {posNavTabs.map(t => (
-                                        <button
-                                            key={t.id}
-                                            type="button"
-                                            onClick={() => setPosTab(t.id)}
-                                            className={`min-h-[36px] px-3 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1.5 whitespace-nowrap transition shrink-0 ${
-                                                posTab === t.id ? 'bg-white text-slate-900 shadow-sm' : 'bg-white/10 hover:bg-white/20 text-white border border-white/15'
-                                            }`}
-                                        >
-                                            <i className={`fas ${t.icon} text-[11px]`}></i>
-                                            <span>{t.label}</span>
-                                            {t.count !== null && (
-                                                <span className={`px-1.5 py-0.5 rounded-full text-[10px] font-black leading-none ${posTab === t.id ? 'bg-blue-600/15 text-blue-600' : 'bg-white/20 text-white'}`}>
-                                                    {t.count}
-                                                </span>
-                                            )}
-                                        </button>
-                                    ))}
-                                </div>
-                            )}
-
-                            {/* Right: Actions + Install App + Skin Toggle */}
+                            {/* Right: POS Staff Controls OR Unified Customer Dropdown Menu */}
                             <div className="order-2 lg:order-3 flex items-center gap-1.5 sm:gap-2 shrink-0">
                                 {isPosLoggedIn ? (
                                     <>
@@ -7040,6 +7151,14 @@
                                         <button type="button" onClick={handleStaffLogout} className="inline-flex items-center gap-1.5 min-h-[36px] px-2.5 sm:px-3 py-1.5 rounded-xl bg-rose-500/85 hover:bg-rose-600 text-white text-xs font-bold shadow-sm transition">
                                             <i className="fas fa-right-from-bracket text-[11px]"></i><span className="hidden sm:inline">Sign Out</span>
                                         </button>
+                                        <button
+                                            type="button"
+                                            onClick={() => setDark(d => !d)}
+                                            className="w-9 h-9 rounded-xl bg-white/15 hover:bg-white/25 backdrop-blur border border-white/20 text-white flex items-center justify-center transition"
+                                            aria-label="Toggle Theme"
+                                        >
+                                            <i className={`fas ${dark ? 'fa-sun text-amber-300' : 'fa-moon text-indigo-100'} text-sm`}></i>
+                                        </button>
                                     </>
                                 ) : (
                                     <>
@@ -7050,69 +7169,154 @@
                                             </button>
                                         )}
 
-                                        {customerAccount ? (
-                                            <div className="relative" ref={customerMenuRef}>
-                                                <button type="button" onClick={() => setShowCustomerMenu(v => !v)} className="inline-flex items-center gap-1.5 min-h-[36px] px-2.5 sm:px-3 py-1.5 rounded-xl bg-emerald-500/25 hover:bg-emerald-500/35 backdrop-blur border border-emerald-300/40 text-white text-xs font-bold transition">
-                                                    <i className="fas fa-user-check text-emerald-300 text-[11px]"></i>
-                                                    <span className="max-w-[90px] sm:max-w-[120px] truncate">{customerAccount.name}</span>
-                                                    <i className={`fas fa-chevron-down text-[9px] transition-transform ${showCustomerMenu ? 'rotate-180' : ''}`}></i>
-                                                </button>
-                                                {showCustomerMenu && (
-                                                    <div className={`absolute right-0 mt-2 w-56 rounded-2xl border shadow-2xl p-2 z-50 animate-fade-up ${dark ? 'bg-slate-900 border-slate-700 text-slate-100' : 'bg-white border-slate-200 text-slate-900'}`}>
-                                                        <div className="px-3 py-2 border-b border-slate-200/60 dark:border-slate-800">
-                                                            <div className="text-xs font-black truncate">{customerAccount.name}</div>
-                                                            <div className="text-[11px] opacity-65 truncate">{customerAccount.phone}</div>
-                                                        </div>
-                                                        <div className="pt-1.5 space-y-1">
-                                                            <button type="button" onClick={() => { setShowCustomerMenu(false); setActiveView('orders'); }} className="w-full px-3 py-2 rounded-xl text-left text-xs font-bold hover:bg-blue-600/10 hover:text-blue-600 flex items-center justify-between transition">
-                                                                <span className="flex items-center gap-2"><i className="fas fa-receipt w-4 text-center"></i>My Orders</span>
-                                                                {orders.length > 0 && <span className="px-1.5 py-0.5 rounded-full bg-blue-600/15 text-blue-600 text-[10px] font-extrabold">{orders.length}</span>}
-                                                            </button>
-                                                            <button type="button" onClick={() => { setShowCustomerMenu(false); openCustomerAuth('profile'); }} className="w-full px-3 py-2 rounded-xl text-left text-xs font-bold hover:bg-slate-500/10 flex items-center gap-2 transition">
-                                                                <i className="fas fa-id-card w-4 text-center"></i>Account Profile
-                                                            </button>
-                                                            {!pwaState.isInstalled && (
-                                                                <button type="button" onClick={() => { setShowCustomerMenu(false); setShowInstallModal(true); }} className="w-full px-3 py-2 rounded-xl text-left text-xs font-bold text-blue-600 hover:bg-blue-600/10 flex items-center justify-between gap-2 transition">
-                                                                    <span className="flex items-center gap-2"><i className="fas fa-download w-4 text-center"></i>Install App</span>
-                                                                    {pwaState.canInstallPrompt && <span className="px-1.5 py-0.5 rounded-full bg-blue-600 text-white text-[9px] font-black uppercase">Ready</span>}
-                                                                </button>
-                                                            )}
-                                                            <button type="button" onClick={handleCustomerLogout} className="w-full px-3 py-2 rounded-xl text-left text-xs font-bold text-rose-600 hover:bg-rose-500/10 flex items-center gap-2 transition">
-                                                                <i className="fas fa-right-from-bracket w-4 text-center"></i>Sign Out
-                                                            </button>
-                                                        </div>
-                                                    </div>
-                                                )}
-                                            </div>
-                                        ) : (
-                                            <button type="button" onClick={() => openCustomerAuth('login')} className="inline-flex items-center gap-1.5 min-h-[36px] px-2.5 sm:px-3 py-1.5 rounded-xl bg-white/15 hover:bg-white/25 backdrop-blur border border-white/20 text-white text-xs font-bold transition">
-                                                <i className="fas fa-user text-[11px]"></i><span className="hidden sm:inline">Sign In</span>
+                                        {/* Unified Customer Dropdown Menu (Account, My Orders, App Theme, Install App) */}
+                                        <div className="relative" ref={customerMenuRef}>
+                                            <button
+                                                type="button"
+                                                onClick={() => setShowCustomerMenu(v => !v)}
+                                                aria-expanded={showCustomerMenu}
+                                                aria-haspopup="menu"
+                                                className={`inline-flex items-center gap-2 min-h-[38px] px-2.5 sm:px-3.5 py-1.5 rounded-2xl backdrop-blur border text-white text-xs font-bold shadow-sm transition ${
+                                                    customerAccount
+                                                        ? 'bg-emerald-500/25 hover:bg-emerald-500/35 border-emerald-300/45'
+                                                        : 'bg-white/15 hover:bg-white/25 border-white/25'
+                                                }`}
+                                            >
+                                                <span className={`w-6 h-6 rounded-full flex items-center justify-center text-[11px] font-black shrink-0 ${
+                                                    customerAccount ? 'bg-emerald-400 text-slate-950' : 'bg-white/20 text-white'
+                                                }`}>
+                                                    {customerAccount
+                                                        ? (customerAccount.name || 'C').trim().charAt(0).toUpperCase()
+                                                        : <i className="fas fa-user text-[10px]"></i>}
+                                                </span>
+                                                <span className="max-w-[84px] sm:max-w-[125px] truncate">
+                                                    {customerAccount ? customerAccount.name : 'Menu'}
+                                                </span>
+                                                <i className={`fas fa-chevron-down text-[9px] opacity-85 transition-transform ${showCustomerMenu ? 'rotate-180' : ''}`}></i>
                                             </button>
-                                        )}
+
+                                            {showCustomerMenu && (
+                                                <div
+                                                    role="menu"
+                                                    className={`absolute right-0 mt-2 w-64 rounded-2xl border shadow-2xl p-2 z-50 animate-fade-up ${
+                                                        dark ? 'bg-slate-900 border-slate-700 text-slate-100' : 'bg-white border-slate-200 text-slate-900'
+                                                    }`}
+                                                >
+                                                    {/* Account Header / Quick Sign In */}
+                                                    <div className={`px-3 py-2.5 rounded-xl mb-1.5 border ${
+                                                        dark ? 'bg-slate-950/70 border-slate-800' : 'bg-slate-50 border-slate-200/80'
+                                                    }`}>
+                                                        {customerAccount ? (
+                                                            <div className="flex items-center gap-2.5">
+                                                                <div className="w-9 h-9 rounded-full bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 font-black text-sm flex items-center justify-center shrink-0">
+                                                                    {(customerAccount.name || 'C').trim().charAt(0).toUpperCase()}
+                                                                </div>
+                                                                <div className="min-w-0 flex-1">
+                                                                    <div className="text-xs font-black truncate">{customerAccount.name}</div>
+                                                                    <div className="text-[11px] opacity-65 truncate">{customerAccount.phone}</div>
+                                                                </div>
+                                                            </div>
+                                                        ) : (
+                                                            <div className="space-y-2">
+                                                                <div>
+                                                                    <div className="text-xs font-black">Welcome, Guest</div>
+                                                                    <div className="text-[10.5px] opacity-65">Sign in to order &amp; track your bills</div>
+                                                                </div>
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={() => { setShowCustomerMenu(false); openCustomerAuth('login'); }}
+                                                                    className="w-full min-h-[36px] py-1.5 px-3 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-extrabold flex items-center justify-center gap-1.5 shadow-xs transition"
+                                                                >
+                                                                    <i className="fas fa-right-to-bracket text-[11px]"></i>
+                                                                    <span>Sign In / Register</span>
+                                                                </button>
+                                                            </div>
+                                                        )}
+                                                    </div>
+
+                                                    {/* Dropdown Actions */}
+                                                    <div className="space-y-1">
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => { setShowCustomerMenu(false); setActiveView('orders'); }}
+                                                            className={`w-full px-3 py-2.5 rounded-xl text-left text-xs font-bold flex items-center justify-between transition ${
+                                                                activeView === 'orders'
+                                                                    ? 'bg-blue-600/15 text-blue-600 dark:text-blue-400'
+                                                                    : 'hover:bg-blue-600/10 hover:text-blue-600'
+                                                            }`}
+                                                        >
+                                                            <span className="flex items-center gap-2.5">
+                                                                <i className="fas fa-receipt w-4 text-center text-blue-500"></i>
+                                                                <span>My Orders</span>
+                                                            </span>
+                                                            {customerAccount && customerOrders.length > 0 && (
+                                                                <span className="px-2 py-0.5 rounded-full bg-blue-600/15 text-blue-600 dark:text-blue-400 text-[10px] font-black tabular-nums">
+                                                                    {customerOrders.length}
+                                                                </span>
+                                                            )}
+                                                        </button>
+
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => setDark(d => !d)}
+                                                            className="w-full px-3 py-2.5 rounded-xl text-left text-xs font-bold hover:bg-slate-500/10 flex items-center justify-between transition"
+                                                        >
+                                                            <span className="flex items-center gap-2.5">
+                                                                <i className={`fas ${dark ? 'fa-sun text-amber-400' : 'fa-moon text-indigo-500'} w-4 text-center`}></i>
+                                                                <span>App Theme</span>
+                                                            </span>
+                                                            <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-extrabold ${
+                                                                dark ? 'bg-amber-400/15 text-amber-300' : 'bg-indigo-500/15 text-indigo-600'
+                                                            }`}>
+                                                                {dark ? 'Dark' : 'Light'}
+                                                            </span>
+                                                        </button>
+
+                                                        {!pwaState.isInstalled && (
+                                                            <button
+                                                                type="button"
+                                                                onClick={() => { setShowCustomerMenu(false); setShowInstallModal(true); }}
+                                                                className="w-full px-3 py-2.5 rounded-xl text-left text-xs font-bold hover:bg-emerald-500/10 flex items-center justify-between gap-2 transition"
+                                                            >
+                                                                <span className="flex items-center gap-2.5 text-emerald-600 dark:text-emerald-400">
+                                                                    <i className="fas fa-download w-4 text-center"></i>
+                                                                    <span>Install App</span>
+                                                                </span>
+                                                                {pwaState.canInstallPrompt && (
+                                                                    <span className="px-2 py-0.5 rounded-full bg-emerald-500 text-white text-[9px] font-black uppercase">
+                                                                        Ready
+                                                                    </span>
+                                                                )}
+                                                            </button>
+                                                        )}
+
+                                                        {customerAccount && (
+                                                            <>
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={() => { setShowCustomerMenu(false); openCustomerAuth('profile'); }}
+                                                                    className="w-full px-3 py-2.5 rounded-xl text-left text-xs font-bold hover:bg-slate-500/10 flex items-center gap-2.5 transition"
+                                                                >
+                                                                    <i className="fas fa-id-card w-4 text-center opacity-70"></i>
+                                                                    <span>Account Profile</span>
+                                                                </button>
+                                                                <div className="my-1 border-t border-slate-200/70 dark:border-slate-800"></div>
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={handleCustomerLogout}
+                                                                    className="w-full px-3 py-2.5 rounded-xl text-left text-xs font-bold text-rose-600 hover:bg-rose-500/10 flex items-center gap-2.5 transition"
+                                                                >
+                                                                    <i className="fas fa-right-from-bracket w-4 text-center"></i>
+                                                                    <span>Sign Out</span>
+                                                                </button>
+                                                            </>
+                                                        )}
+                                                    </div>
+                                                </div>
+                                            )}
+                                        </div>
                                     </>
                                 )}
-
-                                {!pwaState.isInstalled && (
-                                    <button
-                                        type="button"
-                                        onClick={() => setShowInstallModal(true)}
-                                        className={`inline-flex items-center gap-1.5 min-h-[36px] px-2.5 sm:px-3 py-1.5 rounded-xl text-xs font-bold border transition ${
-                                            pwaState.canInstallPrompt ? 'bg-emerald-500 hover:bg-emerald-600 border-emerald-300/60 text-white shadow-sm' : 'bg-white/15 hover:bg-white/25 backdrop-blur border-white/20 text-white'
-                                        }`}
-                                        title="Install App / Add to Home Screen"
-                                    >
-                                        <i className="fas fa-download text-[11px]"></i><span className="hidden sm:inline">Install App</span>
-                                    </button>
-                                )}
-
-                                <button
-                                    type="button"
-                                    onClick={() => setDark(d => !d)}
-                                    className="w-9 h-9 rounded-xl bg-white/15 hover:bg-white/25 backdrop-blur border border-white/20 text-white flex items-center justify-center transition"
-                                    aria-label="Toggle Theme"
-                                >
-                                    <i className={`fas ${dark ? 'fa-sun text-amber-300' : 'fa-moon text-indigo-100'} text-sm`}></i>
-                                </button>
                             </div>
                         </div>
                     </div>
@@ -7160,11 +7364,19 @@
                                 ) : visibleProducts.length === 0 ? (
                                     <div className={`p-10 sm:p-16 rounded-3xl border text-center space-y-2.5 ${dark ? 'bg-slate-900 border-slate-800' : 'bg-white border-slate-200'}`}>
                                         <i className="fas fa-box-open text-4xl opacity-30"></i>
-                                        <div className="text-base font-bold">{products.length === 0 ? 'No live products available' : 'No available products match your filter'}</div>
+                                        <div className="text-base font-bold">
+                                            {!activeShop
+                                                ? 'No B2C-enabled branch available'
+                                                : products.length === 0
+                                                    ? 'No live products available'
+                                                    : 'No available products match your filter'}
+                                        </div>
                                         <p className="text-xs opacity-65 max-w-md mx-auto leading-relaxed">
-                                            {products.length === 0
-                                                ? 'Products are loaded strictly from your live store database. Enable b2c: true on products with available stock to display them here.'
-                                                : 'Only products enabled for online storefront (b2c: true) with available stock at this branch are displayed.'}
+                                            {!activeShop
+                                                ? 'Enable b2cPlatform: true on a shop in Firestore /shops to display products on the Front Store.'
+                                                : products.length === 0
+                                                    ? 'Products are loaded strictly from Firestore /products where b2c: true and stockByShop > 0.'
+                                                    : 'Only products with b2c: true and stockByShop > 0 at this b2cPlatform: true branch are displayed.'}
                                         </p>
                                     </div>
                                 ) : (
@@ -7509,7 +7721,27 @@
                                 </button>
                             </div>
 
-                            {orders.length === 0 ? (
+                            {!customerAccount ? (
+                                <div className={`p-10 sm:p-14 rounded-3xl border text-center space-y-3 ${dark ? 'bg-slate-900 border-slate-800' : 'bg-white border-slate-200'}`}>
+                                    <div className="w-12 h-12 rounded-2xl bg-blue-600/15 text-blue-600 flex items-center justify-center mx-auto text-xl">
+                                        <i className="fas fa-user-lock"></i>
+                                    </div>
+                                    <div className="text-sm sm:text-base font-black">Sign In Required to View Orders</div>
+                                    <p className="text-xs opacity-65 max-w-sm mx-auto leading-relaxed">
+                                        Please log in with your customer phone number and 6-digit PIN to view your order tickets, KHQR payment status, and delivery updates.
+                                    </p>
+                                    <div className="pt-1 flex items-center justify-center gap-2">
+                                        <button
+                                            type="button"
+                                            onClick={() => openCustomerAuth('login')}
+                                            className="min-h-[42px] px-5 py-2.5 rounded-2xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-extrabold shadow-sm inline-flex items-center gap-2 transition"
+                                        >
+                                            <i className="fas fa-right-to-bracket"></i>
+                                            <span>Sign In / Register</span>
+                                        </button>
+                                    </div>
+                                </div>
+                            ) : customerOrders.length === 0 ? (
                                 <div className={`p-10 sm:p-14 rounded-3xl border text-center space-y-2.5 ${dark ? 'bg-slate-900 border-slate-800' : 'bg-white border-slate-200'}`}>
                                     <i className="fas fa-receipt text-3xl opacity-30"></i>
                                     <div className="text-sm font-bold">No orders yet</div>
@@ -7517,7 +7749,7 @@
                                 </div>
                             ) : (
                                 <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-                                    {orders.map(order => (
+                                    {customerOrders.map(order => (
                                         <div key={order.id} className={`p-4 sm:p-5 rounded-3xl border space-y-3 ${dark ? 'bg-slate-900 border-slate-800' : 'bg-white border-slate-200'}`}>
                                             <div className="flex flex-wrap items-start justify-between gap-2">
                                                 <div>
@@ -7772,6 +8004,7 @@
                                             <BannerDesignerSection
                                                 dark={dark}
                                                 appName={appName}
+                                                activeShopName={activeShop?.name || ''}
                                                 greetingMeta={greetingMeta}
                                                 banners={banners}
                                                 onSaveBanner={handleSaveBanner}
@@ -7810,17 +8043,20 @@
                                                                 <div className="text-[11px] opacity-65 truncate">{s.address}</div>
                                                             </div>
                                                             <div className="flex items-center gap-1.5 shrink-0">
-                                                                {[{ k: 'b2cEnabled', lbl: 'B2C' }, { k: 'b2cPickupEnabled', lbl: 'Pickup' }, { k: 'b2cDeliveryEnabled', lbl: 'Delivery' }].map(cap => (
-                                                                    <button
-                                                                        key={cap.k}
-                                                                        type="button"
-                                                                        disabled={!isAdminRole(employeeProfile)}
-                                                                        onClick={() => handleToggleShopField(s, cap.k)}
-                                                                        className={`min-h-[34px] px-2.5 py-1 rounded-xl text-[10px] font-extrabold disabled:opacity-50 ${s[cap.k] !== false ? 'bg-emerald-500/15 text-emerald-600' : 'bg-slate-500/15 text-slate-500'}`}
-                                                                    >
-                                                                        {cap.lbl}
-                                                                    </button>
-                                                                ))}
+                                                                {[{ k: 'b2cPlatform', lbl: 'B2C Platform' }, { k: 'b2cPickupEnabled', lbl: 'Pickup' }, { k: 'b2cDeliveryEnabled', lbl: 'Delivery' }].map(cap => {
+                                                                    const isEnabled = cap.k === 'b2cPlatform' ? s.b2cPlatform === true : s[cap.k] !== false;
+                                                                    return (
+                                                                        <button
+                                                                            key={cap.k}
+                                                                            type="button"
+                                                                            disabled={!isAdminRole(employeeProfile)}
+                                                                            onClick={() => handleToggleShopField(s, cap.k)}
+                                                                            className={`min-h-[34px] px-2.5 py-1 rounded-xl text-[10px] font-extrabold disabled:opacity-50 ${isEnabled ? 'bg-emerald-500/15 text-emerald-600' : 'bg-slate-500/15 text-slate-500'}`}
+                                                                        >
+                                                                            {cap.lbl}
+                                                                        </button>
+                                                                    );
+                                                                })}
                                                             </div>
                                                         </div>
                                                     ))}
