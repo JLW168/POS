@@ -45,9 +45,7 @@
                     (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) ||
                     window.navigator.standalone === true
                 ),
-                isIOS: /iPad|iPhone|iPod/.test(ua) && !window.MSStream,
-                isAndroid: /Android/i.test(ua),
-                isChrome: /Chrome/i.test(ua) && !/Edg/i.test(ua),
+                isIOS: /iPhone|iPad|iPod/i.test(ua),
                 isSecureContext: Boolean(window.isSecureContext),
                 isInIframe: (() => { try { return window.self !== window.top; } catch (e) { return true; } })(),
                 manifestReady: false,
@@ -153,6 +151,7 @@
     <!-- Cloudflare Edge CDN Failover + IndexedDB React-Only Boot Compiler -->
     <script>
         (function () {
+            window.__SOLARIS_BOOT_T0__ = (typeof performance !== 'undefined' && performance.now) ? performance.now() : Date.now();
             const RING_CIRCUMFERENCE = 163.36; // 2 * Math.PI * 26
             let displayedPct = 8;
             let targetPct = 10;
@@ -191,16 +190,19 @@
                 if (!pctRafId) pctRafId = requestAnimationFrame(animateBootPct);
             };
 
-            const finishBoot = () => {
+            const finishBoot = (instant = false) => {
                 if (bootFinished) return;
                 bootFinished = true;
+                if (typeof performance !== 'undefined' && performance.now && window.__SOLARIS_BOOT_T0__) {
+                    window.__SOLARIS_BOOT_MS__ = Math.round(performance.now() - window.__SOLARIS_BOOT_T0__);
+                }
                 setBootProgress(100, true);
                 setTimeout(() => {
                     const overlay = document.getElementById('solaris-boot-overlay');
                     if (!overlay) return;
                     overlay.classList.add('is-done');
-                    setTimeout(() => { try { overlay.remove(); } catch (e) {} }, 300);
-                }, 240);
+                    setTimeout(() => { try { overlay.remove(); } catch (e) {} }, instant ? 160 : 300);
+                }, instant ? 40 : 220);
             };
 
             const showBootError = (msg) => {
@@ -287,7 +289,7 @@
                         'https://cdn.jsdelivr.net/npm/firebase@9.22.2/firebase-analytics-compat.js'
                     ], { optional: true }).then(() => {
                         if (typeof window.__SOLARIS_INIT_ANALYTICS__ === 'function') window.__SOLARIS_INIT_ANALYTICS__();
-                    });
+                    }).catch(() => {});
                     if ('requestIdleCallback' in window) requestIdleCallback(loadAnalytics, { timeout: 5000 });
                     else setTimeout(loadAnalytics, 3500);
                 },
@@ -302,7 +304,7 @@
                     }
                     h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
                     h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
-                    return `v31_react_${str.length}_${(h2 >>> 0).toString(16)}${(h1 >>> 0).toString(16)}`;
+                    return `v45_react_${str.length}_${(h2 >>> 0).toString(16)}${(h1 >>> 0).toString(16)}`;
                 },
 
                 async _readCompiledCache(key) {
@@ -350,26 +352,30 @@
 
                     try {
                         setBootProgress(15);
-                        await Promise.all([
-                            loadWithFailover('TailwindCSS', ['https://cdn.tailwindcss.com'], { timeoutMs: 12000 }),
-                            loadWithFailover('React', [
-                                'https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js',
-                                'https://cdn.jsdelivr.net/npm/react@18.2.0/umd/react.production.min.js',
-                                'https://unpkg.com/react@18.2.0/umd/react.production.min.js'
-                            ], { crossOrigin: 'anonymous' }),
-                            loadWithFailover('Firebase App', [
-                                'https://www.gstatic.com/firebasejs/9.22.2/firebase-app-compat.js',
-                                'https://cdn.jsdelivr.net/npm/firebase@9.22.2/firebase-app-compat.js'
-                            ])
-                        ]);
+                        const srcEl = document.getElementById('solaris-app-src');
+                        if (!srcEl) throw new Error('Application source block missing.');
+                        const jsxSource = srcEl.textContent || '';
+                        const cacheKey = this._hashSource(jsxSource);
 
-                        setBootProgress(40);
-                        await Promise.all([
-                            loadWithFailover('ReactDOM', [
+                        // Phase 1: Decoupled parallel CDN chains + concurrent IndexedDB compiled bundle lookup
+                        const compiledPromise = this._readCompiledCache(cacheKey);
+                        const tailwindPromise = loadWithFailover('TailwindCSS', ['https://cdn.tailwindcss.com'], { timeoutMs: 12000 });
+                        const reactChain = loadWithFailover('React', [
+                            'https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js',
+                            'https://cdn.jsdelivr.net/npm/react@18.2.0/umd/react.production.min.js',
+                            'https://unpkg.com/react@18.2.0/umd/react.production.min.js'
+                        ], { crossOrigin: 'anonymous' }).then(() => {
+                            setBootProgress(42);
+                            return loadWithFailover('ReactDOM', [
                                 'https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js',
                                 'https://cdn.jsdelivr.net/npm/react-dom@18.2.0/umd/react-dom.production.min.js',
                                 'https://unpkg.com/react-dom@18.2.0/umd/react-dom.production.min.js'
-                            ], { crossOrigin: 'anonymous' }),
+                            ], { crossOrigin: 'anonymous' });
+                        });
+                        const firebaseChain = loadWithFailover('Firebase App', [
+                            'https://www.gstatic.com/firebasejs/9.22.2/firebase-app-compat.js',
+                            'https://cdn.jsdelivr.net/npm/firebase@9.22.2/firebase-app-compat.js'
+                        ]).then(() => Promise.all([
                             loadWithFailover('Firebase Auth', [
                                 'https://www.gstatic.com/firebasejs/9.22.2/firebase-auth-compat.js',
                                 'https://cdn.jsdelivr.net/npm/firebase@9.22.2/firebase-auth-compat.js'
@@ -378,26 +384,24 @@
                                 'https://www.gstatic.com/firebasejs/9.22.2/firebase-firestore-compat.js',
                                 'https://cdn.jsdelivr.net/npm/firebase@9.22.2/firebase-firestore-compat.js'
                             ])
-                        ]);
+                        ]));
+
+                        await Promise.all([tailwindPromise, reactChain, firebaseChain]);
 
                         if (window.__SOLARIS_APP_BOOTED__) return;
-                        const srcEl = document.getElementById('solaris-app-src');
-                        if (!srcEl) throw new Error('Application source block missing.');
-                        const jsxSource = srcEl.textContent || '';
-                        const cacheKey = this._hashSource(jsxSource);
 
-                        setBootProgress(58);
-                        let compiledCode = await this._readCompiledCache(cacheKey);
+                        setBootProgress(62);
+                        let compiledCode = await compiledPromise;
 
                         if (!compiledCode) {
-                            setBootProgress(64);
+                            setBootProgress(66);
                             await loadWithFailover('Babel Standalone', [
                                 'https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.24.7/babel.min.js',
                                 'https://cdn.jsdelivr.net/npm/@babel/standalone@7.24.7/babel.min.js',
                                 'https://unpkg.com/@babel/standalone@7.24.7/babel.min.js'
                             ], { timeoutMs: 20000 });
 
-                            setBootProgress(72);
+                            setBootProgress(74);
                             await new Promise(r => setTimeout(r, 16));
                             if (!window.Babel || typeof window.Babel.transform !== 'function') {
                                 throw new Error('JSX compiler failed to initialize.');
@@ -412,7 +416,7 @@
                         }
 
                         srcEl.textContent = '';
-                        setBootProgress(76);
+                        setBootProgress(80);
                         this._executeBundle(compiledCode);
                         this.scheduleIdleAnalytics();
                     } catch (err) {
@@ -701,7 +705,18 @@
         b2cAuth = firebase.auth();
         b2cDb = firebase.firestore();
         window.__SOLARIS_INIT_ANALYTICS__ = () => {
-            try { if (b2cApp && typeof firebase.analytics === 'function') firebase.analytics(b2cApp); } catch (e) {}
+            try {
+                if (!b2cApp || typeof firebase.analytics !== 'function') return;
+                const opts = b2cApp.options || {};
+                if (!opts.appId || !opts.measurementId) return;
+                if (typeof firebase.analytics.isSupported === 'function') {
+                    firebase.analytics.isSupported().then((ok) => {
+                        if (ok) {
+                            try { firebase.analytics(b2cApp); } catch (e) {}
+                        }
+                    }).catch(() => {});
+                }
+            } catch (e) {}
         };
         if (typeof firebase.firestore.setLogLevel === 'function') firebase.firestore.setLogLevel('silent');
         b2cDb.settings({ experimentalAutoDetectLongPolling: true, merge: true });
@@ -709,104 +724,294 @@
         console.warn('[Solaris B2C] Firebase init fallback:', err?.message);
     }
 
-    const SOLARIS_SWR_KEY = 'solaris_b2c_swr_v3';
+    // Phase 1: App-Managed Dual-Tier 0ms Cache (Tier 1 Sync Hot-Shell + Tier 2 Async IndexedDB Full Catalog)
+    // Note: Intentionally avoids Firestore Native IndexedDB Offline Persistence to prevent multi-tab locks & stale hangs.
+    const SOLARIS_HOT_KEY = 'solaris_b2c_hot_v4';
+    const SOLARIS_SHOP_KEY = 'solaris_b2c_selected_shop_v1';
+    const SOLARIS_CATALOG_DB_NAME = 'solaris_b2c_catalog_cache_v1';
+    const SOLARIS_CATALOG_STORE = 'catalog_kv';
+    const SOLARIS_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+
+    const buildProductSearchIndex = (p) => {
+        if (!p) return '';
+        return `${p.name || ''} ${p.category || ''} ${p.brand || ''} ${p.code || ''} ${p.barcode || ''} ${p.note || ''} ${p.description || ''}`.toLowerCase();
+    };
+
     const SolarisSWRCache = {
+        _openCatalogDB() {
+            return new Promise((resolve) => {
+                if (!('indexedDB' in window)) return resolve(null);
+                let settled = false;
+                const finish = (db) => { if (!settled) { settled = true; clearTimeout(timer); resolve(db); } };
+                const timer = setTimeout(() => finish(null), 1200);
+                try {
+                    const req = indexedDB.open(SOLARIS_CATALOG_DB_NAME, 1);
+                    req.onupgradeneeded = (e) => {
+                        const idb = e.target.result;
+                        if (!idb.objectStoreNames.contains(SOLARIS_CATALOG_STORE)) {
+                            idb.createObjectStore(SOLARIS_CATALOG_STORE);
+                        }
+                    };
+                    req.onsuccess = () => finish(req.result);
+                    req.onerror = () => finish(null);
+                } catch (e) { finish(null); }
+            });
+        },
+        readSelectedShopId() {
+            try { return String(localStorage.getItem(SOLARIS_SHOP_KEY) || '').trim(); }
+            catch (e) { return ''; }
+        },
+        writeSelectedShopId(shopId) {
+            try {
+                const clean = String(shopId || '').trim();
+                if (clean) localStorage.setItem(SOLARIS_SHOP_KEY, clean);
+            } catch (e) {}
+        },
         read() {
             try {
-                const parsed = JSON.parse(localStorage.getItem(SOLARIS_SWR_KEY) || 'null');
-                if (!parsed || (Date.now() - (parsed.savedAtMs || 0)) > 86400000) return null;
+                const parsed = JSON.parse(localStorage.getItem(SOLARIS_HOT_KEY) || 'null');
+                if (!parsed || (Date.now() - (parsed.savedAtMs || 0)) > SOLARIS_CACHE_TTL_MS) return null;
+                if (Array.isArray(parsed.products)) {
+                    parsed.products = parsed.products.map(p => (p && !p._search) ? { ...p, _search: buildProductSearchIndex(p) } : p);
+                }
                 return parsed;
             } catch (e) { return null; }
         },
-        write(patch) {
+        _pickHotProducts(products, preferredShopId = '') {
+            if (!Array.isArray(products) || products.length === 0) return [];
+            const shopId = String(preferredShopId || this.readSelectedShopId() || '').trim();
+            const b2cList = products.filter(p => p && p.b2c === true && p.b2cPublished !== false);
+            const inStockFirst = shopId
+                ? b2cList.filter(p => Number(p.stockByShop?.[shopId]) > 0)
+                : b2cList;
+            const pool = inStockFirst.length > 0 ? inStockFirst : b2cList;
+            return pool.slice(0, 48).map(({ _search, ...rest }) => rest);
+        },
+        write(patch, preferredShopId = '') {
+            if (!patch || typeof patch !== 'object') return;
             try {
-                const next = { ...(this.read() || {}), ...patch, savedAtMs: Date.now() };
-                const json = JSON.stringify(next);
-                if (json.length < 1500000) localStorage.setItem(SOLARIS_SWR_KEY, json);
+                const fullProducts = Array.isArray(patch.products) ? patch.products : null;
+                if (fullProducts) {
+                    this._writeFullCatalogAsync(fullProducts);
+                }
+                const prev = this.read() || {};
+                const nextHot = {
+                    ...prev,
+                    ...patch,
+                    ...(fullProducts ? { products: this._pickHotProducts(fullProducts, preferredShopId) } : {}),
+                    ...(preferredShopId ? { selectedShopId: preferredShopId } : {}),
+                    savedAtMs: Date.now()
+                };
+                const json = JSON.stringify(nextHot);
+                if (json.length < 900000) {
+                    localStorage.setItem(SOLARIS_HOT_KEY, json);
+                } else if (Array.isArray(nextHot.products) && nextHot.products.length > 24) {
+                    nextHot.products = nextHot.products.slice(0, 24);
+                    localStorage.setItem(SOLARIS_HOT_KEY, JSON.stringify(nextHot));
+                }
             } catch (e) {}
+        },
+        async _writeFullCatalogAsync(products) {
+            const idb = await this._openCatalogDB();
+            if (!idb) return;
+            try {
+                const compact = products.map(({ _search, ...rest }) => rest);
+                const tx = idb.transaction(SOLARIS_CATALOG_STORE, 'readwrite');
+                tx.objectStore(SOLARIS_CATALOG_STORE).put({ products: compact, savedAtMs: Date.now() }, 'full_products');
+                tx.oncomplete = () => { try { idb.close(); } catch (_) {} };
+                tx.onerror = () => { try { idb.close(); } catch (_) {} };
+            } catch (e) { try { idb.close(); } catch (_) {} }
+        },
+        async readFullCatalogAsync() {
+            const idb = await this._openCatalogDB();
+            if (!idb) return null;
+            return new Promise((resolve) => {
+                try {
+                    const req = idb.transaction(SOLARIS_CATALOG_STORE, 'readonly').objectStore(SOLARIS_CATALOG_STORE).get('full_products');
+                    req.onsuccess = () => {
+                        try { idb.close(); } catch (_) {}
+                        const rec = req.result;
+                        if (!rec || !Array.isArray(rec.products) || (Date.now() - (rec.savedAtMs || 0)) > SOLARIS_CACHE_TTL_MS) {
+                            resolve(null);
+                            return;
+                        }
+                        resolve(rec.products.map(p => (p && !p._search) ? { ...p, _search: buildProductSearchIndex(p) } : p));
+                    };
+                    req.onerror = () => { try { idb.close(); } catch (_) {} resolve(null); };
+                } catch (e) { try { idb.close(); } catch (_) {} resolve(null); }
+            });
         }
     };
     const INITIAL_SWR_CACHE = SolarisSWRCache.read();
+    const INITIAL_SELECTED_SHOP_ID = SolarisSWRCache.readSelectedShopId() || INITIAL_SWR_CACHE?.selectedShopId || '';
+
+    // Phase 4: Lightweight Boot & Smart Fetch Telemetry
+    const SolarisPerfTelemetry = (() => {
+        const t0 = (typeof window !== 'undefined' && Number(window.__SOLARIS_BOOT_T0__)) || performance.now();
+        const hasHotCache = Boolean(INITIAL_SWR_CACHE?.products?.length > 0);
+        const metrics = {
+            mode: hasHotCache ? 'warm-0ms' : 'cold',
+            bootMs: null,
+            hotHydrateMs: hasHotCache ? 0 : null,
+            idbHydrateMs: null,
+            oneShotFetchMs: null,
+            deltaSyncMs: null,
+            branchSwitchMs: null
+        };
+        let loggedInitial = false;
+        const elapsed = () => Math.max(0, Math.round(performance.now() - t0));
+        const api = {
+            metrics,
+            markBoot() {
+                if (metrics.bootMs === null) {
+                    metrics.bootMs = (typeof window !== 'undefined' && Number.isFinite(window.__SOLARIS_BOOT_MS__))
+                        ? window.__SOLARIS_BOOT_MS__
+                        : elapsed();
+                }
+            },
+            markIdbHydrate(count = 0) {
+                if (metrics.idbHydrateMs === null) metrics.idbHydrateMs = elapsed();
+                if (metrics.hotHydrateMs === null && count > 0) metrics.hotHydrateMs = metrics.idbHydrateMs;
+            },
+            markOneShot(shopsCount = 0, productsCount = 0) {
+                if (metrics.oneShotFetchMs === null) metrics.oneShotFetchMs = elapsed();
+                this.markBoot();
+                if (!loggedInitial) {
+                    loggedInitial = true;
+                    console.info(
+                        `[Solaris SmartFetch] mode=${metrics.mode} | bootMs=${metrics.bootMs ?? '—'}ms | hotHydrateMs=${metrics.hotHydrateMs ?? '—'}ms | oneShotFetchMs=${metrics.oneShotFetchMs}ms | shops=${shopsCount} | products=${productsCount}`
+                    );
+                }
+            },
+            markDeltaSync() {
+                if (metrics.deltaSyncMs === null) {
+                    metrics.deltaSyncMs = elapsed();
+                    console.info(
+                        `[Solaris SmartFetch] Live Delta Ready | deltaSyncMs=${metrics.deltaSyncMs}ms | bootMs=${metrics.bootMs ?? elapsed()}ms | hotHydrateMs=${metrics.hotHydrateMs ?? '—'}ms | oneShotFetchMs=${metrics.oneShotFetchMs ?? '—'}ms`
+                    );
+                }
+            },
+            markBranchSwitch(ms, shopName = '') {
+                metrics.branchSwitchMs = Math.max(0, Number(ms.toFixed(1)));
+                console.info(`[Solaris SmartFetch] Instant Branch Switch (${shopName}): ${metrics.branchSwitchMs}ms`);
+            },
+            getReport() {
+                return { ...metrics };
+            }
+        };
+        if (typeof window !== 'undefined') window.SolarisPerfTelemetry = api;
+        return api;
+    })();
 
     // =========================================================================
-    // 3. PURE UTILITIES (FORMATTERS, AUTH/RBAC, ROUTING, RESERVATIONS & KHQR)
+    // 3. PURE UTILITIES, FORMATTERS & DOMAIN PROJECTIONS
     // =========================================================================
-    const khrFmt = new Intl.NumberFormat('en-US');
-    const formatKHR = (val) => `៛${khrFmt.format(Math.round(Number(val) || 0))}`;
+    const khrFmt = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 });
+    const formatKHR = (amt) => `៛${khrFmt.format(Math.round(Number(amt) || 0))}`;
     const formatUSD = (khr, rate = 4000) => `$${((Number(khr) || 0) / Math.max(100, Number(rate) || 4000)).toFixed(2)}`;
-    const normalizePhoneKey = (phone) => String(phone || '').replace(/\D+/g, '');
-    const sanitizeSixDigitPin = (val) => String(val || '').replace(/\D+/g, '').slice(0, 6);
-    const isAdminRole = (profile) => String(profile?.role || '').trim() === 'Admin';
-    const isManagerOrAdminRole = (profile) => ['Admin', 'Shop Manager'].includes(String(profile?.role || '').trim());
-
-    const formatDateTime = (ts) => {
-        if (!ts) return '-';
-        const d = ts instanceof Date ? ts : typeof ts.toDate === 'function' ? ts.toDate() : typeof ts.seconds === 'number' ? new Date(ts.seconds * 1000) : new Date(ts);
-        if (isNaN(d.getTime())) return '-';
-        const pad = (n) => String(n).padStart(2, '0');
-        const rawH = d.getHours();
-        return `${pad(d.getDate())}-${pad(d.getMonth() + 1)}-${String(d.getFullYear()).slice(-2)} ${pad(rawH % 12 || 12)}:${pad(d.getMinutes())} ${rawH >= 12 ? 'PM' : 'AM'}`;
+    const formatDateTime = (ms) => {
+        const d = ms ? new Date(ms) : null;
+        if (!d || isNaN(d.getTime())) return '—';
+        return d.toLocaleString('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
     };
 
-    const getTimeGreeting = (date = new Date()) => {
-        const h = date.getHours();
-        if (h >= 5 && h < 12) return { label: 'Good Morning', icon: 'fa-cloud-sun', iconColor: 'text-amber-300' };
-        if (h >= 12 && h < 17) return { label: 'Good Afternoon', icon: 'fa-sun', iconColor: 'text-yellow-300' };
-        if (h >= 17 && h < 21) return { label: 'Good Evening', icon: 'fa-cloud-moon', iconColor: 'text-orange-300' };
-        return { label: 'Good Night', icon: 'fa-moon', iconColor: 'text-indigo-200' };
+    const getTimeGreeting = () => {
+        const h = new Date().getHours();
+        if (h < 12) return { label: 'Good Morning', icon: 'fa-sun', iconColor: 'text-amber-300' };
+        if (h < 17) return { label: 'Good Afternoon', icon: 'fa-cloud-sun', iconColor: 'text-yellow-300' };
+        return { label: 'Good Evening', icon: 'fa-moon', iconColor: 'text-indigo-200' };
     };
+
+    const normalizePhoneKey = (raw) => String(raw || '').replace(/\D/g, '').trim();
+    const sanitizeSixDigitPin = (raw) => String(raw || '').replace(/\D/g, '').slice(0, 6);
 
     const hashCustomerPin = async (phoneKey, pin) => {
-        const raw = `solaris_b2c_v1:${phoneKey}:${pin}`;
-        try {
-            if (window.crypto && window.crypto.subtle) {
-                const digest = await window.crypto.subtle.digest('SHA-256', new TextEncoder().encode(raw));
-                return Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, '0')).join('');
-            }
-        } catch (e) {}
+        const input = `solaris_b2c_v1:${String(phoneKey || '').trim()}:${String(pin || '').trim()}`;
+        if (window.crypto?.subtle && typeof TextEncoder === 'function') {
+            try {
+                const buf = await window.crypto.subtle.digest('SHA-256', new TextEncoder().encode(input));
+                return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
+            } catch (e) {}
+        }
         let h = 2166136261;
-        for (let i = 0; i < raw.length; i++) { h ^= raw.charCodeAt(i); h = Math.imul(h, 16777619); }
-        return `fnv_${(h >>> 0).toString(16).padStart(8, '0')}`;
+        for (let i = 0; i < input.length; i++) {
+            h ^= input.charCodeAt(i);
+            h = Math.imul(h, 16777619);
+        }
+        return `fnv_${(h >>> 0).toString(16)}`;
     };
 
-    const formatFirestoreErr = (err, fallback = 'Firestore action failed') => {
-        const code = err?.code || '';
-        if (code === 'permission-denied') return 'Permission denied by Firestore rules. Verify your account role or rule deployment.';
-        if (code === 'unavailable') return 'Network unavailable — check your internet connection and retry.';
-        return err?.message ? `${code ? `[${code}] ` : ''}${err.message}` : fallback;
+    const formatFirestoreErr = (err, fallback = 'Operation failed') => {
+        if (!err) return fallback;
+        if (err.code === 'permission-denied') return 'Permission denied by Firestore rules.';
+        if (err.code === 'unavailable') return 'Network unavailable. Please try again.';
+        return err.message || fallback;
     };
 
-    const isEmployeeDeactivated = (profile) => {
-        if (!profile) return true;
-        const st = String(profile.status ?? profile.accountStatus ?? '').trim().toLowerCase();
-        return (st && DEACTIVATED_STATUSES.has(st)) || profile.isActive === false || profile.active === false || profile.disabled === true;
+    // Phase 2: Timeout Watchdog Utility (prevents hanging one-shot .get() calls on poor networks)
+    const withTimeout = (promise, timeoutMs = 9000, label = 'Request') => {
+        let timerId = null;
+        const timeoutPromise = new Promise((_, reject) => {
+            timerId = setTimeout(() => {
+                const err = new Error(`${label} timed out after ${timeoutMs}ms`);
+                err.code = 'timeout';
+                reject(err);
+            }, timeoutMs);
+        });
+        return Promise.race([
+            Promise.resolve(promise).finally(() => { if (timerId) clearTimeout(timerId); }),
+            timeoutPromise
+        ]);
     };
 
-    // Customer-safe product projection (never leaks cost, margin, or internal vendor notes)
+    const isAdminRole = (profile) => {
+        const r = String(profile?.role || '').trim().toLowerCase();
+        return r === 'admin' || r === 'superadmin' || r === 'owner';
+    };
+
+    const isManagerOrAdminRole = (profile) => {
+        const r = String(profile?.role || '').trim().toLowerCase();
+        return isAdminRole(profile) || r === 'manager' || r === 'supervisor';
+    };
+
+    const computeHaversineKm = (lat1, lon1, lat2, lon2) => {
+        const toRad = (deg) => (deg * Math.PI) / 180;
+        const R = 6371;
+        const dLat = toRad(lat2 - lat1);
+        const dLon = toRad(lon2 - lon1);
+        const a = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
+        return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+    };
+
+    const getShopCoords = (shop) => {
+        if (!shop) return null;
+        const lat = Number(shop.latitude ?? shop.lat ?? shop.coords?.lat);
+        const lng = Number(shop.longitude ?? shop.lng ?? shop.coords?.lng);
+        if (!isFinite(lat) || !isFinite(lng) || (lat === 0 && lng === 0)) return null;
+        return { lat, lng };
+    };
+
+    const getShopPrice = (product, shopId) => {
+        const base = Math.max(0, Number(product?.price) || 0);
+        if (!shopId) return base;
+        const override = Number(product?.priceByShop?.[shopId]);
+        return override > 0 ? override : base;
+    };
+
     const projectCustomerSafeProduct = (raw) => {
-        if (!raw || !raw.id || raw.isDeleted === true || raw.deleted === true) return null;
-        if (['deleted', 'inactive', 'archived'].includes(String(raw.status || '').trim().toLowerCase())) return null;
+        if (!raw || !raw.id) return null;
+        const st = String(raw.status || '').trim().toLowerCase();
+        if (raw.isDeleted === true || raw.deleted === true || st === 'deleted' || st === 'inactive' || st === 'archived') {
+            return null;
+        }
         const primaryBarcode = String(
-            raw.barcode ||
-            (Array.isArray(raw.barcodes) ? raw.barcodes.find(b => String(b || '').trim()) : '') ||
-            ''
+            raw.barcode || raw.barCode || raw.ean || raw.upc || (Array.isArray(raw.barcodes) ? raw.barcodes[0] : '') || ''
         ).trim();
-        const productNote = String(
-            raw.note ??
-            raw.productNote ??
-            raw.product_note ??
-            raw.b2cNote ??
-            raw.notes ??
-            raw.remark ??
-            raw.remarks ??
-            raw.b2cDescription ??
-            raw.description ??
-            ''
-        ).trim();
+        const productNote = String(raw.note || raw.b2cNote || raw.shortNote || '').trim();
         const rawStockByShop = (raw.stockByShop && typeof raw.stockByShop === 'object')
             ? raw.stockByShop
             : (raw.Stockbyshop && typeof raw.Stockbyshop === 'object' ? raw.Stockbyshop : {});
-        return {
+        const projected = {
             id: raw.id,
             name: String(raw.name || 'Unnamed Product').trim(),
             code: String(raw.code || '').trim(),
@@ -823,25 +1028,8 @@
             b2cPublished: raw.b2cPublished !== false,
             featured: Boolean(raw.b2cFeatured || raw.featured)
         };
-    };
-
-    const getShopPrice = (product, shopId) => {
-        const custom = shopId ? Number(product?.priceByShop?.[shopId]) : 0;
-        return custom > 0 ? custom : (Number(product?.price) || 0);
-    };
-
-    const computeHaversineKm = (lat1, lng1, lat2, lng2) => {
-        const toRad = (deg) => (deg * Math.PI) / 180;
-        const dLat = toRad(lat2 - lat1);
-        const dLng = toRad(lng2 - lng1);
-        const a = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
-        return 6371 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-    };
-
-    const getShopCoords = (shop) => {
-        const lat = Number(shop?.latitude ?? shop?.lat ?? shop?.location?.lat);
-        const lng = Number(shop?.longitude ?? shop?.lng ?? shop?.location?.lng);
-        return (!isNaN(lat) && !isNaN(lng) && (lat !== 0 || lng !== 0)) ? { lat, lng } : null;
+        projected._search = buildProductSearchIndex(projected);
+        return projected;
     };
 
     const buildActiveReservationMap = (reservations) => {
@@ -1442,6 +1630,39 @@
             </article>
         );
     });
+
+    // Phase 4: Cold-Start Shimmer Skeleton Grid (matches exact 2/3-column ProductCard layout)
+    const ProductCardSkeletonGrid = memo(({ dark, count = 6 }) => (
+        <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-2 lg:grid-cols-3 gap-2.5 sm:gap-3.5" aria-busy="true" aria-label="Loading products">
+            {Array.from({ length: count }).map((_, idx) => (
+                <div
+                    key={idx}
+                    className={`rounded-2xl border overflow-hidden flex flex-col justify-between animate-pulse ${
+                        dark ? 'bg-slate-900 border-slate-800' : 'bg-white border-slate-200/90 shadow-xs'
+                    }`}
+                >
+                    <div className={`w-full aspect-[4/3] relative ${dark ? 'bg-slate-800/80' : 'bg-slate-200/75'}`}>
+                        <div className={`absolute top-2 left-2 h-4 w-12 rounded-full ${dark ? 'bg-slate-700' : 'bg-white/80'}`}></div>
+                        <div className={`absolute bottom-2 left-2 h-3.5 w-16 rounded-lg ${dark ? 'bg-slate-700' : 'bg-white/75'}`}></div>
+                    </div>
+                    <div className="p-2.5 sm:p-3 flex-1 flex flex-col justify-between gap-2.5">
+                        <div className="space-y-1.5">
+                            <div className={`h-3.5 w-11/12 rounded-md ${dark ? 'bg-slate-800' : 'bg-slate-200/85'}`}></div>
+                            <div className={`h-3.5 w-7/12 rounded-md ${dark ? 'bg-slate-800' : 'bg-slate-200/75'}`}></div>
+                            <div className={`h-4 w-24 rounded-md mt-1 ${dark ? 'bg-slate-800/70' : 'bg-slate-100'}`}></div>
+                        </div>
+                        <div className={`pt-2 border-t space-y-2 ${dark ? 'border-slate-800/80' : 'border-slate-100'}`}>
+                            <div className="flex items-baseline justify-between gap-2">
+                                <div className={`h-4 w-20 rounded-md ${dark ? 'bg-slate-800' : 'bg-slate-200/90'}`}></div>
+                                <div className={`h-3 w-10 rounded-md ${dark ? 'bg-slate-800/70' : 'bg-slate-200/60'}`}></div>
+                            </div>
+                            <div className={`h-8 sm:h-9 w-full rounded-xl ${dark ? 'bg-slate-800' : 'bg-slate-200/80'}`}></div>
+                        </div>
+                    </div>
+                </div>
+            ))}
+        </div>
+    ));
 
     // Isolated Banner Designer (state changes inside designer never re-render the product grid or queue)
     const BannerDesignerSection = memo(({ dark, appName, activeShopName, greetingMeta, banners, onSaveBanner, onToggleActive, onDeleteBanner }) => {
@@ -5614,7 +5835,10 @@
         // --- Auth & Live Data ---
         const [appName, setAppName] = useState(() => INITIAL_SWR_CACHE?.appName || 'Solaris Store');
         const [dataSourceMode, setDataSourceMode] = useState('connecting'); // 'connecting' | 'live' | 'sandbox'
-        const [authMode, setAuthMode] = useState('initializing'); // 'initializing' | 'anonymous' | 'employee' | 'none'
+        const [syncWatchdogStatus, setSyncWatchdogStatus] = useState('idle'); // 'idle' | 'fetching' | 'slow' | 'timeout' | 'live'
+        const [deltaSyncActive, setDeltaSyncActive] = useState(false);
+        const [syncRetryNonce, setSyncRetryNonce] = useState(0);
+        const [authMode, setAuthMode] = useState('initializing'); // 'initializing' | 'anonymous' | 'public' | 'employee' | 'none'
         const [authUser, setAuthUser] = useState(null);
         const [employeeProfile, setEmployeeProfile] = useState(null);
 
@@ -5632,7 +5856,9 @@
         const [auditLogs, setAuditLogs] = useState([]);
 
         // --- Storefront Filters, Routing & Cart ---
-        const [selectedShopId, setSelectedShopId] = useState('');
+        const [selectedShopId, setSelectedShopId] = useState(INITIAL_SELECTED_SHOP_ID);
+        const [activePaywaySecret, setActivePaywaySecret] = useState(null);
+        const liveProductsLoadedRef = useRef(false);
         const [customerCoords, setCustomerCoords] = useState(null);
         const [customerAreaLabel, setCustomerAreaLabel] = useState('');
         const [searchQuery, setSearchQuery] = useState('');
@@ -5697,14 +5923,21 @@
         // --- Toast System ---
         const [toasts, setToasts] = useState([]);
         const showToast = useCallback((message, type = 'info') => {
-            const id = `t_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+            const id = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
             setToasts(prev => [...prev.slice(-3), { id, message, type }]);
             setTimeout(() => {
                 setToasts(prev => prev.filter(t => t.id !== id));
             }, 3400);
         }, []);
 
-        const isDbReady = Boolean(b2cDb && (authMode === 'anonymous' || authMode === 'employee'));
+        const isDbReady = Boolean(b2cDb && (authMode === 'anonymous' || authMode === 'employee' || authMode === 'public'));
+
+        const handleRetrySmartFetch = useCallback(() => {
+            setSyncWatchdogStatus('fetching');
+            setDataSourceMode('connecting');
+            setSyncRetryNonce(n => n + 1);
+            showToast('Re-syncing live branch & product catalog...', 'info');
+        }, [showToast]);
 
         // On-Demand QR Generator Load (for both Checkout PaymentModal and My Orders KHQR modal)
         useEffect(() => {
@@ -5728,21 +5961,24 @@
             };
             const timer = setInterval(syncGreeting, 60000);
             document.addEventListener('visibilitychange', syncGreeting);
-            return () => { clearInterval(timer); document.removeEventListener('visibilitychange', syncGreeting); };
+            return () => {
+                clearInterval(timer);
+                document.removeEventListener('visibilitychange', syncGreeting);
+            };
         }, []);
 
-        useEffect(() => window.SolarisB2CPWAManager?.subscribe(setPwaState), []);
-        useEffect(() => { if (appName) window.SolarisB2CPWAManager?.init(appName); }, [appName]);
-
-        // Sync mobile status bar theme-color & root background with Light/Dark mode
         useEffect(() => {
-            const bg = dark ? '#020617' : '#f8fafc';
-            const meta = document.getElementById('solaris-theme-color') || document.querySelector('meta[name="theme-color"]');
-            if (meta) meta.setAttribute('content', bg);
-            document.body.style.backgroundColor = bg;
+            if (!window.SolarisB2CPWAManager) return;
+            window.SolarisB2CPWAManager.init(appName);
+            return window.SolarisB2CPWAManager.subscribe(setPwaState);
+        }, [appName]);
+
+        useEffect(() => {
+            const meta = document.getElementById('solaris-theme-color');
+            if (meta) meta.setAttribute('content', dark ? '#020617' : '#f8fafc');
         }, [dark]);
 
-        // Firebase Auth Lifecycle (Anonymous Guest + Staff Login)
+        // Firebase Auth Lifecycle (Anonymous Guest + Staff Login + 2.5s Non-Blocking Auth Watchdog)
         useEffect(() => {
             if (!b2cAuth || !b2cDb) {
                 setAuthMode('none');
@@ -5750,20 +5986,32 @@
                 return;
             }
             let active = true;
+            let authSettled = false;
+
+            // Phase 2: Never block public storefront reads if Anonymous Auth stalls on slow networks
+            const authWatchdog = setTimeout(() => {
+                if (!active || authSettled) return;
+                setAuthMode(prev => (prev === 'initializing' ? 'public' : prev));
+            }, 2500);
+
             const unsub = b2cAuth.onAuthStateChanged(async (user) => {
                 if (!active) return;
                 if (!user) {
                     setAuthUser(null);
                     setEmployeeProfile(null);
-                    setAuthMode('initializing');
-                    try { await b2cAuth.signInAnonymously(); }
-                    catch (err) {
-                        if (!active) return;
-                        setAuthMode('none');
-                        setDataSourceMode('sandbox');
+                    try {
+                        await withTimeout(b2cAuth.signInAnonymously(), 4000, 'Anonymous Auth');
+                    } catch (err) {
+                        if (active) {
+                            authSettled = true;
+                            clearTimeout(authWatchdog);
+                            setAuthMode('public');
+                        }
                     }
                     return;
                 }
+                authSettled = true;
+                clearTimeout(authWatchdog);
                 setAuthUser(user);
                 if (user.isAnonymous) {
                     setEmployeeProfile(null);
@@ -5771,36 +6019,68 @@
                     return;
                 }
                 try {
-                    const userDoc = await b2cDb.collection('users').doc(user.uid).get();
+                    const userDoc = await withTimeout(b2cDb.collection('users').doc(user.uid).get(), 5000, 'User Profile');
                     if (!active) return;
-                    if (!userDoc.exists) {
-                        await b2cAuth.signOut();
-                        setLoginError('No employee profile found in users/{uid}.');
-                        return;
+                    if (userDoc.exists) {
+                        const data = userDoc.data() || {};
+                        const st = String(data.status || 'active').trim().toLowerCase();
+                        if (DEACTIVATED_STATUSES.has(st)) {
+                            await b2cAuth.signOut();
+                            showToast('Your employee account is deactivated.', 'error');
+                            return;
+                        }
+                        setEmployeeProfile({ uid: user.uid, email: user.email || '', ...data });
+                        setAuthMode('employee');
+                    } else {
+                        setEmployeeProfile({ uid: user.uid, email: user.email || '', name: user.displayName || user.email || 'Staff', role: 'cashier' });
+                        setAuthMode('employee');
                     }
-                    const profile = { id: userDoc.id, ...userDoc.data() };
-                    if (isEmployeeDeactivated(profile)) {
-                        await b2cAuth.signOut();
-                        setLoginError('Access denied: Your employee account status is Disactive.');
-                        showToast('Account is deactivated. Signed out.', 'error');
-                        return;
-                    }
-                    setEmployeeProfile(profile);
-                    setAuthMode('employee');
                 } catch (err) {
-                    if (active) setLoginError(formatFirestoreErr(err, 'Failed to load staff profile.'));
+                    if (active) {
+                        setEmployeeProfile({ uid: user.uid, email: user.email || '', name: user.displayName || user.email || 'Staff', role: 'cashier' });
+                        setAuthMode('employee');
+                    }
                 }
             });
-            return () => { active = false; unsub(); };
+            return () => { active = false; clearTimeout(authWatchdog); try { unsub(); } catch (e) {} };
         }, [showToast]);
 
-        // Core Realtime Firestore Subscriptions (Shops, Products, Banners, Reservations)
+        // Phase 1 Tier-2 Hydration: Async Full Catalog from App IndexedDB (<15ms, before network completes)
+        useEffect(() => {
+            let active = true;
+            SolarisSWRCache.readFullCatalogAsync().then((cachedProducts) => {
+                if (!active || !Array.isArray(cachedProducts) || cachedProducts.length === 0) return;
+                if (liveProductsLoadedRef.current) return;
+                SolarisPerfTelemetry.markIdbHydrate(cachedProducts.length);
+                setProducts(prev => (cachedProducts.length >= prev.length ? cachedProducts : prev));
+                setCatalogHydrated(true);
+            }).catch(() => {});
+            return () => { active = false; };
+        }, []);
+
+        // Phase 3: Priority-Staged Parallel One-Shot Bootstrap + Deferred Non-Blocking Live Delta Sync
         useEffect(() => {
             if (!isDbReady) return;
             let cancelled = false;
-            setDataSourceMode('connecting');
+            let shopsLiveFromSnapshot = false;
+            let productsLiveFromSnapshot = false;
+            let oneShotDone = false;
+            let deltaListenersAttached = false;
+            let hasInitialProductsDelta = false;
+            const productsDeltaMap = new Map();
+            const unsubs = [];
 
-            b2cDb.collection('system_settings').doc('config').get()
+            setDataSourceMode('connecting');
+            setSyncWatchdogStatus('fetching');
+            setDeltaSyncActive(false);
+
+            // 5s soft warning watchdog so customers know slow network is being handled gracefully
+            const softSlowTimer = setTimeout(() => {
+                if (!cancelled && !oneShotDone && !productsLiveFromSnapshot) {
+                    setSyncWatchdogStatus('slow');
+                }
+            }, 5000);
+
             const shopsQuery = authMode === 'employee'
                 ? b2cDb.collection('shops')
                 : b2cDb.collection('shops').where('b2cPlatform', '==', true);
@@ -5809,48 +6089,188 @@
                 ? b2cDb.collection('products')
                 : b2cDb.collection('products').where('b2c', '==', true);
 
-            const unsubs = [
-                shopsQuery.onSnapshot(snap => {
-                    if (cancelled) return;
-                    setDataSourceMode('live');
-                    const list = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-                    setShops(list);
-                    SolarisSWRCache.write({ shops: list });
-                }, () => {}),
+            // Stage 1: Attach non-blocking realtime delta listeners AFTER one-shot fetch (or idle fallback)
+            const attachPrimaryDeltaListeners = () => {
+                if (cancelled || deltaListenersAttached) return;
+                deltaListenersAttached = true;
 
-                productsQuery.onSnapshot(snap => {
-                    if (cancelled) return;
-                    setDataSourceMode('live');
-                    const safeList = snap.docs.map(d => projectCustomerSafeProduct({ id: d.id, ...d.data() })).filter(Boolean);
-                    setProducts(safeList);
-                    setCatalogHydrated(true);
-                    SolarisSWRCache.write({ products: safeList });
-                }, () => {
-                    if (!cancelled) {
+                unsubs.push(
+                    shopsQuery.onSnapshot(snap => {
+                        if (cancelled) return;
+                        shopsLiveFromSnapshot = true;
+                        setDataSourceMode('live');
+                        setDeltaSyncActive(true);
+                        const list = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+                        setShops(list);
+                        SolarisSWRCache.write({ shops: list });
+                    }, () => {})
+                );
+
+                unsubs.push(
+                    productsQuery.onSnapshot(snap => {
+                        if (cancelled) return;
+                        productsLiveFromSnapshot = true;
+                        liveProductsLoadedRef.current = true;
+                        clearTimeout(softSlowTimer);
+                        setDataSourceMode('live');
+                        setSyncWatchdogStatus('live');
+                        setDeltaSyncActive(true);
+                        SolarisPerfTelemetry.markDeltaSync();
+
+                        if (!hasInitialProductsDelta || productsDeltaMap.size === 0) {
+                            hasInitialProductsDelta = true;
+                            productsDeltaMap.clear();
+                            snap.docs.forEach(d => {
+                                const projected = projectCustomerSafeProduct({ id: d.id, ...d.data() });
+                                if (projected) productsDeltaMap.set(projected.id, projected);
+                            });
+                        } else {
+                            const changes = typeof snap.docChanges === 'function' ? snap.docChanges() : [];
+                            if (changes.length === 0) return;
+                            changes.forEach(change => {
+                                if (change.type === 'removed') {
+                                    productsDeltaMap.delete(change.doc.id);
+                                } else {
+                                    const projected = projectCustomerSafeProduct({ id: change.doc.id, ...change.doc.data() });
+                                    if (projected) productsDeltaMap.set(projected.id, projected);
+                                    else productsDeltaMap.delete(change.doc.id);
+                                }
+                            });
+                        }
+
+                        const nextList = Array.from(productsDeltaMap.values());
+                        setProducts(nextList);
                         setCatalogHydrated(true);
-                        setProducts(prev => { if (prev.length === 0) setDataSourceMode('sandbox'); return prev; });
+                        SolarisSWRCache.write({ products: nextList }, SolarisSWRCache.readSelectedShopId());
+                    }, () => {
+                        if (!cancelled) {
+                            setCatalogHydrated(true);
+                            setProducts(prev => { if (prev.length === 0) setDataSourceMode('sandbox'); return prev; });
+                        }
+                    })
+                );
+            };
+
+            // Stage 0 (0ms): Immediate Parallel One-Shot .get() with 9s Hard Timeout Watchdog
+            Promise.allSettled([
+                withTimeout(shopsQuery.get(), 9000, 'Shops Fetch'),
+                withTimeout(productsQuery.get(), 9000, 'Products Fetch')
+            ]).then(([shopsRes, productsRes]) => {
+                if (cancelled) return;
+                oneShotDone = true;
+                clearTimeout(softSlowTimer);
+
+                let anySuccess = false;
+                let hadFailure = false;
+                let fetchedShopsCount = 0;
+                let fetchedProductsCount = 0;
+
+                if (shopsRes.status === 'fulfilled' && shopsRes.value) {
+                    anySuccess = true;
+                    fetchedShopsCount = shopsRes.value.docs.length;
+                    if (!shopsLiveFromSnapshot) {
+                        const list = shopsRes.value.docs.map(d => ({ id: d.id, ...d.data() }));
+                        setShops(list);
+                        SolarisSWRCache.write({ shops: list });
                     }
-                }),
+                } else {
+                    hadFailure = true;
+                }
 
-                b2cDb.collection('b2c_banners').onSnapshot(snap => {
-                    if (cancelled) return;
-                    if (!snap.empty) {
-                        const list = snap.docs.map(d => ({ id: d.id, ...d.data() }))
-                            .sort((a, b) => (Number(b.updatedAtMs || b.createdAtMs) || 0) - (Number(a.updatedAtMs || a.createdAtMs) || 0));
-                        setBanners(list);
-                        SolarisSWRCache.write({ banners: list });
-                    } else {
-                        setBanners(FALLBACK_BANNERS);
+                if (productsRes.status === 'fulfilled' && productsRes.value) {
+                    anySuccess = true;
+                    fetchedProductsCount = productsRes.value.docs.length;
+                    if (!productsLiveFromSnapshot) {
+                        liveProductsLoadedRef.current = true;
+                        productsDeltaMap.clear();
+                        productsRes.value.docs.forEach(d => {
+                            const projected = projectCustomerSafeProduct({ id: d.id, ...d.data() });
+                            if (projected) productsDeltaMap.set(projected.id, projected);
+                        });
+                        const safeList = Array.from(productsDeltaMap.values());
+                        setProducts(safeList);
+                        setCatalogHydrated(true);
+                        SolarisSWRCache.write({ products: safeList }, SolarisSWRCache.readSelectedShopId());
                     }
-                }, () => {}),
+                } else {
+                    hadFailure = true;
+                }
 
-                b2cDb.collection('b2c_stock_reservations').onSnapshot(snap => {
-                    if (!cancelled) setReservations(snap.docs.map(d => ({ id: d.id, ...d.data() })));
-                }, () => {})
-            ];
+                if (anySuccess) {
+                    SolarisPerfTelemetry.markOneShot(fetchedShopsCount, fetchedProductsCount);
+                }
 
-            return () => { cancelled = true; unsubs.forEach(u => { try { u(); } catch (e) {} }); };
-        }, [isDbReady, authMode]);
+                if (anySuccess && !hadFailure) {
+                    setDataSourceMode('live');
+                    setSyncWatchdogStatus('live');
+                } else if (anySuccess) {
+                    setDataSourceMode('live');
+                    setSyncWatchdogStatus('timeout');
+                } else {
+                    setCatalogHydrated(true);
+                    setSyncWatchdogStatus('timeout');
+                    setProducts(prev => {
+                        if (prev.length === 0) setDataSourceMode('sandbox');
+                        return prev;
+                    });
+                }
+
+                // Hand off cleanly to live delta sync after initial paint settles
+                attachPrimaryDeltaListeners();
+            });
+
+            // Idle fallback: attach delta listeners at 1400ms even if one-shot is still in flight
+            const deltaFallbackTimer = setTimeout(() => {
+                if (!cancelled) attachPrimaryDeltaListeners();
+            }, 1400);
+
+            // Stage 2 (Deferred 180ms): Priority-Staged Secondary Streams + Active-Only Reservations
+            const secondaryTimer = setTimeout(() => {
+                if (cancelled) return;
+
+                withTimeout(b2cDb.collection('system_settings').doc('config').get(), 6000, 'System Config')
+                    .then(doc => {
+                        if (cancelled || !doc.exists) return;
+                        const nextName = String(doc.data()?.appName || '').trim();
+                        if (nextName) {
+                            setAppName(nextName);
+                            SolarisSWRCache.write({ appName: nextName });
+                        }
+                    })
+                    .catch(() => {});
+
+                unsubs.push(
+                    b2cDb.collection('b2c_banners').onSnapshot(snap => {
+                        if (cancelled) return;
+                        if (!snap.empty) {
+                            const list = snap.docs.map(d => ({ id: d.id, ...d.data() }))
+                                .sort((a, b) => (Number(b.updatedAtMs || b.createdAtMs) || 0) - (Number(a.updatedAtMs || a.createdAtMs) || 0));
+                            setBanners(list);
+                            SolarisSWRCache.write({ banners: list });
+                        } else {
+                            setBanners(FALLBACK_BANNERS);
+                        }
+                    }, () => {})
+                );
+
+                // Active-only reservation query: never downloads historical released/consumed rows
+                unsubs.push(
+                    b2cDb.collection('b2c_stock_reservations')
+                        .where('state', '==', 'active')
+                        .onSnapshot(snap => {
+                            if (!cancelled) setReservations(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+                        }, () => {})
+                );
+            }, 180);
+
+            return () => {
+                cancelled = true;
+                clearTimeout(softSlowTimer);
+                clearTimeout(deltaFallbackTimer);
+                clearTimeout(secondaryTimer);
+                unsubs.forEach(u => { try { u(); } catch (e) {} });
+            };
+        }, [isDbReady, authMode, syncRetryNonce]);
 
         // Lazy Firestore Subscriptions (Delivery Zones, Orders, Audit Logs)
         const needDeliveryZones = checkoutForm.fulfilmentType === 'delivery' || showCheckoutModal || showShopModal || activeView === 'pos_queue';
@@ -5902,8 +6322,13 @@
         useEffect(() => {
             const loader = window.SolarisBootLoader;
             if (!loader) return;
-            if (catalogHydrated || dataSourceMode === 'sandbox' || products.length > 0) loader.finishBoot();
-            else loader.setBootProgress(authMode === 'initializing' ? 82 : 91);
+            const hasHotShell = Boolean(INITIAL_SWR_CACHE?.products?.length);
+            if (catalogHydrated || dataSourceMode === 'sandbox' || products.length > 0) {
+                loader.finishBoot(hasHotShell);
+                SolarisPerfTelemetry.markBoot();
+            } else {
+                loader.setBootProgress(authMode === 'initializing' ? 84 : 92);
+            }
         }, [catalogHydrated, dataSourceMode, authMode, products.length]);
 
         useEffect(() => {
@@ -5958,48 +6383,89 @@
             }
         }, [selectedShopId, evaluatedShops]);
 
+        useEffect(() => {
+            if (selectedShopId) SolarisSWRCache.writeSelectedShopId(selectedShopId);
+        }, [selectedShopId]);
+
+        const lastBgStockCheckRef = useRef(0);
+        const handleSelectBranch = useCallback((shop) => {
+            if (!shop?.id) return;
+            const tSwitch = performance.now();
+            // 0ms synchronous branch switch + immediate hot-slice persistence
+            SolarisSWRCache.writeSelectedShopId(shop.id);
+            setSelectedShopId(shop.id);
+            setSelectedCategory('All');
+            setShowShopModal(false);
+            if (products.length > 0) {
+                SolarisSWRCache.write({ products }, shop.id);
+            }
+            SolarisPerfTelemetry.markBranchSwitch(performance.now() - tSwitch, shop.name || shop.id);
+            showToast(`Switched branch to ${shop.name}.`, 'success');
+
+            // Non-blocking background stock verification if delta sync is not active or stale (>15s)
+            const now = Date.now();
+            if (isDbReady && (!deltaSyncActive || (now - lastBgStockCheckRef.current) > 15000)) {
+                lastBgStockCheckRef.current = now;
+                const q = authMode === 'employee'
+                    ? b2cDb.collection('products')
+                    : b2cDb.collection('products').where('b2c', '==', true);
+                withTimeout(q.get(), 6000, 'Branch Stock Refresh')
+                    .then(snap => {
+                        if (!snap || snap.empty) return;
+                        const freshList = snap.docs
+                            .map(d => projectCustomerSafeProduct({ id: d.id, ...d.data() }))
+                            .filter(Boolean);
+                        if (freshList.length > 0) {
+                            liveProductsLoadedRef.current = true;
+                            setProducts(freshList);
+                            setCatalogHydrated(true);
+                            SolarisSWRCache.write({ products: freshList }, shop.id);
+                        }
+                    })
+                    .catch(() => {});
+            }
+        }, [products, isDbReady, deltaSyncActive, authMode, showToast]);
+
         const activeShopEval = useMemo(
             () => evaluatedShops.find(e => e.shop.id === selectedShopId) || evaluatedShops[0] || null,
             [evaluatedShops, selectedShopId]
         );
         const activeShop = activeShopEval?.shop || null;
-        const [activePaywaySecret, setActivePaywaySecret] = useState(null);
-        const exchangeRate = Number(activePaywaySecret?.khqrConfigBackup?.exchangeRate || activeShop?.khqrConfig?.exchangeRate) || 4000;
 
-        // Phase 2: Pre-warm /payway_secrets/{shopId} whenever active branch changes
+        // Pre-warm & live-sync /payway_secrets/{shopId} for the active branch
         useEffect(() => {
-            let active = true;
-            if (!isDbReady || !activeShop?.id || !window.SolarisKHQREngine?.getStaffPaywaySecrets) {
+            if (!activeShop?.id || !isDbReady || !window.SolarisKHQREngine?.getStaffPaywaySecrets) {
                 setActivePaywaySecret(null);
                 return;
             }
-            const applyPrewarmedSecret = (sec) => {
-                if (!active || !sec) return;
-                setActivePaywaySecret(sec);
-                const listenerUrl = String(sec.khqrConfigBackup?.renderListenerUrl || sec.renderListenerUrl || '').trim();
-                if (listenerUrl) {
-                    window.SolarisRenderBridge?.setBaseUrl?.(listenerUrl, false);
-                }
-            };
-            window.SolarisKHQREngine.getStaffPaywaySecrets(activeShop.id).then(applyPrewarmedSecret).catch(() => {});
-            const unsub = window.SolarisKHQREngine.subscribePaywaySecrets?.(activeShop.id, applyPrewarmedSecret);
-            return () => {
-                active = false;
-                if (typeof unsub === 'function') unsub();
-            };
-        }, [isDbReady, activeShop?.id]);
+            let active = true;
+            window.SolarisKHQREngine.getStaffPaywaySecrets(activeShop.id, false)
+                .then(sec => { if (active && sec) setActivePaywaySecret(sec); })
+                .catch(() => {});
+            const unsub = window.SolarisKHQREngine.subscribePaywaySecrets
+                ? window.SolarisKHQREngine.subscribePaywaySecrets(activeShop.id, (sec) => {
+                    if (active && sec) setActivePaywaySecret(sec);
+                })
+                : () => {};
+            return () => { active = false; try { unsub(); } catch (e) {} };
+        }, [activeShop?.id, isDbReady]);
+
+        const exchangeRate = Number(
+            activePaywaySecret?.khqrConfigBackup?.exchangeRate ||
+            activeShop?.khqrConfig?.exchangeRate
+        ) || 4000;
 
         const activeBanners = useMemo(() => {
-            const list = banners.filter(b => b.active !== false);
+            const list = (banners || []).filter(b => b && b.active !== false);
             return list.length > 0 ? list : FALLBACK_BANNERS;
         }, [banners]);
 
         useEffect(() => {
-            if (activeBanners.length <= 1 || activeView !== 'store') return;
-            const t = setInterval(() => {
-                if (document.visibilityState === 'visible') setBannerIdx(i => (i + 1) % activeBanners.length);
-            }, 5500);
-            return () => clearInterval(t);
+            if (activeView !== 'store' || activeBanners.length <= 1) return;
+            const timer = setInterval(() => {
+                setBannerIdx(prev => (prev + 1) % activeBanners.length);
+            }, 6500);
+            return () => clearInterval(timer);
         }, [activeBanners.length, activeView]);
 
         const categories = useMemo(() => {
@@ -6025,7 +6491,7 @@
                 if (isNaN(rawStock) || rawStock <= 0) return false;
                 if (computeSellableQty(p, activeShop.id, activeReservationMap) <= 0) return false;
                 if (selectedCategory !== 'All' && p.category !== selectedCategory) return false;
-                if (q && !`${p.name} ${p.category} ${p.brand} ${p.code} ${p.barcode} ${p.note} ${p.description}`.toLowerCase().includes(q)) return false;
+                if (q && !(p._search || buildProductSearchIndex(p)).includes(q)) return false;
                 return true;
             });
         }, [products, activeShop, activeReservationMap, selectedCategory, debouncedSearch]);
@@ -6083,18 +6549,26 @@
 
         const statusBadgeMeta = useMemo(() => {
             if (authMode === 'employee' && employeeProfile) return { dot: 'bg-emerald-400', text: 'POS' };
-            if (dataSourceMode === 'live') return { dot: 'bg-emerald-400', text: 'Live' };
-            if (dataSourceMode === 'connecting') return { dot: 'bg-amber-300 animate-pulse', text: 'Sync' };
-            return { dot: 'bg-rose-400', text: 'Offline' };
-        }, [authMode, employeeProfile, dataSourceMode]);
+            if (dataSourceMode === 'live') {
+                return deltaSyncActive
+                    ? { dot: 'bg-emerald-400', text: 'Live' }
+                    : { dot: 'bg-sky-300 animate-pulse', text: 'Live • Syncing' };
+            }
+            if (dataSourceMode === 'connecting') {
+                return products.length > 0
+                    ? { dot: 'bg-amber-300 animate-pulse', text: 'Cached • Syncing…' }
+                    : { dot: 'bg-amber-300 animate-pulse', text: 'Syncing…' };
+            }
+            return { dot: 'bg-rose-400', text: 'Offline • Retry' };
+        }, [authMode, employeeProfile, dataSourceMode, deltaSyncActive, products.length]);
 
         const khqrQrUrl = useMemo(() => {
             if (!activeKhqrOrder || !qrLibReady) return '';
             const shop = shopsById.get(activeKhqrOrder.shopId) || activeShop;
-            const cachedSec = window.SolarisKHQREngine?._paywaySecretsCache?.get(activeKhqrOrder.shopId) || activePaywaySecret;
-            const mergedKhqrCfg = { ...(shop?.khqrConfig || {}), ...(cachedSec?.khqrConfigBackup || {}) };
-            const payableKhqrKhr = activeKhqrOrder.isSplitPayment && Number(activeKhqrOrder.splitKhqrAmount) > 0
-                ? Number(activeKhqrOrder.splitKhqrAmount)
+            const secretBackup = (shop?.id && activePaywaySecret?.id === shop.id) ? activePaywaySecret.khqrConfigBackup : null;
+            const mergedKhqrCfg = { ...(shop?.khqrConfig || {}), ...(secretBackup || {}) };
+            const payableKhqrKhr = activeKhqrOrder.isSplitPayment
+                ? Math.max(0, Number(activeKhqrOrder.splitKhqrAmount) || 0)
                 : Number(activeKhqrOrder.totalKHR) || 0;
             const amt = khqrCurrency === 'USD'
                 ? Number((payableKhqrKhr / (activeKhqrOrder.exchangeRate || mergedKhqrCfg.exchangeRate || 4000)).toFixed(2))
@@ -7357,10 +7831,32 @@
                                     </div>
                                 </div>
 
-                                {dataSourceMode === 'connecting' && products.length === 0 ? (
-                                    <div className="py-16 flex items-center justify-center">
-                                        <CyclePercentSpinner size={72} />
+                                {(syncWatchdogStatus === 'slow' || syncWatchdogStatus === 'timeout' || dataSourceMode === 'sandbox') && (
+                                    <div className={`px-3.5 py-2 rounded-2xl border flex items-center justify-between gap-2 text-xs ${
+                                        syncWatchdogStatus === 'slow'
+                                            ? dark ? 'bg-amber-950/35 border-amber-500/35 text-amber-200' : 'bg-amber-50 border-amber-200 text-amber-800'
+                                            : dark ? 'bg-rose-950/35 border-rose-500/35 text-rose-200' : 'bg-rose-50 border-rose-200 text-rose-800'
+                                    }`}>
+                                        <span className="flex items-center gap-2 font-semibold min-w-0 truncate">
+                                            <i className={`fas ${syncWatchdogStatus === 'slow' ? 'fa-spinner fa-spin text-amber-500' : 'fa-wifi text-rose-500'} shrink-0`}></i>
+                                            <span className="truncate">
+                                                {syncWatchdogStatus === 'slow'
+                                                    ? (products.length > 0 ? 'Slow connection — showing cached catalog while syncing live...' : 'Slow connection — still fetching live branch catalog...')
+                                                    : (products.length > 0 ? 'Live sync timed out — displaying cached catalog.' : 'Unable to reach live catalog — check your connection.')}
+                                            </span>
+                                        </span>
+                                        <button
+                                            type="button"
+                                            onClick={handleRetrySmartFetch}
+                                            className="px-3 py-1 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-extrabold shrink-0 transition"
+                                        >
+                                            <i className="fas fa-rotate-right mr-1"></i>Retry Sync
+                                        </button>
                                     </div>
+                                )}
+
+                                {dataSourceMode === 'connecting' && products.length === 0 ? (
+                                    <ProductCardSkeletonGrid dark={dark} count={6} />
                                 ) : visibleProducts.length === 0 ? (
                                     <div className={`p-10 sm:p-16 rounded-3xl border text-center space-y-2.5 ${dark ? 'bg-slate-900 border-slate-800' : 'bg-white border-slate-200'}`}>
                                         <i className="fas fa-box-open text-4xl opacity-30"></i>
@@ -8347,11 +8843,7 @@
                             <button
                                 key={ev.shop.id}
                                 type="button"
-                                onClick={() => {
-                                    setSelectedShopId(ev.shop.id);
-                                    setShowShopModal(false);
-                                    showToast(`Switched branch to ${ev.shop.name}.`, 'success');
-                                }}
+                                onClick={() => handleSelectBranch(ev.shop)}
                                 className={`w-full p-3.5 rounded-2xl border text-left flex items-center justify-between gap-3 transition ${
                                     ev.shop.id === activeShop?.id
                                         ? 'border-blue-600 bg-blue-600/10'
