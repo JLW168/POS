@@ -304,7 +304,7 @@
                     }
                     h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
                     h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
-                    return `v47_react_${str.length}_${(h2 >>> 0).toString(16)}${(h1 >>> 0).toString(16)}`;
+                    return `v53_react_${str.length}_${(h2 >>> 0).toString(16)}${(h1 >>> 0).toString(16)}`;
                 },
 
                 async _readCompiledCache(key) {
@@ -734,7 +734,7 @@
 
     const buildProductSearchIndex = (p) => {
         if (!p) return '';
-        return `${p.name || ''} ${p.category || ''} ${p.brand || ''} ${p.code || ''} ${p.barcode || ''} ${p.note || ''} ${p.description || ''}`.toLowerCase();
+        return `${p.name || ''} ${p.category || ''} ${p.subCategory || ''} ${p.brand || ''} ${p.code || ''} ${p.barcode || ''} ${p.note || ''} ${p.description || ''}`.toLowerCase();
     };
 
     const SolarisSWRCache = {
@@ -998,6 +998,23 @@
         return override > 0 ? override : base;
     };
 
+    // Phase 1: Normalize Main Category (folds empty / "General" into unified "All") & Sub-Category
+    const normalizeMainCategory = (rawCat) => {
+        const clean = String(rawCat || '').trim();
+        if (!clean) return 'All';
+        const lower = clean.toLowerCase();
+        if (lower === 'all' || lower === 'general' || lower === 'all / general') return 'All';
+        return clean;
+    };
+
+    const normalizeSubCategory = (rawSub) => {
+        const clean = String(rawSub || '').trim();
+        if (!clean) return '';
+        const lower = clean.toLowerCase();
+        if (lower === 'all' || lower === 'general' || lower === 'none' || lower === 'n/a') return '';
+        return clean;
+    };
+
     const projectCustomerSafeProduct = (raw) => {
         if (!raw || !raw.id) return null;
         const st = String(raw.status || '').trim().toLowerCase();
@@ -1011,13 +1028,19 @@
         const rawStockByShop = (raw.stockByShop && typeof raw.stockByShop === 'object')
             ? raw.stockByShop
             : (raw.Stockbyshop && typeof raw.Stockbyshop === 'object' ? raw.Stockbyshop : {});
+        const rawCategory = String(raw.category || raw.categoryName || raw.mainCategory || 'General').trim() || 'General';
+        const normalizedSubCategory = normalizeSubCategory(
+            raw.subCategory || raw.subcategory || raw.subCategoryName || raw.sub_category || ''
+        );
         const projected = {
             id: raw.id,
             name: String(raw.name || 'Unnamed Product').trim(),
             code: String(raw.code || '').trim(),
             barcode: primaryBarcode,
             note: productNote,
-            category: String(raw.category || raw.categoryName || 'General').trim(),
+            category: rawCategory,
+            mainCategoryKey: normalizeMainCategory(rawCategory),
+            subCategory: normalizedSubCategory,
             brand: String(raw.brand || raw.vendorName || '').trim(),
             description: String(raw.b2cDescription || raw.description || '').trim(),
             price: Math.max(0, Number(raw.price) || 0),
@@ -1433,199 +1456,182 @@
         </form>
     ));
 
-    const ProductCard = memo(({ prod, unitPrice, avail, inCartQty, exchangeRate, dark, onAdd, onUpdateQty, onQuickView, onCompare }) => {
+    const ProductCard = memo(({ prod, unitPrice, avail, inCartQty, exchangeRate, dark, onAdd, onUpdateQty, onQuickView }) => {
         const [imgFailed, setImgFailed] = useState(false);
         const [wishlisted, setWishlisted] = useState(false);
 
         useEffect(() => { setImgFailed(false); }, [prod.imageUrl]);
 
         const displayBarcode = prod.barcode || '';
-        const noteText = prod.note || prod.description || (displayBarcode ? `Product Code: ${displayBarcode}` : 'Available in stock for instant pickup or fast local delivery.');
+        const noteText = prod.note || prod.description || (displayBarcode ? `Code: ${displayBarcode}` : 'In stock for instant pickup or fast local delivery.');
         const isLowStock = avail > 0 && avail <= 5;
         const atMaxStock = inCartQty >= avail;
         const reviewCount = Number(prod.reviewCount) > 0 ? Number(prod.reviewCount) : 128;
-        const badgeLabel = prod.featured ? 'NEW' : (isLowStock ? `${avail} LEFT` : 'NEW');
         const monogram = (prod.name || 'P').replace(/[^a-zA-Z0-9\u1780-\u17FF]/g, '').slice(0, 2).toUpperCase() || 'PR';
 
         return (
-            <article className={`b2c-product-card group w-full max-w-[490px] mx-auto rounded-[16px] overflow-hidden flex flex-col justify-between transition-all duration-200 hover:-translate-y-0.5 ${
+            <article className={`b2c-product-card group w-full rounded-[16px] overflow-hidden flex flex-col justify-between transition-all duration-200 hover:-translate-y-0.5 ${
                 inCartQty > 0
                     ? dark
                         ? 'bg-slate-900 border border-blue-500/80 ring-1 ring-blue-500/35 shadow-lg shadow-blue-950/40'
-                        : 'bg-white border border-blue-400 ring-1 ring-blue-500/20 shadow-[0_10px_28px_rgba(37,99,235,0.12)]'
+                        : 'bg-white border border-blue-400 ring-1 ring-blue-500/20 shadow-[0_10px_24px_rgba(37,99,235,0.16)]'
                     : dark
                         ? 'bg-slate-900 border border-slate-800 hover:border-slate-700 shadow-lg shadow-black/30'
-                        : 'bg-white border border-slate-100 shadow-[0_8px_28px_rgba(15,23,42,0.07)] hover:shadow-[0_12px_34px_rgba(15,23,42,0.11)]'
+                        : 'bg-white border border-white/80 hover:border-blue-300 shadow-[0_6px_20px_rgba(15,23,42,0.12)]'
             }`}>
-                {/* 1. Product Image Section (Top — ~44% height, Vibrant Yellow-to-Golden Gradient) */}
+                {/* 1. Product Image Section (Top — Edge-to-Edge Full Bleed Photo) */}
                 <div
                     onClick={() => onQuickView && onQuickView(prod)}
-                    className="relative w-full h-[210px] sm:h-[222px] overflow-hidden flex items-center justify-center cursor-pointer"
+                    className="relative w-full h-[155px] sm:h-[175px] overflow-hidden flex items-center justify-center cursor-pointer"
                     style={{ background: 'linear-gradient(145deg, #FFE866 0%, #FFD43B 52%, #F5B400 100%)' }}
                 >
-                    {/* Soft studio radial lighting highlight */}
-                    <div
-                        className="pointer-events-none absolute inset-0"
-                        style={{ background: 'radial-gradient(circle at 50% 42%, rgba(255,255,255,0.42) 0%, rgba(255,255,255,0) 64%)' }}
-                    ></div>
-
                     {prod.imageUrl && !imgFailed ? (
-                        <div className="relative z-10 w-full h-full flex items-center justify-center p-4">
+                        <>
                             <img
                                 src={prod.imageUrl}
                                 alt={prod.name}
                                 loading="lazy"
                                 decoding="async"
                                 onError={() => setImgFailed(true)}
-                                className="max-h-full max-w-[82%] object-contain drop-shadow-[0_14px_18px_rgba(15,23,42,0.28)] group-hover:scale-105 transition-transform duration-300"
+                                className="absolute inset-0 w-full h-full object-cover object-center group-hover:scale-105 transition-transform duration-300"
                             />
-                        </div>
+                            {/* Subtle top scrim so overlays stay crisp on any photo */}
+                            <div className="pointer-events-none absolute inset-x-0 top-0 h-14 bg-gradient-to-b from-black/25 to-transparent z-10"></div>
+                        </>
                     ) : (
-                        <div className="relative z-10 flex flex-col items-center justify-center gap-1.5 text-slate-900/80">
-                            <div className="w-24 h-24 rounded-3xl bg-slate-900/90 text-white shadow-[0_16px_26px_rgba(15,23,42,0.32)] flex flex-col items-center justify-center group-hover:scale-105 transition-transform duration-300">
-                                <span className="text-2xl font-black tracking-tight leading-none">{monogram}</span>
-                                <i className="fas fa-box-open text-[11px] opacity-60 mt-1"></i>
+                        <>
+                            <div
+                                className="pointer-events-none absolute inset-0"
+                                style={{ background: 'radial-gradient(circle at 50% 42%, rgba(255,255,255,0.42) 0%, rgba(255,255,255,0) 64%)' }}
+                            ></div>
+                            <div className="relative z-10 flex flex-col items-center justify-center gap-1 text-slate-900/80">
+                                <div className="w-16 h-16 sm:w-20 sm:h-20 rounded-2xl bg-slate-900/90 text-white shadow-[0_12px_20px_rgba(15,23,42,0.3)] flex flex-col items-center justify-center group-hover:scale-105 transition-transform duration-300">
+                                    <span className="text-lg sm:text-xl font-black tracking-tight leading-none">{monogram}</span>
+                                    <i className="fas fa-box-open text-[10px] opacity-60 mt-1"></i>
+                                </div>
                             </div>
-                        </div>
+                        </>
                     )}
 
-                    {/* Top-Left Pink Pill "NEW" Badge + In-Cart Counter */}
-                    <div className="absolute top-3.5 left-3.5 z-20 flex items-center gap-1.5">
-                        <span className="inline-flex items-center px-3 py-1 rounded-full bg-[#EC4899] text-white text-[11px] font-extrabold uppercase tracking-wider shadow-sm">
-                            {badgeLabel}
-                        </span>
-                        {inCartQty > 0 && (
-                            <span className="inline-flex items-center px-2.5 py-1 rounded-full bg-[#2563EB] text-white text-[11px] font-black leading-none shadow-sm tabular-nums">
+                    {/* Top-Left In-Cart Counter (only shown when item is in cart) */}
+                    {inCartQty > 0 && (
+                        <div className="absolute top-2.5 left-2.5 z-20 flex items-center">
+                            <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-[#2563EB] text-white text-[10px] font-black leading-none shadow-sm tabular-nums">
                                 ×{inCartQty}
                             </span>
-                        )}
-                    </div>
+                        </div>
+                    )}
 
                     {/* Top-Right Circular White Wishlist Button */}
                     <button
                         type="button"
                         onClick={(e) => { e.stopPropagation(); setWishlisted(w => !w); }}
                         aria-label={wishlisted ? `Remove ${prod.name} from wishlist` : `Add ${prod.name} to wishlist`}
-                        className="absolute top-3.5 right-3.5 z-20 w-9 h-9 rounded-full bg-white hover:scale-105 active:scale-95 shadow-md flex items-center justify-center transition"
+                        className="absolute top-2.5 right-2.5 z-20 w-8 h-8 rounded-full bg-white hover:scale-105 active:scale-95 shadow-md flex items-center justify-center transition"
                     >
-                        <i className={`${wishlisted ? 'fa-solid text-[#EC4899]' : 'fa-regular text-slate-800'} fa-heart text-sm`}></i>
+                        <i className={`${wishlisted ? 'fa-solid text-[#EC4899]' : 'fa-regular text-slate-800'} fa-heart text-xs`}></i>
                     </button>
                 </div>
 
-                {/* 2. Product Information Section (Bottom — Clean White, ~26px Padding) */}
-                <div className="p-5 sm:p-[26px] flex-1 flex flex-col justify-between gap-3.5 min-w-0">
-                    <div className="space-y-3 min-w-0">
-                        {/* Title (Bold Dark Navy) + Price (Bold Vibrant Blue, Right-Aligned) */}
-                        <div className="flex items-start justify-between gap-3 min-w-0">
+                {/* 2. Product Information Section (Bottom — Clean White, Compact Grid Padding) */}
+                <div className="p-3 sm:p-3.5 flex-1 flex flex-col justify-between gap-2.5 min-w-0">
+                    <div className="space-y-2 min-w-0">
+                        {/* Title (Bold Dark Navy) + Price (Primary KHR in Bold Blue, Secondary USD below) */}
+                        <div className="flex items-start justify-between gap-2 min-w-0">
                             <h3
                                 onClick={() => onQuickView && onQuickView(prod)}
                                 title={prod.name}
-                                className={`font-extrabold text-[16px] sm:text-[18px] leading-snug line-clamp-2 cursor-pointer hover:text-[#2563EB] transition ${
+                                className={`font-extrabold text-[13px] sm:text-[14px] leading-snug line-clamp-2 cursor-pointer hover:text-[#2563EB] transition ${
                                     dark ? 'text-slate-100' : 'text-[#0F172A]'
                                 }`}
                             >
                                 {prod.name}
                             </h3>
                             <div className="text-right shrink-0">
-                                <div className="font-black text-[16px] sm:text-[18px] text-[#2563EB] dark:text-blue-400 leading-snug tabular-nums whitespace-nowrap">
-                                    {formatUSD(unitPrice, exchangeRate)}
-                                </div>
-                                <div className={`text-[11px] font-bold tabular-nums whitespace-nowrap ${dark ? 'text-slate-400' : 'text-slate-500'}`}>
+                                <div className="font-black text-[13px] sm:text-[14px] text-[#2563EB] dark:text-blue-400 leading-snug tabular-nums whitespace-nowrap">
                                     {formatKHR(unitPrice)}
+                                </div>
+                                <div className={`text-[10px] font-bold tabular-nums whitespace-nowrap ${dark ? 'text-slate-400' : 'text-slate-500'}`}>
+                                    {formatUSD(unitPrice, exchangeRate)}
                                 </div>
                             </div>
                         </div>
 
                         {/* Full-Width Cyan-Blue Rounded Category Badge */}
-                        <div className="w-full py-1.5 px-3 rounded-lg bg-[#06B6D4] text-white text-xs font-bold tracking-wide text-center truncate">
+                        <div className="w-full py-1 px-2.5 rounded-lg bg-[#06B6D4] text-white text-[10.5px] font-bold tracking-wide text-center truncate">
                             {prod.category || 'Electronics'}
                         </div>
 
                         {/* Product Description in Muted Gray */}
-                        <p className={`text-xs sm:text-[13px] leading-relaxed line-clamp-2 min-h-[2.4rem] ${
+                        <p className={`text-[11px] leading-snug line-clamp-2 min-h-[2rem] ${
                             dark ? 'text-slate-400' : 'text-slate-500'
                         }`}>
                             {noteText}
                         </p>
 
                         {/* 3. Rating Section: 4 Full + 1 Half Orange Stars + Review Count + Live Stock */}
-                        <div className="flex items-center justify-between gap-2 pt-0.5">
-                            <div className="flex items-center gap-1.5">
-                                <div className="flex items-center gap-0.5 text-[#F59E0B] text-xs sm:text-[13px]" aria-label="Rated 4.5 out of 5 stars">
+                        <div className="flex items-center justify-between gap-1.5 pt-0.5">
+                            <div className="flex items-center gap-1 min-w-0">
+                                <div className="flex items-center gap-0.5 text-[#F59E0B] text-[10.5px]" aria-label="Rated 4.5 out of 5 stars">
                                     <i className="fa-solid fa-star"></i>
                                     <i className="fa-solid fa-star"></i>
                                     <i className="fa-solid fa-star"></i>
                                     <i className="fa-solid fa-star"></i>
                                     <i className="fa-solid fa-star-half-stroke"></i>
                                 </div>
-                                <span className={`text-xs font-semibold tabular-nums ${dark ? 'text-slate-400' : 'text-slate-600'}`}>
+                                <span className={`text-[10.5px] font-semibold tabular-nums ${dark ? 'text-slate-400' : 'text-slate-600'}`}>
                                     ({reviewCount})
                                 </span>
                             </div>
-                            <span className={`text-[11px] font-bold tabular-nums ${
+                            <span className={`text-[10px] font-bold tabular-nums shrink-0 ${
                                 isLowStock ? 'text-amber-500' : dark ? 'text-emerald-400' : 'text-emerald-600'
                             }`}>
-                                {isLowStock ? `Only ${avail} left` : `${avail} in stock`}
+                                {isLowStock ? `${avail} left` : `${avail} in stock`}
                             </span>
                         </div>
                     </div>
 
-                    {/* 4. Action Buttons (Bottom): 2 Circular Light-Blue Buttons Left + Rounded Blue Add to Cart Right */}
-                    <div className="flex items-center justify-between gap-2.5 pt-1">
-                        <div className="flex items-center gap-2 shrink-0">
-                            <button
-                                type="button"
-                                onClick={() => onQuickView && onQuickView(prod)}
-                                title="View product details"
-                                aria-label={`View details for ${prod.name}`}
-                                className={`w-10 h-10 rounded-full flex items-center justify-center transition active:scale-95 ${
-                                    dark
-                                        ? 'bg-sky-500/15 hover:bg-sky-500/25 text-sky-400'
-                                        : 'bg-[#E0F2FE] hover:bg-[#BAE6FD] text-[#0284C7]'
-                                }`}
-                            >
-                                <i className="fa-regular fa-eye text-sm"></i>
-                            </button>
-                            <button
-                                type="button"
-                                onClick={() => onCompare && onCompare(prod)}
-                                title="Compare product"
-                                aria-label={`Compare ${prod.name}`}
-                                className={`w-10 h-10 rounded-full flex items-center justify-center transition active:scale-95 ${
-                                    dark
-                                        ? 'bg-sky-500/15 hover:bg-sky-500/25 text-sky-400'
-                                        : 'bg-[#E0F2FE] hover:bg-[#BAE6FD] text-[#0284C7]'
-                                }`}
-                            >
-                                <i className="fa-solid fa-right-left text-xs"></i>
-                            </button>
-                        </div>
+                    {/* 4. Action Buttons (Bottom): Quick View Button Left + Rounded Blue Add to Cart Right */}
+                    <div className="flex items-center justify-between gap-1.5 pt-1">
+                        <button
+                            type="button"
+                            onClick={() => onQuickView && onQuickView(prod)}
+                            title="View product details"
+                            aria-label={`View details for ${prod.name}`}
+                            className={`w-8 h-8 rounded-full flex items-center justify-center shrink-0 transition active:scale-95 ${
+                                dark
+                                    ? 'bg-sky-500/15 hover:bg-sky-500/25 text-sky-400'
+                                    : 'bg-[#E0F2FE] hover:bg-[#BAE6FD] text-[#0284C7]'
+                            }`}
+                        >
+                            <i className="fa-regular fa-eye text-xs"></i>
+                        </button>
 
                         {inCartQty > 0 ? (
-                            <div className={`flex-1 max-w-[200px] h-10 rounded-xl border p-1 flex items-center justify-between gap-1 ${
+                            <div className={`flex-1 min-w-0 h-8 rounded-xl border p-0.5 flex items-center justify-between gap-1 ${
                                 dark ? 'bg-slate-950 border-blue-500/50' : 'bg-blue-50 border-blue-200'
                             }`}>
                                 <button
                                     type="button"
                                     onClick={() => onUpdateQty(prod.id, -1)}
-                                    className={`w-8 h-full rounded-lg font-black text-xs flex items-center justify-center transition active:scale-95 ${
+                                    className={`w-6 h-full rounded-lg font-black text-[10px] flex items-center justify-center transition active:scale-95 ${
                                         dark ? 'bg-slate-800 hover:bg-slate-700 text-white' : 'bg-white hover:bg-slate-100 text-slate-800 shadow-2xs'
                                     }`}
                                     aria-label={`Decrease quantity of ${prod.name}`}
                                 >
-                                    <i className="fas fa-minus text-[10px]"></i>
+                                    <i className="fas fa-minus text-[9px]"></i>
                                 </button>
-                                <span className="flex-1 text-center text-xs font-black text-[#2563EB] dark:text-blue-400 tabular-nums">
-                                    {inCartQty} in Cart
+                                <span className="flex-1 text-center text-[11px] font-black text-[#2563EB] dark:text-blue-400 tabular-nums truncate">
+                                    {inCartQty}
                                 </span>
                                 <button
                                     type="button"
                                     disabled={atMaxStock}
                                     onClick={() => onUpdateQty(prod.id, 1)}
-                                    className="w-8 h-full rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-40 text-white font-black text-xs flex items-center justify-center transition active:scale-95"
+                                    className="w-6 h-full rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-40 text-white font-black text-[10px] flex items-center justify-center transition active:scale-95"
                                     aria-label={`Increase quantity of ${prod.name}`}
                                 >
-                                    <i className="fas fa-plus text-[10px]"></i>
+                                    <i className="fas fa-plus text-[9px]"></i>
                                 </button>
                             </div>
                         ) : (
@@ -1633,10 +1639,10 @@
                                 type="button"
                                 onClick={() => onAdd(prod)}
                                 title={`Add ${prod.name} to cart`}
-                                className="flex-1 max-w-[200px] h-10 px-4 rounded-xl active:scale-[0.98] bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-xs sm:text-[13px] font-bold flex items-center justify-center gap-2 shadow-sm shadow-blue-600/25 transition whitespace-nowrap"
+                                className="flex-1 min-w-0 h-8 px-2.5 rounded-xl active:scale-[0.98] bg-[#2563EB] hover:bg-[#1D4ED8] text-white text-[11px] font-bold flex items-center justify-center gap-1.5 shadow-sm shadow-blue-600/25 transition whitespace-nowrap"
                             >
-                                <i className="fa-solid fa-cart-shopping text-xs"></i>
-                                <span>Add to Cart</span>
+                                <i className="fa-solid fa-cart-shopping text-[10px] shrink-0"></i>
+                                <span className="truncate">Add to Cart</span>
                             </button>
                         )}
                     </div>
@@ -1645,39 +1651,40 @@
         );
     });
 
-    // Phase 4: Cold-Start Shimmer Skeleton Grid (matches exact modern product card layout)
-    const ProductCardSkeletonGrid = memo(({ dark, count = 4 }) => (
-        <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-1 lg:grid-cols-2 gap-4 sm:gap-5" aria-busy="true" aria-label="Loading products">
+    // Phase 4: Cold-Start Shimmer Skeleton Grid (matches 3/4-col #909EAE Product Layout)
+    const ProductCardSkeletonGrid = memo(({ dark, count = 8 }) => (
+        <div
+            className="rounded-3xl p-3 sm:p-4 grid grid-cols-2 sm:grid-cols-3 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3 sm:gap-4"
+            style={{ backgroundColor: '#909EAE' }}
+            aria-busy="true"
+            aria-label="Loading products"
+        >
             {Array.from({ length: count }).map((_, idx) => (
                 <div
                     key={idx}
-                    className={`w-full max-w-[490px] mx-auto rounded-[16px] border overflow-hidden flex flex-col justify-between animate-pulse ${
-                        dark ? 'bg-slate-900 border-slate-800' : 'bg-white border-slate-100 shadow-[0_8px_28px_rgba(15,23,42,0.06)]'
+                    className={`w-full rounded-[16px] border overflow-hidden flex flex-col justify-between animate-pulse ${
+                        dark ? 'bg-slate-900 border-slate-800' : 'bg-white border-white/80 shadow-[0_6px_20px_rgba(15,23,42,0.10)]'
                     }`}
                 >
-                    <div className={`w-full h-[210px] sm:h-[222px] relative ${dark ? 'bg-slate-800/80' : 'bg-amber-100/75'}`}>
-                        <div className={`absolute top-3.5 left-3.5 h-6 w-14 rounded-full ${dark ? 'bg-slate-700' : 'bg-pink-200/80'}`}></div>
-                        <div className={`absolute top-3.5 right-3.5 w-9 h-9 rounded-full ${dark ? 'bg-slate-700' : 'bg-white/90'}`}></div>
+                    <div className={`w-full h-[155px] sm:h-[175px] relative ${dark ? 'bg-slate-800/80' : 'bg-amber-100/75'}`}>
+                        <div className={`absolute top-2.5 right-2.5 w-8 h-8 rounded-full ${dark ? 'bg-slate-700' : 'bg-white/90'}`}></div>
                     </div>
-                    <div className="p-5 sm:p-[26px] flex-1 flex flex-col justify-between gap-3.5">
-                        <div className="space-y-3">
-                            <div className="flex items-start justify-between gap-3">
-                                <div className={`h-5 w-7/12 rounded-md ${dark ? 'bg-slate-800' : 'bg-slate-200/90'}`}></div>
-                                <div className={`h-5 w-16 rounded-md ${dark ? 'bg-slate-800' : 'bg-blue-100'}`}></div>
+                    <div className="p-3 sm:p-3.5 flex-1 flex flex-col justify-between gap-2.5">
+                        <div className="space-y-2">
+                            <div className="flex items-start justify-between gap-2">
+                                <div className={`h-4 w-7/12 rounded-md ${dark ? 'bg-slate-800' : 'bg-slate-200/90'}`}></div>
+                                <div className={`h-4 w-12 rounded-md ${dark ? 'bg-slate-800' : 'bg-blue-100'}`}></div>
                             </div>
-                            <div className={`h-7 w-full rounded-lg ${dark ? 'bg-slate-800' : 'bg-cyan-100/80'}`}></div>
-                            <div className="space-y-1.5">
-                                <div className={`h-3.5 w-full rounded-md ${dark ? 'bg-slate-800' : 'bg-slate-200/75'}`}></div>
-                                <div className={`h-3.5 w-4/5 rounded-md ${dark ? 'bg-slate-800' : 'bg-slate-200/65'}`}></div>
+                            <div className={`h-6 w-full rounded-lg ${dark ? 'bg-slate-800' : 'bg-cyan-100/80'}`}></div>
+                            <div className="space-y-1">
+                                <div className={`h-3 w-full rounded-md ${dark ? 'bg-slate-800' : 'bg-slate-200/75'}`}></div>
+                                <div className={`h-3 w-4/5 rounded-md ${dark ? 'bg-slate-800' : 'bg-slate-200/65'}`}></div>
                             </div>
-                            <div className={`h-4 w-28 rounded-md ${dark ? 'bg-slate-800' : 'bg-amber-100/80'}`}></div>
+                            <div className={`h-3.5 w-24 rounded-md ${dark ? 'bg-slate-800' : 'bg-amber-100/80'}`}></div>
                         </div>
-                        <div className="flex items-center justify-between gap-2.5 pt-1">
-                            <div className="flex items-center gap-2">
-                                <div className={`w-10 h-10 rounded-full ${dark ? 'bg-slate-800' : 'bg-sky-100'}`}></div>
-                                <div className={`w-10 h-10 rounded-full ${dark ? 'bg-slate-800' : 'bg-sky-100'}`}></div>
-                            </div>
-                            <div className={`h-10 flex-1 max-w-[200px] rounded-xl ${dark ? 'bg-slate-800' : 'bg-blue-200/80'}`}></div>
+                        <div className="flex items-center justify-between gap-1.5 pt-1">
+                            <div className={`w-8 h-8 rounded-full shrink-0 ${dark ? 'bg-slate-800' : 'bg-sky-100'}`}></div>
+                            <div className={`h-8 flex-1 rounded-xl ${dark ? 'bg-slate-800' : 'bg-blue-200/80'}`}></div>
                         </div>
                     </div>
                 </div>
@@ -7531,7 +7538,7 @@
                 <ToastStack toasts={toasts} dark={dark} />
 
                 {/* UNIFIED BANNER HEADER */}
-                <header className="w-full max-w-7xl mx-auto px-safe-x pt-safe-header">
+                <header className="w-full max-w-[1440px] mx-auto px-safe-x pt-safe-header">
                     <div className={`relative rounded-3xl bg-gradient-to-br ${currentBanner?.gradient || BANNER_GRADIENT_PRESETS[0].gradient} text-white shadow-lg transition-all px-4 py-3.5 sm:px-6 sm:py-4`}>
                         <div className="relative z-20 flex flex-wrap lg:flex-nowrap items-center justify-between gap-3 sm:gap-4">
                             {/* Left: Live Status + Greeting & Nearest Shop Location */}
@@ -7824,7 +7831,7 @@
                 </header>
 
                 {/* MAIN WORKSPACE */}
-                <main className="flex-1 w-full max-w-7xl mx-auto px-3 sm:px-6 pt-4 sm:pt-5 pb-24 md:pb-10">
+                <main className="flex-1 w-full max-w-[1440px] mx-auto px-3 sm:px-6 pt-4 sm:pt-5 pb-24 md:pb-10">
                     {/* VIEW 1: STOREFRONT (LEFT: PRODUCT CATALOG | RIGHT: STATIC TICKET CART ON TABLET/DESKTOP) */}
                     {isStorefront && (
                         <div className="flex flex-col md:flex-row items-start gap-4 lg:gap-5">
@@ -7883,7 +7890,7 @@
                                 )}
 
                                 {dataSourceMode === 'connecting' && products.length === 0 ? (
-                                    <ProductCardSkeletonGrid dark={dark} count={6} />
+                                    <ProductCardSkeletonGrid dark={dark} count={8} />
                                 ) : visibleProducts.length === 0 ? (
                                     <div className={`p-10 sm:p-16 rounded-3xl border text-center space-y-2.5 ${dark ? 'bg-slate-900 border-slate-800' : 'bg-white border-slate-200'}`}>
                                         <i className="fas fa-box-open text-4xl opacity-30"></i>
@@ -7904,23 +7911,27 @@
                                     </div>
                                 ) : (
                                     <>
-                                        {/* Modern E-Commerce Product Card Grid (1-col Mobile / 2-col Desktop w/ Ticket Cart) */}
-                                        <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-1 lg:grid-cols-2 gap-4 sm:gap-5">
-                                            {renderedProducts.map(prod => (
-                                                <ProductCard
-                                                    key={prod.id}
-                                                    prod={prod}
-                                                    unitPrice={getShopPrice(prod, activeShop?.id)}
-                                                    avail={activeShop ? computeSellableQty(prod, activeShop.id, activeReservationMap) : 0}
-                                                    inCartQty={cartQtyByProductId.get(prod.id) || 0}
-                                                    exchangeRate={exchangeRate}
-                                                    dark={dark}
-                                                    onAdd={addToCart}
-                                                    onUpdateQty={updateCartQty}
-                                                    onQuickView={setQuickViewProduct}
-                                                    onCompare={handleCompareProduct}
-                                                />
-                                            ))}
+                                        {/* Modern E-Commerce Product Layout (#909EAE Background • 3-Col Tablet/Laptop & 4-Col Desktop Grid) */}
+                                        <div
+                                            className="rounded-3xl p-3 sm:p-4 shadow-inner transition-colors"
+                                            style={{ backgroundColor: '#909EAE' }}
+                                        >
+                                            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3 sm:gap-4">
+                                                {renderedProducts.map(prod => (
+                                                    <ProductCard
+                                                        key={prod.id}
+                                                        prod={prod}
+                                                        unitPrice={getShopPrice(prod, activeShop?.id)}
+                                                        avail={activeShop ? computeSellableQty(prod, activeShop.id, activeReservationMap) : 0}
+                                                        inCartQty={cartQtyByProductId.get(prod.id) || 0}
+                                                        exchangeRate={exchangeRate}
+                                                        dark={dark}
+                                                        onAdd={addToCart}
+                                                        onUpdateQty={updateCartQty}
+                                                        onQuickView={setQuickViewProduct}
+                                                    />
+                                                ))}
+                                            </div>
                                         </div>
 
                                         {remainingProductsCount > 0 && (
@@ -7947,7 +7958,7 @@
                             {/* RIGHT PANE: STATIC TICKET CART (DESKTOP / TABLET SIDEBAR & MOBILE CART TAB) */}
                             <aside
                                 aria-label="Ticket Cart"
-                                className={`w-full md:w-[300px] lg:w-[350px] xl:w-[380px] shrink-0 md:sticky md:top-4 ${mobileStoreTab === 'cart' ? 'flex' : 'hidden md:flex'} flex-col rounded-3xl border shadow-sm overflow-hidden md:max-h-[calc(100vh-2rem)] ${
+                                className={`w-full md:w-[280px] lg:w-[310px] xl:w-[330px] shrink-0 md:sticky md:top-4 ${mobileStoreTab === 'cart' ? 'flex' : 'hidden md:flex'} flex-col rounded-3xl border shadow-sm overflow-hidden md:max-h-[calc(100vh-2rem)] ${
                                     dark ? 'bg-slate-900 border-slate-800' : 'bg-white border-slate-200'
                                 }`}
                             >
@@ -8751,19 +8762,19 @@
                                     </button>
                                 </div>
                                 <div
-                                    className="w-full h-48 rounded-2xl overflow-hidden flex items-center justify-center p-4"
+                                    className="relative w-full h-56 rounded-2xl overflow-hidden flex items-center justify-center"
                                     style={{ background: 'linear-gradient(145deg, #FFE866 0%, #FFD43B 52%, #F5B400 100%)' }}
                                 >
                                     {quickViewProduct.imageUrl ? (
-                                        <img src={quickViewProduct.imageUrl} alt={quickViewProduct.name} className="max-h-full max-w-full object-contain drop-shadow-lg" />
+                                        <img src={quickViewProduct.imageUrl} alt={quickViewProduct.name} className="w-full h-full object-cover object-center" />
                                     ) : (
                                         <i className="fas fa-box-open text-4xl text-slate-900/50"></i>
                                     )}
                                 </div>
                                 <div className="flex items-baseline justify-between gap-2">
                                     <div>
-                                        <div className="text-xl font-black text-[#2563EB] dark:text-blue-400 tabular-nums">{formatUSD(qvPrice, exchangeRate)}</div>
-                                        <div className="text-xs font-bold opacity-65 tabular-nums">{formatKHR(qvPrice)}</div>
+                                        <div className="text-xl font-black text-[#2563EB] dark:text-blue-400 tabular-nums">{formatKHR(qvPrice)}</div>
+                                        <div className="text-xs font-bold opacity-65 tabular-nums">{formatUSD(qvPrice, exchangeRate)}</div>
                                     </div>
                                     <span className="px-2.5 py-1 rounded-full bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 text-xs font-extrabold">
                                         {qvAvail} in stock at {activeShop?.name || 'branch'}
