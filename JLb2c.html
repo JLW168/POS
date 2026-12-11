@@ -304,7 +304,7 @@
                     }
                     h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
                     h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
-                    return `v95d_react_${str.length}_${(h2 >>> 0).toString(16)}${(h1 >>> 0).toString(16)}`;
+                    return `v98b2_react_${str.length}_${(h2 >>> 0).toString(16)}${(h1 >>> 0).toString(16)}`;
                 },
 
                 async _readCompiledCache(key) {
@@ -620,26 +620,6 @@
         { label: 'Mean Chey (Steung Meanchey)', lat: 11.5382, lng: 104.8878 }
     ];
 
-    const FALLBACK_SHOPS = [
-        {
-            id: 'shop_bkk1',
-            name: 'Solaris BKK1 Flagship',
-            address: 'St. 310, BKK1, Chamkarmon, Phnom Penh',
-            latitude: 11.5517,
-            longitude: 104.9255,
-            b2cPlatform: true,
-            b2cEnabled: true,
-            b2cPickupEnabled: true,
-            b2cDeliveryEnabled: true,
-            khqrConfig: { exchangeRate: 4000, qrValidMinutes: 3, autoVerifyWindowMinutes: 5, paywayVerifyEnabled: true }
-        }
-    ];
-
-    const FALLBACK_DELIVERY_ZONES = [
-        { id: 'zone_inner', name: 'Inner Phnom Penh', maxRadiusKm: 5, feeKHR: 6000, etaMinutes: '25–40 mins', active: true },
-        { id: 'zone_outer', name: 'Outer Phnom Penh', maxRadiusKm: 12, feeKHR: 10000, etaMinutes: '40–60 mins', active: true }
-    ];
-
     const DEACTIVATED_STATUSES = new Set(['disactive', 'inactive', 'disabled', 'suspended', 'terminated', 'deactivated']);
 
     const BANNER_GRADIENT_PRESETS = [
@@ -678,21 +658,6 @@
         active: true
     };
 
-    const FALLBACK_BANNERS = [
-        {
-            id: 'bn_default_1',
-            title: 'Live Branch Inventory & Instant ABA KHQR',
-            subtitle: 'Order online for store pickup or fast Phnom Penh delivery — synced live with Solaris POS.',
-            badge: 'LIVE',
-            icon: 'fa-bolt',
-            gradient: BANNER_GRADIENT_PRESETS[0].gradient,
-            fontSize: 'md',
-            textColor: '#ffffff',
-            accentColor: '#fcd34d',
-            active: true
-        }
-    ];
-
     // =========================================================================
     // 2. FIREBASE INITIALIZATION & SWR CACHE
     // =========================================================================
@@ -726,7 +691,7 @@
 
     // Phase 1: App-Managed Dual-Tier 0ms Cache (Tier 1 Sync Hot-Shell + Tier 2 Async IndexedDB Full Catalog)
     // Note: Intentionally avoids Firestore Native IndexedDB Offline Persistence to prevent multi-tab locks & stale hangs.
-    const SOLARIS_HOT_KEY = 'solaris_b2c_hot_v4';
+    const SOLARIS_HOT_KEY = 'solaris_b2c_hot_v5';
     const SOLARIS_SHOP_KEY = 'solaris_b2c_selected_shop_v1';
     const SOLARIS_CATALOG_DB_NAME = 'solaris_b2c_catalog_cache_v1';
     const SOLARIS_CATALOG_STORE = 'catalog_kv';
@@ -1124,6 +1089,13 @@
         const normalizedSubCategory = normalizeSubCategory(
             raw.subCategory || raw.subcategory || raw.subCategoryName || raw.sub_category || ''
         );
+        const reviewCount = Math.max(0, Math.round(Number(raw.reviewCount ?? raw.ratingCount ?? 0) || 0));
+        const ratingSum = Math.max(0, Number(raw.ratingSum ?? raw.totalRating ?? 0) || 0);
+        const rawAvg = Number(raw.ratingAvg ?? raw.rating ?? 0) || 0;
+        const computedAvg = reviewCount > 0
+            ? (ratingSum > 0 ? (ratingSum / reviewCount) : rawAvg)
+            : 0;
+        const ratingAvg = Math.max(0, Math.min(5, Math.round(computedAvg * 10) / 10));
         const projected = {
             id: raw.id,
             name: String(raw.name || 'Unnamed Product').trim(),
@@ -1141,7 +1113,10 @@
             imageUrl: String(raw.imageUrl || raw.image || raw.photoUrl || '').trim(),
             b2c: raw.b2c === true,
             b2cPublished: raw.b2cPublished !== false,
-            featured: Boolean(raw.b2cFeatured || raw.featured)
+            featured: Boolean(raw.b2cFeatured || raw.featured),
+            ratingAvg,
+            ratingSum,
+            reviewCount
         };
         projected._search = buildProductSearchIndex(projected);
         return projected;
@@ -1171,7 +1146,7 @@
         return (shops || []).filter(s => s.b2cPlatform === true).map(shop => {
             const coords = getShopCoords(shop);
             const distanceKm = (customerCoords && coords) ? computeHaversineKm(customerCoords.lat, customerCoords.lng, coords.lat, coords.lng) : null;
-            let matchedZone = activeZones[0] || FALLBACK_DELIVERY_ZONES[0];
+            let matchedZone = activeZones[0] || null;
             let outsideDeliveryRadius = false;
             if (fulfilmentType === 'delivery' && distanceKm !== null && activeZones.length > 0) {
                 const found = activeZones.find(z => distanceKm <= Number(z.maxRadiusKm));
@@ -1455,60 +1430,42 @@
         inspectPayload(payload, ec = 'Q') {
             const clean = this.sanitizeEmvString(payload);
             if (!clean) {
-                return { valid: false, crcOk: false, crcHex: '', merchantAccount: '', merchantTag: '', error: 'Empty EMV payload', length: 0, version: 0, modules: 0, ec };
+                return { valid: false, error: 'Empty KHQR payload' };
             }
-            const crcHex = clean.slice(-4).toUpperCase();
-            const expectedCrc = clean.length >= 8 ? this.crc16(clean.slice(0, -4)) : '';
-            const crcOk = Boolean(expectedCrc && crcHex === expectedCrc);
+            if (!clean.startsWith('000201')) {
+                return { valid: false, error: 'Invalid EMVCo header (expected 000201)' };
+            }
+            const crcPrefixIdx = clean.lastIndexOf('6304');
+            if (crcPrefixIdx < 0 || crcPrefixIdx + 8 !== clean.length) {
+                return { valid: false, error: 'Missing or malformed CRC-16 tag (6304)' };
+            }
+            const expectedCrc = this.crc16(clean.slice(0, crcPrefixIdx + 4));
+            const actualCrc = clean.slice(crcPrefixIdx + 4).toUpperCase();
+            if (expectedCrc !== actualCrc) {
+                return { valid: false, error: `CRC mismatch (${actualCrc} ≠ ${expectedCrc})` };
+            }
             const tags = this.parseTLV(clean);
-            const tagSet = new Map(tags.map(t => [t.tag, t.value]));
-            const meta = this.extractMerchantInfo(clean);
-            const merchantAccount = meta.bakongAccountId || meta.mid || '';
-            const hasMerchantTag = Boolean(tagSet.get('29') || tagSet.get('30') || tagSet.get('31'));
-            const tag30Valid = !tagSet.has('30') || (Boolean(meta.bakongAccountId) && Boolean(meta.mid) && Boolean(meta.acquiringBank));
-
-            let error = '';
-            if (!clean.startsWith('000201')) error = 'Invalid EMV header (000201)';
-            else if (!crcOk) error = 'CRC-16 checksum mismatch';
-            else if (!hasMerchantTag || !merchantAccount) error = 'Missing Bakong Merchant Tag (29/30)';
-            else if (!tag30Valid) error = 'Incomplete Tag 30 Merchant Data (requires ID & Bank)';
-            else if (!tagSet.get('59') || !tagSet.get('60')) error = 'Missing Merchant Name/City (59/60)';
-
-            let modules = 0;
-            let version = 0;
-            if (typeof window.qrcode === 'function') {
-                try {
-                    const qr = window.qrcode(0, ec || 'Q');
-                    qr.addData(clean);
-                    qr.make();
-                    modules = qr.getModuleCount();
-                    version = Math.max(1, Math.round((modules - 17) / 4));
-                } catch (e) {}
+            const hasMerchant = tags.some(t => t.tag === '29' || t.tag === '30' || t.tag === '31');
+            if (!hasMerchant) {
+                return { valid: false, error: 'Missing Bakong merchant account tag (29/30)' };
             }
             return {
-                valid: !error,
-                error,
-                crcOk,
-                crcHex,
-                merchantAccount,
-                merchantTag: meta.merchantTag || '',
-                nativeCurrency: meta.nativeCurrency || '',
+                valid: true,
+                ec: String(ec || 'Q').toUpperCase(),
                 length: clean.length,
-                version,
-                modules,
-                ec: ec || 'Q'
+                crcOk: true
             };
         }
     };
 
     // =========================================================================
-    // 4. SHARED UI HOOKS & PRIMITIVES
+    // 4. REUSABLE UI PRIMITIVES & HOOKS
     // =========================================================================
-    const useDebounce = (value, delay = 150) => {
+    const useDebounce = (value, delay = 120) => {
         const [debounced, setDebounced] = useState(value);
         useEffect(() => {
-            const t = setTimeout(() => setDebounced(value), delay);
-            return () => clearTimeout(t);
+            const timer = setTimeout(() => setDebounced(value), delay);
+            return () => clearTimeout(timer);
         }, [value, delay]);
         return debounced;
     };
@@ -1517,81 +1474,274 @@
         `min-h-[44px] px-3.5 py-2.5 rounded-2xl border text-xs sm:text-sm outline-none focus:ring-2 focus:ring-blue-500 transition ${
             dark
                 ? 'bg-slate-950 border-slate-800 text-slate-100 placeholder:text-slate-500'
-                : 'bg-slate-50 border-slate-200 text-slate-900 placeholder:text-slate-400'
-        } ${extra}`.trim();
+                : 'bg-white border-slate-200 text-slate-900 placeholder:text-slate-400'
+        } ${extra}`;
 
     const ToastStack = memo(({ toasts, dark }) => {
         if (!Array.isArray(toasts) || toasts.length === 0) return null;
         return (
-            <div className="fixed top-safe-toast right-3 sm:right-5 z-[300] flex flex-col gap-2 max-w-[calc(100vw-1.5rem)] sm:max-w-sm pointer-events-none">
-                {toasts.map(t => (
-                    <div
-                        key={t.id}
-                        className={`pointer-events-auto px-3.5 py-2.5 rounded-2xl border shadow-xl text-xs font-bold flex items-center gap-2 animate-fade-up ${
-                            t.type === 'error'
-                                ? 'bg-rose-600 border-rose-500 text-white'
-                                : t.type === 'success'
-                                    ? 'bg-emerald-600 border-emerald-500 text-white'
-                                    : dark
-                                        ? 'bg-slate-900/95 border-slate-700 text-slate-100'
-                                        : 'bg-slate-900/95 border-slate-800 text-white'
-                        }`}
-                    >
-                        <i className={`fas ${t.type === 'error' ? 'fa-circle-exclamation' : t.type === 'success' ? 'fa-circle-check' : 'fa-circle-info'} shrink-0`}></i>
-                        <span className="leading-snug">{t.message}</span>
-                    </div>
-                ))}
+            <div className="fixed top-safe-toast right-3 sm:right-5 z-[300] flex flex-col gap-2 max-w-[92vw] sm:max-w-sm pointer-events-none">
+                {toasts.map(t => {
+                    const tone = t.type === 'success'
+                        ? 'bg-emerald-600 text-white border-emerald-500'
+                        : t.type === 'error'
+                            ? 'bg-rose-600 text-white border-rose-500'
+                            : dark
+                                ? 'bg-slate-800 text-slate-100 border-slate-700'
+                                : 'bg-slate-900 text-white border-slate-800';
+                    const icon = t.type === 'success'
+                        ? 'fa-circle-check'
+                        : t.type === 'error'
+                            ? 'fa-circle-exclamation'
+                            : 'fa-circle-info';
+                    return (
+                        <div
+                            key={t.id}
+                            className={`pointer-events-auto px-3.5 py-2.5 rounded-2xl border shadow-xl text-xs font-bold flex items-center gap-2 animate-fade-up ${tone}`}
+                        >
+                            <i className={`fas ${icon} shrink-0`}></i>
+                            <span className="leading-snug break-words">{t.message}</span>
+                        </div>
+                    );
+                })}
             </div>
         );
     });
 
-    const CyclePercentSpinner = memo(({ size = 56, label = '' }) => (
-        <div className="flex flex-col items-center justify-center gap-2">
-            <div className="relative flex items-center justify-center" style={{ width: size, height: size }}>
-                <svg viewBox="0 0 64 64" className="w-full h-full solaris-cycle-svg">
-                    <circle cx="32" cy="32" r="26" fill="none" stroke="currentColor" strokeOpacity="0.15" strokeWidth="4.5"></circle>
-                    <circle cx="32" cy="32" r="26" fill="none" stroke="#2563eb" strokeWidth="4.5" strokeLinecap="round" strokeDasharray="163.36" strokeDashoffset="95"></circle>
-                </svg>
-            </div>
-            {label && <span className="text-[11px] font-bold opacity-70">{label}</span>}
-        </div>
-    ));
-
-    const ModalShell = memo(({ open, onClose, dark, maxWidth = 'sm:max-w-md', asForm = false, onSubmit, noPadding = false, children }) => {
+    const ModalShell = memo(({ open, onClose, dark, maxWidth = 'sm:max-w-md', noPadding = false, children }) => {
         useEffect(() => {
             if (!open) return;
-            const onKeyDown = (e) => { if (e.key === 'Escape') onClose?.(); };
-            window.addEventListener('keydown', onKeyDown);
-            return () => window.removeEventListener('keydown', onKeyDown);
+            const handleKey = (e) => {
+                if (e.key === 'Escape' && typeof onClose === 'function') onClose();
+            };
+            document.addEventListener('keydown', handleKey);
+            return () => document.removeEventListener('keydown', handleKey);
         }, [open, onClose]);
 
         if (!open) return null;
-        const InnerTag = asForm ? 'form' : 'div';
         return (
             <div
-                className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
-                onMouseDown={(e) => { if (e.target === e.currentTarget) onClose?.(); }}
+                onClick={e => { if (e.target === e.currentTarget && typeof onClose === 'function') onClose(); }}
+                className="fixed inset-0 z-[210] bg-slate-950/60 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
             >
-                <InnerTag
-                    onSubmit={asForm ? onSubmit : undefined}
-                    className={`w-full ${maxWidth} max-h-[92vh] overflow-y-auto rounded-t-3xl sm:rounded-3xl border shadow-2xl ${noPadding ? 'p-0 overflow-x-hidden' : 'p-5 sm:p-6 space-y-4'} animate-sheet sm:animate-fade-up ${
+                <div
+                    className={`w-full ${maxWidth} rounded-t-3xl sm:rounded-3xl border shadow-2xl max-h-[92dvh] overflow-y-auto animate-fade-up ${
                         dark ? 'bg-slate-900 border-slate-800 text-slate-100' : 'bg-white border-slate-200 text-slate-900'
-                    }`}
+                    } ${noPadding ? '' : 'p-5 sm:p-6 space-y-4'}`}
                 >
                     {children}
-                </InnerTag>
+                </div>
             </div>
         );
     });
 
-    const ProductDetailModal = memo(({ product, unitPrice, avail, inCartQty, exchangeRate, shopName, dark, onClose, onAdd, onUpdateQty }) => {
+    const StarRatingDisplay = memo(({ ratingAvg = 0, reviewCount = 0, dark = false, size = 'sm', showNumeric = true, emptyLabel = 'New' }) => {
+        const count = Math.max(0, Math.round(Number(reviewCount) || 0));
+        const avg = count > 0 ? Math.max(0, Math.min(5, Number(ratingAvg) || 0)) : 0;
+        const starTextCls = size === 'md' ? 'text-xs' : 'text-[10.5px]';
+        const labelTextCls = size === 'md' ? 'text-xs' : 'text-[10.5px]';
+
+        return (
+            <div className="inline-flex items-center gap-1 min-w-0">
+                <span className={`inline-flex items-center gap-0.5 text-[#F59E0B] ${starTextCls}`} aria-label={count > 0 ? `Rated ${avg.toFixed(1)} out of 5 from ${count} reviews` : emptyLabel}>
+                    {[1, 2, 3, 4, 5].map(idx => {
+                        const iconCls = avg >= idx - 0.25
+                            ? 'fa-solid fa-star'
+                            : avg >= idx - 0.75
+                                ? 'fa-solid fa-star-half-stroke'
+                                : `fa-regular fa-star ${dark ? 'text-slate-600' : 'text-slate-300'}`;
+                        return <i key={idx} className={iconCls}></i>;
+                    })}
+                </span>
+                {showNumeric && (
+                    count > 0 ? (
+                        <span className={`${labelTextCls} font-bold tabular-nums truncate ${dark ? 'text-slate-300' : 'text-slate-600'}`}>
+                            {avg.toFixed(1)} <span className="opacity-65 font-semibold">({count})</span>
+                        </span>
+                    ) : (
+                        <span className={`${labelTextCls} font-semibold truncate ${dark ? 'text-slate-400' : 'text-slate-500'}`}>
+                            {emptyLabel}
+                        </span>
+                    )
+                )}
+            </div>
+        );
+    });
+
+    const ProductDetailModal = memo(({ product, unitPrice, avail, inCartQty, exchangeRate, shopName, dark, customerAccount, isDbReady, onOpenCustomerAuth, onReviewSaved, showToast, onClose, onAdd, onUpdateQty }) => {
         const [imgFailed, setImgFailed] = useState(false);
         const [fullScreenImage, setFullScreenImage] = useState(false);
+        const [reviews, setReviews] = useState([]);
+        const [loadingReviews, setLoadingReviews] = useState(false);
+        const [selectedStars, setSelectedStars] = useState(0);
+        const [hoverStars, setHoverStars] = useState(0);
+        const [reviewComment, setReviewComment] = useState('');
+        const [submittingReview, setSubmittingReview] = useState(false);
 
         useEffect(() => {
             setImgFailed(false);
             setFullScreenImage(false);
+            setHoverStars(0);
+            setSelectedStars(0);
+            setReviewComment('');
         }, [product?.id, product?.imageUrl]);
+
+        // Phase 2: Lazy-load customer reviews ONLY when Quick View opens (0 extra reads on storefront load)
+        useEffect(() => {
+            if (!product?.id) {
+                setReviews([]);
+                return;
+            }
+            let active = true;
+            const prodId = product.id;
+
+            const applyLoadedReviews = (list) => {
+                if (!active) return;
+                const sorted = (list || [])
+                    .filter(r => r && Number(r.rating) >= 1)
+                    .sort((a, b) => (Number(b.updatedAtMs || b.createdAtMs) || 0) - (Number(a.updatedAtMs || a.createdAtMs) || 0));
+                setReviews(sorted);
+                if (customerAccount?.id) {
+                    const mine = sorted.find(r => r.customerId === customerAccount.id);
+                    if (mine) {
+                        setSelectedStars(Math.max(1, Math.min(5, Math.round(Number(mine.rating) || 0))));
+                        setReviewComment(String(mine.comment || ''));
+                    }
+                }
+            };
+
+            const readLocalReviews = () => {
+                try {
+                    const all = JSON.parse(localStorage.getItem('solaris_b2c_product_reviews_v1') || '{}');
+                    return Array.isArray(all?.[prodId]) ? all[prodId] : [];
+                } catch (e) {
+                    return [];
+                }
+            };
+
+            if (isDbReady && b2cDb) {
+                setLoadingReviews(true);
+                withTimeout(
+                    b2cDb.collection('b2c_product_reviews').where('productId', '==', prodId).limit(30).get(),
+                    7000,
+                    'Load Product Reviews'
+                )
+                    .then(snap => {
+                        const cloudList = snap.docs.map(d => ({ id: d.id, ...(d.data() || {}) }));
+                        applyLoadedReviews(cloudList.length > 0 ? cloudList : readLocalReviews());
+                    })
+                    .catch(() => {
+                        applyLoadedReviews(readLocalReviews());
+                    })
+                    .finally(() => {
+                        if (active) setLoadingReviews(false);
+                    });
+            } else {
+                applyLoadedReviews(readLocalReviews());
+            }
+
+            return () => { active = false; };
+        }, [product?.id, customerAccount?.id, isDbReady]);
+
+        const existingMyReview = useMemo(
+            () => (customerAccount?.id ? reviews.find(r => r.customerId === customerAccount.id) || null : null),
+            [reviews, customerAccount?.id]
+        );
+
+        const handleSubmitReview = useCallback(async (e) => {
+            e.preventDefault();
+            if (!product?.id || submittingReview) return;
+            if (!customerAccount?.id) {
+                if (typeof onOpenCustomerAuth === 'function') onOpenCustomerAuth();
+                return;
+            }
+            const ratingVal = Math.max(1, Math.min(5, Math.round(Number(selectedStars) || 0)));
+            if (ratingVal < 1) {
+                showToast?.('Please tap 1 to 5 stars to rate this product.', 'info');
+                return;
+            }
+
+            setSubmittingReview(true);
+            const nowMs = Date.now();
+            const reviewId = `${product.id}__${customerAccount.id}`;
+            const cleanComment = String(reviewComment || '').trim().slice(0, 240);
+            const reviewDoc = {
+                id: reviewId,
+                productId: product.id,
+                productName: product.name || '',
+                customerId: customerAccount.id,
+                customerName: customerAccount.name || 'Customer',
+                rating: ratingVal,
+                comment: cleanComment,
+                updatedAtMs: nowMs,
+                createdAtMs: existingMyReview?.createdAtMs || nowMs
+            };
+
+            // Optimistic local calculation for instant UI feedback
+            const prevLocalRating = existingMyReview ? Math.max(0, Number(existingMyReview.rating) || 0) : 0;
+            const curCount = Math.max(0, Math.round(Number(product.reviewCount) || 0));
+            const curSum = Math.max(0, Number(product.ratingSum) || (curCount * (Number(product.ratingAvg) || 0)));
+            const optCount = prevLocalRating > 0 ? Math.max(1, curCount) : (curCount + 1);
+            const optSum = Math.max(0, curSum - prevLocalRating + ratingVal);
+            const optAvg = optCount > 0 ? Math.max(0, Math.min(5, Math.round((optSum / optCount) * 10) / 10)) : 0;
+
+            setReviews(prev => [reviewDoc, ...prev.filter(r => r.id !== reviewId && r.customerId !== customerAccount.id)]);
+            onReviewSaved?.(product.id, { ratingSum: optSum, reviewCount: optCount, ratingAvg: optAvg });
+
+            // Persist local cache fallback
+            try {
+                const all = JSON.parse(localStorage.getItem('solaris_b2c_product_reviews_v1') || '{}');
+                const prevList = Array.isArray(all?.[product.id]) ? all[product.id] : [];
+                all[product.id] = [reviewDoc, ...prevList.filter(r => r.id !== reviewId && r.customerId !== customerAccount.id)].slice(0, 30);
+                localStorage.setItem('solaris_b2c_product_reviews_v1', JSON.stringify(all));
+            } catch (err) {}
+
+            try {
+                if (isDbReady && b2cDb) {
+                    const reviewRef = b2cDb.collection('b2c_product_reviews').doc(reviewId);
+                    const prodRef = b2cDb.collection('products').doc(product.id);
+                    const finalStats = await withTimeout(
+                        b2cDb.runTransaction(async (tx) => {
+                            const [revSnap, prodSnap] = await Promise.all([tx.get(reviewRef), tx.get(prodRef)]);
+                            const prevDbRating = revSnap.exists ? Math.max(0, Number(revSnap.data()?.rating) || 0) : 0;
+                            const prodData = prodSnap.exists ? (prodSnap.data() || {}) : {};
+                            const dbCount = Math.max(0, Math.round(Number(prodData.reviewCount ?? prodData.ratingCount ?? 0) || 0));
+                            const dbSum = Math.max(
+                                0,
+                                Number(prodData.ratingSum ?? prodData.totalRating ?? (dbCount * (Number(prodData.ratingAvg ?? prodData.rating ?? 0) || 0))) || 0
+                            );
+                            const nextCount = prevDbRating > 0 ? Math.max(1, dbCount) : (dbCount + 1);
+                            const nextSum = Math.max(0, dbSum - prevDbRating + ratingVal);
+                            const nextAvg = nextCount > 0 ? Math.max(0, Math.min(5, Math.round((nextSum / nextCount) * 10) / 10)) : 0;
+
+                            tx.set(reviewRef, {
+                                ...reviewDoc,
+                                updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
+                                ...(revSnap.exists ? {} : { createdAt: firebase.firestore.FieldValue.serverTimestamp() })
+                            }, { merge: true });
+
+                            if (prodSnap.exists) {
+                                tx.update(prodRef, {
+                                    ratingSum: nextSum,
+                                    reviewCount: nextCount,
+                                    ratingAvg: nextAvg,
+                                    updatedAtMs: nowMs
+                                });
+                            }
+                            return { ratingSum: nextSum, reviewCount: nextCount, ratingAvg: nextAvg };
+                        }),
+                        9000,
+                        'Save Product Rating'
+                    );
+                    if (finalStats) onReviewSaved?.(product.id, finalStats);
+                }
+                showToast?.(prevLocalRating > 0 ? 'Your rating has been updated!' : 'Thank you for rating this product!', 'success');
+            } catch (err) {
+                showToast?.(formatFirestoreErr(err, 'Could not sync rating to cloud — saved locally.'), 'error');
+            } finally {
+                setSubmittingReview(false);
+            }
+        }, [product, submittingReview, customerAccount, selectedStars, reviewComment, existingMyReview, isDbReady, onOpenCustomerAuth, onReviewSaved, showToast]);
 
         if (!product) return null;
 
@@ -1716,6 +1866,16 @@
                                                 )}
                                             </div>
                                         )}
+                                        <div className="pt-1">
+                                            <StarRatingDisplay
+                                                ratingAvg={product.ratingAvg}
+                                                reviewCount={product.reviewCount}
+                                                dark={dark}
+                                                size="md"
+                                                showNumeric={true}
+                                                emptyLabel="No reviews yet"
+                                            />
+                                        </div>
                                     </div>
                                     <div className="text-right shrink-0">
                                         <div className="text-xl sm:text-2xl font-black text-[#2563EB] dark:text-blue-400 leading-tight tabular-nums whitespace-nowrap">
@@ -1758,6 +1918,119 @@
                                             {productDesc}
                                         </p>
                                     )}
+                                </div>
+
+                                {/* Phase 2: Interactive Customer Rating & Live Reviews */}
+                                <div className={`p-3.5 rounded-2xl border space-y-3 ${
+                                    dark ? 'bg-slate-950/75 border-slate-800' : 'bg-slate-50 border-slate-200/90'
+                                }`}>
+                                    <div className="flex items-center justify-between gap-2">
+                                        <span className={`text-[11px] font-extrabold uppercase tracking-wider flex items-center gap-1.5 ${
+                                            dark ? 'text-amber-400' : 'text-amber-600'
+                                        }`}>
+                                            <i className="fas fa-star"></i>
+                                            <span>{existingMyReview ? 'Update Your Rating' : 'Rate this Product'}</span>
+                                        </span>
+                                        {selectedStars > 0 && (
+                                            <span className="text-[10.5px] font-black text-amber-500 tabular-nums">
+                                                {selectedStars}.0 / 5
+                                            </span>
+                                        )}
+                                    </div>
+
+                                    {!customerAccount ? (
+                                        <div className="flex items-center justify-between gap-2.5 text-xs">
+                                            <span className="opacity-75 text-[11.5px]">Sign in to leave a star rating and review.</span>
+                                            <button
+                                                type="button"
+                                                onClick={() => onOpenCustomerAuth && onOpenCustomerAuth()}
+                                                className="min-h-[34px] px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-extrabold shrink-0 transition"
+                                            >
+                                                Sign In to Rate
+                                            </button>
+                                        </div>
+                                    ) : (
+                                        <form onSubmit={handleSubmitReview} className="space-y-2.5">
+                                            <div className="flex items-center justify-between gap-2">
+                                                <div
+                                                    className="flex items-center gap-1"
+                                                    onMouseLeave={() => setHoverStars(0)}
+                                                >
+                                                    {[1, 2, 3, 4, 5].map(star => {
+                                                        const activeStar = (hoverStars || selectedStars) >= star;
+                                                        return (
+                                                            <button
+                                                                key={star}
+                                                                type="button"
+                                                                onMouseEnter={() => setHoverStars(star)}
+                                                                onClick={() => setSelectedStars(star)}
+                                                                aria-label={`Rate ${star} out of 5 stars`}
+                                                                className="w-8 h-8 rounded-lg flex items-center justify-center transition hover:scale-110 active:scale-95"
+                                                            >
+                                                                <i className={`${activeStar ? 'fa-solid text-[#F59E0B]' : `fa-regular ${dark ? 'text-slate-600' : 'text-slate-300'}`} fa-star text-base`}></i>
+                                                            </button>
+                                                        );
+                                                    })}
+                                                </div>
+                                                <button
+                                                    type="submit"
+                                                    disabled={submittingReview || selectedStars < 1}
+                                                    className="min-h-[34px] px-3.5 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-600 disabled:opacity-40 text-white text-[11px] font-extrabold shadow-xs flex items-center gap-1.5 shrink-0 transition"
+                                                >
+                                                    {submittingReview && <i className="fas fa-spinner fa-spin text-[10px]"></i>}
+                                                    <span>{existingMyReview ? 'Update' : 'Submit'}</span>
+                                                </button>
+                                            </div>
+                                            <input
+                                                type="text"
+                                                maxLength={240}
+                                                value={reviewComment}
+                                                onChange={e => setReviewComment(e.target.value)}
+                                                placeholder="Optional: Share a short note about this product..."
+                                                className={`w-full min-h-[38px] px-3 py-1.5 rounded-xl border text-xs outline-none focus:ring-2 focus:ring-amber-500 transition ${
+                                                    dark
+                                                        ? 'bg-slate-900 border-slate-700 text-slate-100 placeholder:text-slate-500'
+                                                        : 'bg-white border-slate-200 text-slate-900 placeholder:text-slate-400'
+                                                }`}
+                                            />
+                                        </form>
+                                    )}
+
+                                    {/* Recent Customer Reviews */}
+                                    <div className={`pt-2 border-t space-y-2 ${dark ? 'border-slate-800' : 'border-slate-200/80'}`}>
+                                        <div className="flex items-center justify-between text-[10.5px] font-bold opacity-65">
+                                            <span>Recent Reviews ({reviews.length})</span>
+                                            {loadingReviews && <i className="fas fa-spinner fa-spin text-blue-500"></i>}
+                                        </div>
+                                        {reviews.length === 0 ? (
+                                            <div className="text-[11px] opacity-55 italic">
+                                                {loadingReviews ? 'Loading reviews...' : 'Be the first to rate this product!'}
+                                            </div>
+                                        ) : (
+                                            <div className="space-y-2 max-h-32 overflow-y-auto pr-1">
+                                                {reviews.slice(0, 10).map(rev => (
+                                                    <div
+                                                        key={rev.id}
+                                                        className={`p-2 rounded-xl border text-[11px] space-y-0.5 ${
+                                                            dark ? 'bg-slate-900/70 border-slate-800' : 'bg-white border-slate-200/80'
+                                                        }`}
+                                                    >
+                                                        <div className="flex items-center justify-between gap-2">
+                                                            <span className="font-bold truncate">{rev.customerName || 'Customer'}</span>
+                                                            <span className="text-[10px] text-[#F59E0B] shrink-0">
+                                                                {Array.from({ length: 5 }).map((_, i) => (
+                                                                    <i key={i} className={`${i < Math.round(Number(rev.rating) || 0) ? 'fa-solid' : 'fa-regular opacity-35'} fa-star`}></i>
+                                                                ))}
+                                                            </span>
+                                                        </div>
+                                                        {rev.comment && (
+                                                            <p className="opacity-80 leading-snug break-words">{rev.comment}</p>
+                                                        )}
+                                                    </div>
+                                                ))}
+                                            </div>
+                                        )}
+                                    </div>
                                 </div>
                             </div>
 
@@ -2227,7 +2500,6 @@
         const displayBarcode = prod.barcode || '';
         const isLowStock = avail > 0 && avail <= 5;
         const atMaxStock = inCartQty >= avail;
-        const reviewCount = Number(prod.reviewCount) > 0 ? Number(prod.reviewCount) : 128;
         const monogram = (prod.name || 'P').replace(/[^a-zA-Z0-9\u1780-\u17FF]/g, '').slice(0, 2).toUpperCase() || 'PR';
 
         return (
@@ -2336,20 +2608,16 @@
                             {prod.subCategory ? `${prod.category || 'General'} • ${prod.subCategory}` : (prod.category || 'General')}
                         </div>
 
-                        {/* 3. Rating Section: 4 Full + 1 Half Orange Stars + Review Count + Live Stock */}
+                        {/* 3. Rating Section: Live Dynamic Stars + Review Count + Live Stock */}
                         <div className="flex items-center justify-between gap-1.5 pt-0.5">
-                            <div className="flex items-center gap-1 min-w-0">
-                                <div className="flex items-center gap-0.5 text-[#F59E0B] text-[10.5px]" aria-label="Rated 4.5 out of 5 stars">
-                                    <i className="fa-solid fa-star"></i>
-                                    <i className="fa-solid fa-star"></i>
-                                    <i className="fa-solid fa-star"></i>
-                                    <i className="fa-solid fa-star"></i>
-                                    <i className="fa-solid fa-star-half-stroke"></i>
-                                </div>
-                                <span className={`text-[10.5px] font-semibold tabular-nums ${dark ? 'text-slate-400' : 'text-slate-600'}`}>
-                                    ({reviewCount})
-                                </span>
-                            </div>
+                            <StarRatingDisplay
+                                ratingAvg={prod.ratingAvg}
+                                reviewCount={prod.reviewCount}
+                                dark={dark}
+                                size="sm"
+                                showNumeric={true}
+                                emptyLabel="New"
+                            />
                             <span className={`text-[10px] font-bold tabular-nums shrink-0 ${
                                 isLowStock ? 'text-amber-500' : dark ? 'text-emerald-400' : 'text-emerald-600'
                             }`}>
@@ -4209,32 +4477,6 @@
                     return this.getActiveCollisionCount(expectedKhr, excludeBillRef, shopId) > 0;
                 },
 
-                // Phase 6: End-to-End ABA PayWay Alert Simulator (for Admin/Staff QA verification)
-                simulateIncomingPayment({
-                    amount = 4000,
-                    currency = 'KHR',
-                    payerName = 'TEST CUSTOMER',
-                    maskedAccount = '889',
-                    channel = 'ABA PAY',
-                    merchantName = 'SOLARIS STORE',
-                    chatId = ''
-                } = {}) {
-                    const nowMs = engine.getServerNowMs();
-                    const cur = String(currency || 'KHR').toUpperCase() === 'USD' ? 'USD' : 'KHR';
-                    const amtStr = cur === 'USD' ? `$${Number(amount).toFixed(2)}` : `៛${Math.round(Number(amount)).toLocaleString('en-US')}`;
-                    const khTime = engine.formatCambodiaTime(nowMs, false);
-                    const trxId = `SIM${Date.now().toString().slice(-8)}`;
-                    const apv = String(Math.floor(100000 + Math.random() * 900000));
-                    const rawText = `${amtStr} paid by ${payerName} (*${maskedAccount}) on ${khTime} via ${channel} at ${merchantName}. Trx. ID: ${trxId}, APV: ${apv}`;
-                    const parsed = engine.parseABAPayWayMessage(rawText, nowMs);
-                    if (!parsed.isValid) return null;
-                    return this.ingestPayment({
-                        ...parsed,
-                        chatId: String(chatId || '').trim(),
-                        receivedAt: nowMs
-                    }, 'QA Simulator', true);
-                },
-
                 getDiagnostics() {
                     return {
                         sseConnected: Boolean(renderBridge.isConnected),
@@ -4257,6 +4499,159 @@
             });
 
             window.SolarisPayWayVerifier = paywayVerifier;
+        }
+
+        // Phase 1A: Sequential B2C POS Invoice Engine (B2C•ShopName-9digits at invoice_counters/{shopId})
+        if (!window.SolarisInvoiceEngine || !window.SolarisInvoiceEngine.__b2cBound) {
+            const LOCAL_COUNTER_STORAGE_KEY = 'solaris_b2c_invoice_counters_v1';
+
+            const readLocalCounterMap = () => {
+                try {
+                    const parsed = JSON.parse(localStorage.getItem(LOCAL_COUNTER_STORAGE_KEY) || '{}');
+                    return (parsed && typeof parsed === 'object') ? parsed : {};
+                } catch (e) {
+                    return {};
+                }
+            };
+
+            const writeLocalCounter = (shopId, lastNumber) => {
+                const cleanId = String(shopId || '').trim();
+                const seq = Math.max(0, Math.floor(Number(lastNumber) || 0));
+                if (!cleanId) return;
+                try {
+                    const map = readLocalCounterMap();
+                    if ((Number(map[cleanId]) || 0) < seq) {
+                        map[cleanId] = seq;
+                        localStorage.setItem(LOCAL_COUNTER_STORAGE_KEY, JSON.stringify(map));
+                    }
+                } catch (e) {}
+            };
+
+            const sanitizeShopName = (shop) => {
+                const raw = typeof shop === 'string'
+                    ? shop
+                    : (shop?.name || shop?.brandingName || shop?.shopName || 'Shop');
+                const clean = String(raw || 'Shop')
+                    .replace(/[\r\n\t]+/g, ' ')
+                    .replace(/\s+/g, ' ')
+                    .trim();
+                return clean || 'Shop';
+            };
+
+            const formatB2cInvoiceNo = (shop, seqNumber) => {
+                const shopLabel = sanitizeShopName(shop);
+                const safeSeq = Math.max(1, Math.floor(Number(seqNumber) || 1));
+                return `B2C•${shopLabel}-${String(safeSeq).padStart(9, '0')}`;
+            };
+
+            const invoiceEngine = {
+                __b2cBound: true,
+                _counterCache: new Map(),
+
+                sanitizeShopName,
+                formatB2cInvoiceNo,
+
+                getCachedLastNumber(shopId) {
+                    const cleanId = String(shopId || '').trim();
+                    if (!cleanId) return 0;
+                    const memVal = Number(this._counterCache.get(cleanId)) || 0;
+                    const localVal = Number(readLocalCounterMap()[cleanId]) || 0;
+                    const best = Math.max(memVal, localVal);
+                    if (best > memVal) this._counterCache.set(cleanId, best);
+                    return best;
+                },
+
+                setCachedLastNumber(shopId, lastNumber) {
+                    const cleanId = String(shopId || '').trim();
+                    const seq = Math.max(0, Math.floor(Number(lastNumber) || 0));
+                    if (!cleanId) return 0;
+                    const best = Math.max(this.getCachedLastNumber(cleanId), seq);
+                    this._counterCache.set(cleanId, best);
+                    writeLocalCounter(cleanId, best);
+                    return best;
+                },
+
+                peekNextInvoiceNumber(shop) {
+                    const shopId = String(shop?.id || shop?.shopId || '').trim();
+                    const nextSeq = this.getCachedLastNumber(shopId) + 1;
+                    return formatB2cInvoiceNo(shop, nextSeq);
+                },
+
+                async preloadBranchCounter(shop) {
+                    const shopId = String(shop?.id || shop?.shopId || '').trim();
+                    if (!shopId || !b2cDb) {
+                        return this.getCachedLastNumber(shopId);
+                    }
+                    try {
+                        const snap = await withTimeout(
+                            b2cDb.collection('invoice_counters').doc(shopId).get(),
+                            6000,
+                            'Preload Invoice Counter'
+                        );
+                        if (snap.exists) {
+                            const data = snap.data() || {};
+                            const remoteLast = Math.max(
+                                0,
+                                Math.floor(Number(data.lastNumber ?? data.seq ?? data.counter ?? 0) || 0)
+                            );
+                            return this.setCachedLastNumber(shopId, remoteLast);
+                        }
+                        return this.getCachedLastNumber(shopId);
+                    } catch (err) {
+                        console.warn('[Solaris Invoice] Counter preload warning:', err?.message || err);
+                        return this.getCachedLastNumber(shopId);
+                    }
+                },
+
+                async allocateNextInvoiceNumber(shop) {
+                    const shopId = String(shop?.id || shop?.shopId || '').trim();
+                    const shopName = sanitizeShopName(shop);
+                    const nowMs = Date.now();
+
+                    if (shopId && b2cDb) {
+                        try {
+                            const counterRef = b2cDb.collection('invoice_counters').doc(shopId);
+                            const allocated = await withTimeout(
+                                b2cDb.runTransaction(async (tx) => {
+                                    const snap = await tx.get(counterRef);
+                                    const data = snap.exists ? (snap.data() || {}) : {};
+                                    const currentLast = Math.max(
+                                        0,
+                                        Math.floor(Number(data.lastNumber ?? data.seq ?? data.counter ?? 0) || 0)
+                                    );
+                                    const nextSeq = currentLast + 1;
+                                    const receiptNo = formatB2cInvoiceNo(shopName, nextSeq);
+
+                                    tx.set(counterRef, {
+                                        shopId,
+                                        shopName,
+                                        lastNumber: nextSeq,
+                                        lastReceiptNo: receiptNo,
+                                        updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
+                                        updatedAtMs: nowMs
+                                    }, { merge: true });
+
+                                    return { seq: nextSeq, receiptNo, source: 'firestore' };
+                                }),
+                                9000,
+                                'Allocate B2C Invoice Number'
+                            );
+
+                            this.setCachedLastNumber(shopId, allocated.seq);
+                            return allocated;
+                        } catch (err) {
+                            console.warn('[Solaris Invoice] Atomic transaction fallback:', err?.message || err);
+                        }
+                    }
+
+                    const fallbackSeq = this.getCachedLastNumber(shopId) + 1;
+                    const fallbackReceiptNo = formatB2cInvoiceNo(shopName, fallbackSeq);
+                    if (shopId) this.setCachedLastNumber(shopId, fallbackSeq);
+                    return { seq: fallbackSeq, receiptNo: fallbackReceiptNo, source: 'local' };
+                }
+            };
+
+            window.SolarisInvoiceEngine = invoiceEngine;
         }
     }
 
@@ -4364,13 +4759,28 @@
         const [discountPinInput, setDiscountPinInput] = useState('');
         const isDiscountUnlocked = !requiredDiscountPin || discountPinInput === requiredDiscountPin;
 
-        const [billRef] = useState(() => {
+        const [billRef, setBillRef] = useState(() => {
             if (window.SolarisInvoiceEngine) {
                 return window.SolarisInvoiceEngine.peekNextInvoiceNumber(shop);
             }
-            const fallbackPrefix = String(shop?.name || 'POS').replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(-3).padStart(3, 'X');
-            return `${fallbackPrefix}-000000001`;
+            return `B2C•${String(shop?.name || 'Shop').trim() || 'Shop'}-000000001`;
         });
+
+        // Phase 1B: Sync live B2C•ShopName-9digits preview reference from invoice_counters/{shopId}
+        useEffect(() => {
+            if (!shop?.id || !window.SolarisInvoiceEngine || verifiedAbaPayload || hasAutoConfirmedRef.current) return;
+            let active = true;
+            setBillRef(window.SolarisInvoiceEngine.peekNextInvoiceNumber(shop));
+            window.SolarisInvoiceEngine.preloadBranchCounter(shop)
+                .then(() => {
+                    if (active && !verifiedAbaPayload && !hasAutoConfirmedRef.current) {
+                        setBillRef(window.SolarisInvoiceEngine.peekNextInvoiceNumber(shop));
+                    }
+                })
+                .catch(() => {});
+            return () => { active = false; };
+        }, [shop?.id, shop?.name, verifiedAbaPayload]);
+
         const [khqrWindow, setKhqrWindow] = useState(() => ({ sessionKey: '', initiatedAt: 0, expiresAt: 0 }));
         const [remainingValidSec, setRemainingValidSec] = useState(() => Math.max(60, (Number(shop?.khqrConfig?.qrValidMinutes) || 2) * 60));
         const preExistingTrxIdsRef = useRef(new Set());
@@ -6462,21 +6872,6 @@
                                                     </span>
                                                     <div className="flex items-center gap-1.5 shrink-0">
                                                         <span className="text-sky-400">Rate: ៛{khrFormatter.format(validRate)}</span>
-                                                        {isManagerOrAdminRole(userProfile) && !verifiedAbaPayload && !isKhqrTimerExpired && (
-                                                            <button
-                                                                type="button"
-                                                                onClick={() => window.SolarisPayWayVerifier?.simulateIncomingPayment?.({
-                                                                    amount: khqrCurrency === 'USD' ? Number(usdEquivalent) : Number(khqrDueKhr || 0),
-                                                                    currency: khqrCurrency,
-                                                                    merchantName: accountName,
-                                                                    chatId: cfg?.paywayChatId || ''
-                                                                })}
-                                                                className="px-1.5 py-0.5 rounded bg-indigo-600/30 hover:bg-indigo-600 text-indigo-200 hover:text-white border border-indigo-500/40 font-sans font-bold text-[9px] transition"
-                                                                title="Staff QA: Simulate a matching ABA PayWay alert to test auto-submit"
-                                                            >
-                                                                Test Sim
-                                                            </button>
-                                                        )}
                                                     </div>
                                                 </div>
                                             )}
@@ -7359,16 +7754,16 @@
         const [employeeProfile, setEmployeeProfile] = useState(null);
 
         const [shops, setShops] = useState(() =>
-            Array.isArray(INITIAL_SWR_CACHE?.shops) && INITIAL_SWR_CACHE.shops.length > 0 ? INITIAL_SWR_CACHE.shops : FALLBACK_SHOPS
+            Array.isArray(INITIAL_SWR_CACHE?.shops) ? INITIAL_SWR_CACHE.shops : []
         );
         const [products, setProducts] = useState(() => Array.isArray(INITIAL_SWR_CACHE?.products) ? INITIAL_SWR_CACHE.products : []);
         const [catalogHydrated, setCatalogHydrated] = useState(() => Array.isArray(INITIAL_SWR_CACHE?.products) && INITIAL_SWR_CACHE.products.length > 0);
         const [frontStoreReady, setFrontStoreReady] = useState(false);
         const [backOfficeSyncState, setBackOfficeSyncState] = useState('idle'); // 'idle' | 'syncing' | 'ready'
         const [banners, setBanners] = useState(() =>
-            Array.isArray(INITIAL_SWR_CACHE?.banners) && INITIAL_SWR_CACHE.banners.length > 0 ? INITIAL_SWR_CACHE.banners : FALLBACK_BANNERS
+            Array.isArray(INITIAL_SWR_CACHE?.banners) ? INITIAL_SWR_CACHE.banners : []
         );
-        const [deliveryZones, setDeliveryZones] = useState(FALLBACK_DELIVERY_ZONES);
+        const [deliveryZones, setDeliveryZones] = useState([]);
         const [reservations, setReservations] = useState([]);
         const [orders, setOrders] = useState([]);
         const [auditLogs, setAuditLogs] = useState([]);
@@ -7894,7 +8289,8 @@
                             setBanners(list);
                             SolarisSWRCache.write({ banners: list });
                         } else {
-                            setBanners(FALLBACK_BANNERS);
+                            setBanners([]);
+                            SolarisSWRCache.write({ banners: [] });
                         }
                     }, () => {})
                 );
@@ -7995,8 +8391,6 @@
             };
         }, [isDbReady, frontStoreAuthKey, syncRetryNonce]);
 
-        // Phase 2: Silent Background / On-Staff-Login Back Office Synchronization
-        // Strictly waits until Front Store View is 100% ready (frontStoreReady) and Staff Login succeeds
         useEffect(() => {
             if (!isDbReady || !frontStoreReady || !isEmployeeMode || !employeeProfile) {
                 setBackOfficeSyncState('idle');
@@ -8265,6 +8659,31 @@
             return () => { active = false; };
         }, [activeShop?.id]);
 
+        // Phase 1B: Silent background preload of invoice_counters/{shopId} strictly after Front Store View is 100% ready
+        useEffect(() => {
+            if (!isDbReady || !frontStoreReady || !activeShop?.id || !window.SolarisInvoiceEngine?.preloadBranchCounter) return;
+            let cancelled = false;
+            let idleId = null;
+            const runPreload = () => {
+                if (cancelled) return;
+                window.SolarisInvoiceEngine.preloadBranchCounter(activeShop).catch(() => {});
+            };
+            if (typeof window.requestIdleCallback === 'function') {
+                idleId = window.requestIdleCallback(runPreload, { timeout: 1500 });
+            } else {
+                idleId = setTimeout(runPreload, 400);
+            }
+            return () => {
+                cancelled = true;
+                if (idleId !== null) {
+                    if (typeof window.cancelIdleCallback === 'function') {
+                        try { window.cancelIdleCallback(idleId); } catch (e) {}
+                    }
+                    clearTimeout(idleId);
+                }
+            };
+        }, [isDbReady, frontStoreReady, activeShop?.id, activeShop?.name]);
+
         // Pre-warm live Render SSE connection as soon as customer adds items to cart (0ms KHQR verify)
         useEffect(() => {
             if (cart.length === 0) return;
@@ -8279,10 +8698,10 @@
 
         const exchangeRate = Number(activePaywaySecret?.khqrConfigBackup?.exchangeRate || activeShop?.khqrConfig?.exchangeRate) || 4000;
 
-        const activeBanners = useMemo(() => {
-            const list = (banners || []).filter(b => b && b.active !== false);
-            return list.length > 0 ? list : FALLBACK_BANNERS;
-        }, [banners]);
+        const activeBanners = useMemo(
+            () => (banners || []).filter(b => b && b.active !== false),
+            [banners]
+        );
 
         useEffect(() => {
             if (activeBanners.length <= 1) return;
@@ -8503,7 +8922,7 @@
 
         const deliveryFee = useMemo(() => {
             if (checkoutForm.fulfilmentType !== 'delivery') return 0;
-            return Number(activeShopEval?.matchedZone?.feeKHR) || 6000;
+            return Number(activeShopEval?.matchedZone?.feeKHR) || 0;
         }, [checkoutForm.fulfilmentType, activeShopEval]);
 
         const grandTotal = cartSubtotal + (checkoutForm.fulfilmentType === 'delivery' && cart.length > 0 ? deliveryFee : 0);
@@ -8690,6 +9109,21 @@
             setCart([]);
             showToast('Ticket cart cleared.', 'info');
         }, [showToast]);
+
+        const handleProductReviewSaved = useCallback((productId, stats) => {
+            if (!productId || !stats) return;
+            const patch = {
+                ratingSum: Math.max(0, Number(stats.ratingSum) || 0),
+                reviewCount: Math.max(0, Math.round(Number(stats.reviewCount) || 0)),
+                ratingAvg: Math.max(0, Math.min(5, Number(stats.ratingAvg) || 0))
+            };
+            setProducts(prev => {
+                const next = prev.map(p => (p.id === productId ? { ...p, ...patch } : p));
+                SolarisSWRCache.write({ products: next }, SolarisSWRCache.readSelectedShopId());
+                return next;
+            });
+            setQuickViewProduct(prev => (prev && prev.id === productId ? { ...prev, ...patch } : prev));
+        }, []);
 
         const openCustomerAuth = useCallback((tab = 'login') => {
             setCustomerAuthError('');
@@ -9082,7 +9516,15 @@
             try {
                 const nowMs = Date.now();
                 const orderId = `ord_${nowMs}_${Math.random().toString(36).slice(2, 6)}`;
-                const orderNo = String(paymentData?.invoiceNo || `ONL-${String(nowMs).slice(-6)}`).trim();
+                const posSaleId = `b2c_sale_${orderId}`;
+                const allocatedInvoice = window.SolarisInvoiceEngine?.allocateNextInvoiceNumber
+                    ? await window.SolarisInvoiceEngine.allocateNextInvoiceNumber(activeShop)
+                    : null;
+                const fallbackInvoiceNo = window.SolarisInvoiceEngine?.formatB2cInvoiceNo
+                    ? window.SolarisInvoiceEngine.formatB2cInvoiceNo(activeShop, 1)
+                    : `B2C•${String(activeShop?.name || 'Shop').trim() || 'Shop'}-000000001`;
+                const invoiceNo = String(allocatedInvoice?.receiptNo || paymentData?.invoiceNo || fallbackInvoiceNo).trim();
+                const orderNo = invoiceNo;
                 const rate = Math.max(100, Number(paymentData?.exchangeRate || exchangeRate) || 4000);
                 const fulfilmentType = (paymentData?.fulfilmentType || checkoutForm.fulfilmentType) === 'delivery' ? 'delivery' : 'pickup';
 
@@ -9125,6 +9567,9 @@
                 const orderDoc = {
                     id: orderId,
                     orderNo,
+                    posSaleId,
+                    posReceiptNo: invoiceNo,
+                    invoiceSeq: allocatedInvoice?.seq || null,
                     shopId: activeShop.id,
                     shopName: activeShop.name || appName,
                     customerAccountId: customerAccount?.id || null,
@@ -9196,6 +9641,7 @@
                         id: `pay_${orderId}`,
                         orderId,
                         orderNo,
+                        receiptNo: invoiceNo,
                         shopId: activeShop.id,
                         amountKHR: totalKHR,
                         method: normalizedMethod,
@@ -9205,6 +9651,35 @@
                         createdAtMs: nowMs,
                         ...(isVerifiedPaid ? { paidAtMs: nowMs } : {})
                     });
+                    if (isVerifiedPaid) {
+                        batch.set(b2cDb.collection('sales').doc(posSaleId), {
+                            id: posSaleId,
+                            receiptNo: invoiceNo,
+                            origin: 'B2C_ONLINE',
+                            b2cOrderId: orderId,
+                            b2cOrderNo: orderNo,
+                            shopId: activeShop.id,
+                            shopName: activeShop.name || appName,
+                            customerAccountId: customerAccount?.id || null,
+                            customerName: orderDoc.customerName,
+                            customerPhone: orderDoc.customerPhone,
+                            fulfilmentType,
+                            paymentMethod: normalizedMethod,
+                            paymentStatus: 'paid',
+                            apvRef: orderDoc.apvRef || null,
+                            verifiedTrxId: orderDoc.verifiedTrxId || null,
+                            items: orderItems,
+                            subtotal: subtotalKHR,
+                            deliveryFee: deliveryFeeKHR,
+                            discount: discountKHR,
+                            total: totalKHR,
+                            exchangeRate: rate,
+                            status: 'paid',
+                            createdAt: firebase.firestore.FieldValue.serverTimestamp(),
+                            createdAtMs: nowMs,
+                            updatedAtMs: nowMs
+                        }, { merge: true });
+                    }
                     await withTimeout(batch.commit(), 12000, 'Submit Order');
                 };
 
@@ -9216,7 +9691,7 @@
                     setCheckoutForm(prev => ({ ...prev, notes: '' }));
                     setShowCheckoutModal(false);
                     setCompletedOrderTicket(orderDoc);
-                    showToast(`Payment Verified! Order ${orderNo} completed instantly.`, 'success');
+                    showToast(`Payment Verified! Invoice ${invoiceNo} completed instantly.`, 'success');
 
                     // Background Firestore persistence with automatic retry (never blocks customer UI)
                     (async () => {
@@ -9257,48 +9732,27 @@
             } finally {
                 setSubmittingOrder(false);
             }
-        }, [activeShop, appName, cart, checkoutForm, customerAccount, deliveryFee, exchangeRate, isDbReady, productsById, showToast]);
+        }, [activeShop, activeShopEval, appName, cart, checkoutForm, customerAccount, deliveryFee, exchangeRate, isDbReady, productsById, showToast]);
 
-        const handleConfirmKhqrPayment = useCallback(async (order) => {
-            if (!order) return;
-            const nowMs = Date.now();
-            try {
-                if (isDbReady) {
-                    const batch = b2cDb.batch();
-                    batch.update(b2cDb.collection('b2c_orders').doc(order.id), {
-                        paymentStatus: 'paid',
-                        paidAtMs: nowMs,
-                        updatedAtMs: nowMs
-                    });
-                    batch.set(b2cDb.collection('b2c_payments').doc(`pay_${order.id}`), {
-                        status: 'paid',
-                        paidAtMs: nowMs
-                    }, { merge: true });
-                    await batch.commit();
-                } else {
-                    setOrders(prev => prev.map(o => o.id === order.id ? { ...o, paymentStatus: 'paid', paidAtMs: nowMs, updatedAtMs: nowMs } : o));
-                }
-                setActiveKhqrOrder(null);
-                showToast(`KHQR payment confirmed for ${order.orderNo}.`, 'success');
-            } catch (err) {
-                showToast(formatFirestoreErr(err, 'Failed to confirm KHQR payment'), 'error');
-            }
-        }, [isDbReady, showToast]);
-
-        const handleCancelOrRejectOrder = useCallback(async (order, reason = '', isStaffReject = false) => {
+        const handleCancelOrRejectOrder = useCallback(async (order, reasonText = '', isStaffReject = false) => {
             if (!order) return;
             const nowMs = Date.now();
             const nextStatus = isStaffReject ? 'rejected' : 'cancelled';
             const patch = {
                 orderStatus: nextStatus,
                 fulfilmentStatus: nextStatus,
-                cancelReason: reason || (isStaffReject ? 'Rejected by staff' : 'Cancelled by customer'),
-                updatedAtMs: nowMs
+                updatedAtMs: nowMs,
+                ...(isStaffReject
+                    ? { cancelReason: reasonText || 'Rejected by staff', rejectedAtMs: nowMs }
+                    : { cancelReason: reasonText || 'Cancelled by customer', cancelledAtMs: nowMs })
             };
             try {
                 if (isDbReady) {
                     const batch = b2cDb.batch();
-                    batch.update(b2cDb.collection('b2c_orders').doc(order.id), patch);
+                    batch.update(b2cDb.collection('b2c_orders').doc(order.id), {
+                        ...patch,
+                        updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+                    });
                     reservations.filter(r => r.orderId === order.id && r.state === 'active').forEach(r => {
                         batch.update(b2cDb.collection('b2c_stock_reservations').doc(r.id), {
                             state: 'released',
@@ -9374,12 +9828,26 @@
             if (!order) return;
             if (authMode !== 'employee' || !employeeProfile) return showToast('Sign in with a valid employee account first.', 'error');
             if (order.fulfilmentType === 'delivery' && order.paymentStatus !== 'paid') return showToast('Delivery Prepayment Gate: Payment must be verified before completing.', 'error');
-            if (order.posSyncStatus === 'synced') return showToast(`Order ${order.orderNo} is already synced to POS (${order.posSaleId}).`, 'info');
+            if (order.posSyncStatus === 'synced') return showToast(`Order ${order.orderNo} is already synced to POS (${order.posReceiptNo || order.posSaleId}).`, 'info');
 
             const nowMs = Date.now();
-            const posSaleId = `b2c_sale_${order.id}`;
-            const receiptNo = `B2C-${String(order.orderNo || '').replace('ONL-', '')}`;
+            const posSaleId = order.posSaleId || `b2c_sale_${order.id}`;
+            const orderShop = shopsById.get(order.shopId) || { id: order.shopId, name: order.shopName || 'Shop' };
+            const existingFormattedNo = [order.posReceiptNo, order.orderNo].find(v => /^B2C•.+-\d{9}$/.test(String(v || '').trim()));
+            let receiptNo = existingFormattedNo ? String(existingFormattedNo).trim() : '';
+            if (!receiptNo) {
+                const allocated = window.SolarisInvoiceEngine?.allocateNextInvoiceNumber
+                    ? await window.SolarisInvoiceEngine.allocateNextInvoiceNumber(orderShop)
+                    : null;
+                receiptNo = String(
+                    allocated?.receiptNo ||
+                    window.SolarisInvoiceEngine?.formatB2cInvoiceNo?.(orderShop, 1) ||
+                    `B2C•${String(orderShop.name || 'Shop').trim() || 'Shop'}-000000001`
+                ).trim();
+            }
+
             const orderUpdates = {
+                orderNo: receiptNo,
                 orderStatus: 'completed',
                 fulfilmentStatus: order.fulfilmentType === 'delivery' ? 'delivered' : 'collected',
                 paymentStatus: collectStorePayment ? 'paid' : order.paymentStatus,
@@ -9394,12 +9862,16 @@
                     const actorName = employeeProfile.name || authUser?.email || 'POS Staff';
 
                     batch.set(b2cDb.collection('sales').doc(posSaleId), {
-                        id: posSaleId, receiptNo, origin: 'B2C_ONLINE', b2cOrderId: order.id, b2cOrderNo: order.orderNo,
+                        id: posSaleId, receiptNo, origin: 'B2C_ONLINE', b2cOrderId: order.id, b2cOrderNo: receiptNo,
                         shopId: order.shopId, shopName: order.shopName, cashierUid: authUser?.uid || null, cashierName: actorName,
+                        customerAccountId: order.customerAccountId || null,
                         customerName: order.customerName, customerPhone: order.customerPhone, fulfilmentType: order.fulfilmentType,
-                        paymentMethod: order.paymentMethod, items: order.items, subtotal: order.subtotalKHR,
-                        deliveryFee: order.deliveryFeeKHR || 0, total: order.totalKHR, status: 'completed',
-                        createdAt: firebase.firestore.FieldValue.serverTimestamp(), createdAtMs: nowMs
+                        paymentMethod: order.paymentMethod, paymentStatus: collectStorePayment ? 'paid' : (order.paymentStatus || 'paid'),
+                        apvRef: order.apvRef || null, verifiedTrxId: order.verifiedTrxId || null,
+                        items: order.items, subtotal: order.subtotalKHR,
+                        deliveryFee: order.deliveryFeeKHR || 0, discount: order.discountKHR || 0,
+                        total: order.totalKHR, exchangeRate: order.exchangeRate || exchangeRate, status: 'completed',
+                        createdAt: firebase.firestore.FieldValue.serverTimestamp(), createdAtMs: order.createdAtMs || nowMs, updatedAtMs: nowMs
                     }, { merge: true });
 
                     (order.items || []).forEach((line, idx) => {
@@ -9410,7 +9882,7 @@
                         const movId = `mov_${order.id}_${idx}`;
                         batch.set(b2cDb.collection('productMovement').doc(movId), {
                             id: movId, productId: line.productId, productName: line.name, shopId: order.shopId,
-                            type: 'b2c_sale', quantityChange: -qty, referenceId: posSaleId, orderNo: order.orderNo,
+                            type: 'b2c_sale', quantityChange: -qty, referenceId: posSaleId, orderNo: receiptNo,
                             performedBy: actorName, performedByUid: authUser?.uid || null,
                             timestamp: firebase.firestore.FieldValue.serverTimestamp(), createdAtMs: nowMs
                         });
@@ -9421,7 +9893,7 @@
                     });
 
                     if (collectStorePayment) {
-                        batch.set(b2cDb.collection('b2c_payments').doc(`pay_${order.id}`), { status: 'paid', paidAtMs: nowMs, collectedBy: actorName }, { merge: true });
+                        batch.set(b2cDb.collection('b2c_payments').doc(`pay_${order.id}`), { status: 'paid', receiptNo, paidAtMs: nowMs, collectedBy: actorName }, { merge: true });
                     }
                     batch.update(b2cDb.collection('b2c_orders').doc(order.id), orderUpdates);
                     await batch.commit();
@@ -9429,8 +9901,8 @@
                     setOrders(prev => prev.map(o => o.id === order.id ? { ...o, ...orderUpdates } : o));
                 }
 
-                await appendAuditLog('POS_SALE_SYNCED', { orderNo: order.orderNo, posSaleId, receiptNo, totalKHR: order.totalKHR });
-                showToast(`Order ${order.orderNo} completed & synced to POS (${receiptNo})!`, 'success');
+                await appendAuditLog('POS_SALE_SYNCED', { orderNo: receiptNo, posSaleId, receiptNo, totalKHR: order.totalKHR });
+                showToast(`Order ${receiptNo} completed & synced to POS!`, 'success');
             } catch (err) {
                 if (isDbReady) {
                     b2cDb.collection('b2c_orders').doc(order.id).update({
@@ -9538,7 +10010,7 @@
             if (!isManagerOrAdminRole(employeeProfile)) return showToast('Manager or Admin role required.', 'error');
             try {
                 if (isDbReady && authMode === 'employee') await b2cDb.collection('b2c_banners').doc(b.id).delete();
-                setBanners(prev => { const rem = prev.filter(item => item.id !== b.id); return rem.length > 0 ? rem : FALLBACK_BANNERS; });
+                setBanners(prev => prev.filter(item => item.id !== b.id));
                 setBannerIdx(0);
                 await appendAuditLog('BANNER_DELETED', { bannerId: b.id, title: b.title });
                 showToast(`Deleted banner "${b.title}".`, 'info');
@@ -9600,7 +10072,7 @@
         // =====================================================================
         // 5.4 RENDER
         // =====================================================================
-        const currentBanner = activeBanners[bannerIdx % activeBanners.length] || FALLBACK_BANNERS[0];
+        const currentBanner = activeBanners.length > 0 ? activeBanners[bannerIdx % activeBanners.length] : null;
         const bannerSizeCfg = BANNER_FONT_SIZES[currentBanner?.fontSize] || BANNER_FONT_SIZES.md;
         const bannerTextColor = currentBanner?.textColor || '#ffffff';
         const bannerAccentColor = currentBanner?.accentColor || '#fcd34d';
@@ -9695,40 +10167,44 @@
                                 </div>
                             ) : (
                                 <div className="w-full min-w-0 border-t border-white/15 pt-2.5 lg:border-t-0 lg:pt-0 lg:px-4 flex flex-col items-center justify-center text-center space-y-1">
-                                    {currentBanner?.badge && (
-                                        <span
-                                            className="inline-flex items-center justify-center gap-1 px-2.5 py-0.5 rounded-full bg-white/15 backdrop-blur border text-[9.5px] sm:text-[10px] font-black tracking-wider uppercase shrink-0"
-                                            style={{ color: bannerTextColor, borderColor: `${bannerAccentColor}66` }}
-                                        >
-                                            <i className={`fas ${bannerIcon} text-[9px]`} style={{ color: bannerAccentColor }}></i>
-                                            <span>{currentBanner.badge}</span>
-                                        </span>
-                                    )}
-                                    <div className="w-full max-w-2xl mx-auto space-y-0.5 min-w-0">
-                                        <h1 className={`${bannerSizeCfg.titleClass} font-black tracking-tight leading-snug break-words text-center`} style={{ color: bannerTextColor }}>
-                                            {currentBanner?.title}
-                                        </h1>
-                                        {currentBanner?.subtitle && (
-                                            <p className={`${bannerSizeCfg.subClass} leading-snug sm:leading-relaxed line-clamp-2 opacity-90 text-center`} style={{ color: bannerTextColor }}>
-                                                {currentBanner.subtitle}
-                                            </p>
-                                        )}
-                                    </div>
-                                    {activeBanners.length > 1 && (
-                                        <div className="flex items-center justify-center gap-1.5 pt-0.5 shrink-0" aria-label="Banner slides">
-                                            {activeBanners.map((b, i) => (
-                                                <button
-                                                    key={b.id || i}
-                                                    type="button"
-                                                    onClick={() => setBannerIdx(i)}
-                                                    aria-label={`Banner ${i + 1}`}
-                                                    className={`h-1.5 rounded-full transition-all ${
-                                                        i === (bannerIdx % activeBanners.length) ? 'w-5 bg-white' : 'w-1.5 bg-white/40 hover:bg-white/70'
-                                                    }`}
-                                                />
-                                            ))}
-                                        </div>
-                                    )}
+                                    {currentBanner ? (
+                                        <>
+                                            {currentBanner.badge && (
+                                                <span
+                                                    className="inline-flex items-center justify-center gap-1 px-2.5 py-0.5 rounded-full bg-white/15 backdrop-blur border text-[9.5px] sm:text-[10px] font-black tracking-wider uppercase shrink-0"
+                                                    style={{ color: bannerTextColor, borderColor: `${bannerAccentColor}66` }}
+                                                >
+                                                    <i className={`fas ${bannerIcon} text-[9px]`} style={{ color: bannerAccentColor }}></i>
+                                                    <span>{currentBanner.badge}</span>
+                                                </span>
+                                            )}
+                                            <div className="w-full max-w-2xl mx-auto space-y-0.5 min-w-0">
+                                                <h1 className={`${bannerSizeCfg.titleClass} font-black tracking-tight leading-snug break-words text-center`} style={{ color: bannerTextColor }}>
+                                                    {currentBanner.title}
+                                                </h1>
+                                                {currentBanner.subtitle && (
+                                                    <p className={`${bannerSizeCfg.subClass} leading-snug sm:leading-relaxed line-clamp-2 opacity-90 text-center`} style={{ color: bannerTextColor }}>
+                                                        {currentBanner.subtitle}
+                                                    </p>
+                                                )}
+                                            </div>
+                                            {activeBanners.length > 1 && (
+                                                <div className="flex items-center justify-center gap-1.5 pt-0.5 shrink-0" aria-label="Banner slides">
+                                                    {activeBanners.map((b, i) => (
+                                                        <button
+                                                            key={b.id || i}
+                                                            type="button"
+                                                            onClick={() => setBannerIdx(i)}
+                                                            aria-label={`Banner ${i + 1}`}
+                                                            className={`h-1.5 rounded-full transition-all ${
+                                                                i === (bannerIdx % activeBanners.length) ? 'w-5 bg-white' : 'w-1.5 bg-white/40 hover:bg-white/70'
+                                                            }`}
+                                                        />
+                                                    ))}
+                                                </div>
+                                            )}
+                                        </>
+                                    ) : null}
                                 </div>
                             )}
 
@@ -11113,6 +11589,11 @@
                     exchangeRate={exchangeRate}
                     shopName={activeShop?.name || ''}
                     dark={dark}
+                    customerAccount={customerAccount}
+                    isDbReady={isDbReady}
+                    onOpenCustomerAuth={() => { setQuickViewProduct(null); openCustomerAuth('login'); }}
+                    onReviewSaved={handleProductReviewSaved}
+                    showToast={showToast}
                     onClose={() => setQuickViewProduct(null)}
                     onAdd={addToCart}
                     onUpdateQty={updateCartQty}
