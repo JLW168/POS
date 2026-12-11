@@ -304,7 +304,7 @@
                     }
                     h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
                     h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
-                    return `v99k4_react_${str.length}_${(h2 >>> 0).toString(16)}${(h1 >>> 0).toString(16)}`;
+                    return `v99m5_react_${str.length}_${(h2 >>> 0).toString(16)}${(h1 >>> 0).toString(16)}`;
                 },
 
                 async _readCompiledCache(key) {
@@ -705,6 +705,8 @@
     };
 
     const SolarisSWRCache = {
+        _idbWriteTimer: null,
+        _idbPending: null,
         _openCatalogDB() {
             return new Promise((resolve) => {
                 if (!('indexedDB' in window)) return resolve(null);
@@ -775,7 +777,7 @@
                 }
                 if (fullProducts) {
                     const effectiveSyncMs = syncWatermarkMs > 0 ? syncWatermarkMs : this.readLastCatalogSyncMs();
-                    this._writeFullCatalogAsync(fullProducts, effectiveSyncMs);
+                    this._scheduleFullCatalogWrite(fullProducts, effectiveSyncMs);
                 }
                 const prev = this.read() || {};
                 const nextHot = {
@@ -794,11 +796,40 @@
                 }
             } catch (e) {}
         },
+        _scheduleFullCatalogWrite(products, lastCatalogSyncMs = 0) {
+            this._idbPending = { products, lastCatalogSyncMs };
+            if (this._idbWriteTimer) {
+                clearTimeout(this._idbWriteTimer);
+                this._idbWriteTimer = null;
+            }
+            // Phase 4 (5,000+ Scale): Debounce 2s + schedule during browser idle time to prevent main-thread jank
+            this._idbWriteTimer = setTimeout(() => {
+                this._idbWriteTimer = null;
+                const flush = () => {
+                    const pending = this._idbPending;
+                    this._idbPending = null;
+                    if (pending && Array.isArray(pending.products)) {
+                        this._writeFullCatalogAsync(pending.products, pending.lastCatalogSyncMs);
+                    }
+                };
+                if (typeof window !== 'undefined' && typeof window.requestIdleCallback === 'function') {
+                    window.requestIdleCallback(flush, { timeout: 3000 });
+                } else {
+                    flush();
+                }
+            }, 2000);
+        },
         async _writeFullCatalogAsync(products, lastCatalogSyncMs = 0) {
             const idb = await this._openCatalogDB();
             if (!idb) return;
             try {
-                const compact = products.map(({ _search, ...rest }) => rest);
+                const compact = new Array(products.length);
+                for (let i = 0; i < products.length; i++) {
+                    const p = products[i];
+                    if (!p) { compact[i] = p; continue; }
+                    const { _search, ...rest } = p;
+                    compact[i] = rest;
+                }
                 const tx = idb.transaction(SOLARIS_CATALOG_STORE, 'readwrite');
                 tx.objectStore(SOLARIS_CATALOG_STORE).put({
                     products: compact,
@@ -960,6 +991,9 @@
     // 3. PURE UTILITIES, FORMATTERS & DOMAIN PROJECTIONS
     // =========================================================================
     const khrFmt = new Intl.NumberFormat('en-US', { maximumFractionDigits: 0 });
+    const fastNameCollator = (typeof Intl !== 'undefined' && typeof Intl.Collator === 'function')
+        ? new Intl.Collator(undefined, { sensitivity: 'base', numeric: true })
+        : { compare: (a, b) => String(a || '').localeCompare(String(b || '')) };
     const formatKHR = (amt) => `៛${khrFmt.format(Math.round(Number(amt) || 0))}`;
     const formatUSD = (khr, rate = 4000) => `$${((Number(khr) || 0) / Math.max(100, Number(rate) || 4000)).toFixed(2)}`;
     const formatDateTime = (ms) => {
@@ -1160,6 +1194,24 @@
         return clean;
     };
 
+    const EMPTY_FROZEN_MAP = Object.freeze({});
+
+    const projectLeanNumericMap = (rawObj, positiveOnly = false) => {
+        if (!rawObj || typeof rawObj !== 'object') return EMPTY_FROZEN_MAP;
+        const keys = Object.keys(rawObj);
+        if (keys.length === 0) return EMPTY_FROZEN_MAP;
+        let out = null;
+        for (let i = 0; i < keys.length; i++) {
+            const k = keys[i];
+            const n = Number(rawObj[k]);
+            if (!isNaN(n) && (!positiveOnly || n > 0)) {
+                if (!out) out = {};
+                out[k] = n;
+            }
+        }
+        return out || EMPTY_FROZEN_MAP;
+    };
+
     const projectCustomerSafeProduct = (raw) => {
         if (!raw || !raw.id) return null;
         const st = String(raw.status || '').trim().toLowerCase();
@@ -1172,7 +1224,7 @@
         const productNote = String(raw.note || raw.b2cNote || raw.shortNote || '').trim();
         const rawStockByShop = (raw.stockByShop && typeof raw.stockByShop === 'object')
             ? raw.stockByShop
-            : (raw.Stockbyshop && typeof raw.Stockbyshop === 'object' ? raw.Stockbyshop : {});
+            : (raw.Stockbyshop && typeof raw.Stockbyshop === 'object' ? raw.Stockbyshop : null);
         const rawCategory = String(raw.category || raw.categoryName || raw.mainCategory || 'General').trim() || 'General';
         const normalizedSubCategory = normalizeSubCategory(
             raw.subCategory || raw.subcategory || raw.subCategoryName || raw.sub_category || ''
@@ -1200,8 +1252,8 @@
             brand: String(raw.brand || raw.vendorName || '').trim(),
             description: String(raw.b2cDescription || raw.description || '').trim(),
             price: Math.max(0, Number(raw.price) || 0),
-            priceByShop: raw.priceByShop && typeof raw.priceByShop === 'object' ? { ...raw.priceByShop } : {},
-            stockByShop: { ...rawStockByShop },
+            priceByShop: projectLeanNumericMap(raw.priceByShop, true),
+            stockByShop: projectLeanNumericMap(rawStockByShop, false),
             imageUrl: String(raw.imageUrl || raw.image || raw.photoUrl || '').trim(),
             b2c: raw.b2c === true,
             b2cPublished: raw.b2cPublished !== false,
@@ -4771,27 +4823,6 @@
         }
     }
 
-    const buildDynamicKHQRPayload = ({
-        bakongAccountId = '',
-        merchantName = '',
-        merchantCity = 'Phnom Penh',
-        currency = 'KHR',
-        amount = 0,
-        billNumber = '',
-        customTs = null
-    }) => {
-        return SolarisB2CKHQR.generateDynamicPayload({
-            bakongAccountId,
-            merchantName,
-            merchantCity,
-            currency,
-            amount,
-            orderRef: billNumber,
-            expMins: 15,
-            customTs
-        });
-    };
-
     const PaymentModal = ({ total, cart = [], products = [], loyaltyRule = null, customer, shop, systemConfig, todaySales = [], activeShift = null, userProfile = null, defaultMethod = 'KHQR', dark = false, b2cMode = false, fulfilmentType = 'pickup', onFulfilmentTypeChange = null, pickupMinutes = 20, onPickupMinutesChange = null, deliveryZoneEta = '25–40 mins', deliveryFeeKHR = 0, customerAreaLabel = '', deliveryAddress = '', onDeliveryAddressChange = null, deliveryNote = '', onDeliveryNoteChange = null, onConfirm, onCancel, isProcessing }) => {
         const hasOwnOpenShift = isShiftOwnedByUser(activeShift, userProfile);
         const [method, setMethod] = useState(() => (b2cMode ? 'KHQR' : (defaultMethod || 'KHQR')));
@@ -4812,7 +4843,6 @@
         const [selectedRewardKey, setSelectedRewardKey] = useState('');
         const [manualDiscount, setManualDiscount] = useState('');
         const [manualDiscountType, setManualDiscountType] = useState('pct');
-        const [loadingVoidCredits, setLoadingVoidCredits] = useState(false);
         const [remoteVoidSales, setRemoteVoidSales] = useState([]);
         const [voidCreditSearch, setVoidCreditSearch] = useState('');
         const [linkedVoidCredit, setLinkedVoidCredit] = useState(null);
@@ -4986,7 +5016,7 @@
         const canClaimFreeReward = !!(customer && loyaltyRule && requiredRedeemPts > 0 && availablePoints >= requiredRedeemPts);
 
         const eligibleCartRewardItems = useMemo(() => {
-            if (!loyaltyRule || !customer || !Array.isArray(cart) || cart.length === 0) return [];
+            if (b2cMode || !loyaltyRule || !customer || !Array.isArray(cart) || cart.length === 0) return [];
             const maxPrice = Number(loyaltyRule.maxRewardPriceKhr) || Infinity;
             const eligibleIds = Array.isArray(loyaltyRule.eligibleProductIds) ? loyaltyRule.eligibleProductIds : [];
             return cart
@@ -4995,10 +5025,10 @@
                     return price > 0 && price <= maxPrice && (eligibleIds.length === 0 || eligibleIds.includes(item.productId));
                 })
                 .sort((a, b) => (Number(b.price) || 0) - (Number(a.price) || 0));
-        }, [loyaltyRule, customer, cart]);
+        }, [b2cMode, loyaltyRule, customer, cart]);
 
         const eligibleCatalogRewardProducts = useMemo(() => {
-            if (!loyaltyRule || !customer || !Array.isArray(products) || products.length === 0) return [];
+            if (b2cMode || !loyaltyRule || !customer || !Array.isArray(products) || products.length === 0) return [];
             const maxPrice = Number(loyaltyRule.maxRewardPriceKhr) || Infinity;
             const eligibleIds = Array.isArray(loyaltyRule.eligibleProductIds) ? loyaltyRule.eligibleProductIds : [];
             const inCartIds = new Set((cart || []).map(i => i.productId));
@@ -5010,7 +5040,7 @@
                 })
                 .sort((a, b) => getEffectiveShopPrice(b, shop?.id) - getEffectiveShopPrice(a, shop?.id))
                 .slice(0, 40);
-        }, [loyaltyRule, customer, products, cart, shop?.id]);
+        }, [b2cMode, loyaltyRule, customer, products, cart, shop?.id]);
 
         useEffect(() => {
             if (eligibleCartRewardItems.length > 0) {
@@ -5063,9 +5093,9 @@
         const billAfterDiscount = Math.max(0, effectiveGrossTotal - totalDiscount);
 
         useEffect(() => {
-            if (!shop?.id) return;
+            // Phase 1 (Fix B1): Skip POS-only Void Credit /sales query in B2C checkout (saves up to 100 reads/checkout)
+            if (!shop?.id || b2cMode) return;
             let active = true;
-            setLoadingVoidCredits(true);
             db.collection('sales')
                 .where('shopId', '==', shop.id)
                 .limit(100)
@@ -5075,15 +5105,12 @@
                     const list = snap.docs.map(d => ({ id: d.id, ...d.data() }));
                     setRemoteVoidSales(list);
                 })
-                .catch(() => {})
-                .finally(() => {
-                    if (active) setLoadingVoidCredits(false);
-                });
+                .catch(() => {});
             return () => { active = false; };
-        }, [shop?.id]);
+        }, [shop?.id, b2cMode]);
 
         const openVoidCredits = useMemo(() => {
-            if (!shop?.id) return [];
+            if (b2cMode || !shop?.id) return [];
             const mergedById = new Map();
             const ingestList = (arr) => {
                 (arr || []).forEach(s => {
@@ -5143,9 +5170,10 @@
             });
 
             return credits.sort((a, b) => (safeToDate(b.voidedAt)?.getTime() || 0) - (safeToDate(a.voidedAt)?.getTime() || 0));
-        }, [shop?.id, todaySales, remoteVoidSales]);
+        }, [b2cMode, shop?.id, todaySales, remoteVoidSales]);
 
         const filteredVoidCredits = useMemo(() => {
+            if (b2cMode || openVoidCredits.length === 0) return [];
             const q = voidCreditSearch.trim().toLowerCase();
             if (!q) return openVoidCredits;
             return openVoidCredits.filter(c =>
@@ -5155,8 +5183,7 @@
                 c.voidReason.toLowerCase().includes(q) ||
                 String(c.creditAmount).includes(q)
             );
-        }, [openVoidCredits, voidCreditSearch]);
-
+        }, [b2cMode, openVoidCredits, voidCreditSearch]);
         // Strict No-Refund Policy Gate: New Bill After Discount MUST be >= Voided Credit Amount
         const linkedVoidCreditAmount = linkedVoidCredit ? linkedVoidCredit.creditAmount : 0;
         const isBelowVoidCredit = Boolean(linkedVoidCredit && billAfterDiscount < linkedVoidCreditAmount);
@@ -5194,13 +5221,13 @@
         };
 
         const previewPointsEarned = useMemo(() => {
-            if (!customer || netTotal <= 0) return 0;
+            if (b2cMode || !customer || netTotal <= 0) return 0;
             if (loyaltyRule && Number(loyaltyRule.spendAmountKhr) > 0 && Number(loyaltyRule.earnPoints) > 0) {
                 return Math.floor(netTotal / Number(loyaltyRule.spendAmountKhr)) * Number(loyaltyRule.earnPoints);
             }
             const legacyRate = parseFloat(systemConfig?.loyaltyRate) || 0;
             return legacyRate > 0 ? Math.floor(netTotal * (legacyRate / 100)) : 0;
-        }, [customer, netTotal, loyaltyRule, systemConfig?.loyaltyRate]);
+        }, [b2cMode, customer, netTotal, loyaltyRule, systemConfig?.loyaltyRate]);
 
         const previewEndingPoints = Math.max(0, availablePoints - effectivePointsUsed + previewPointsEarned);
 
@@ -5445,13 +5472,14 @@
                 if (generated) return generated;
             }
             if (!resolvedBakongId) return '';
-            return buildDynamicKHQRPayload({
+            return SolarisB2CKHQR.generateDynamicPayload({
                 bakongAccountId: resolvedBakongId,
                 merchantName: accountName,
                 merchantCity: extractedEmvMeta.merchantCity || 'Phnom Penh',
                 currency: khqrCurrency,
                 amount: targetAmt,
-                billNumber: billRef,
+                orderRef: billRef,
+                expMins: 15,
                 customTs: { createdAtMs: khqrInitiatedAt, expiresAtMs: khqrExpiresAt }
             });
         }, [isWaitingPaywaySecrets, cfg?.baseEmvPayload, cfg?.khrEmvPayload, cfg?.usdEmvPayload, cfg?.qrValidMinutes, khrAccount, usdAccount, resolvedBakongId, khqrCurrency, usdEquivalent, khqrDueKhr, billRef, khqrInitiatedAt, khqrExpiresAt, accountName, extractedEmvMeta.merchantCity]);
@@ -6247,6 +6275,9 @@
         };
 
         const smartChange = useMemo(() => {
+            if (b2cMode || method !== 'Cash' || change <= 0) {
+                return { usdBills: 0, roundedKhrRemainder: 0, usdNotesHint: [], khrNotesHint: [] };
+            }
             const roundedTotalKhr = Math.max(0, Math.round(change / 100) * 100);
             const usdBills = validRate > 0 ? Math.floor(roundedTotalKhr / validRate) : 0;
             const rawRemainder = Math.max(0, roundedTotalKhr - (usdBills * validRate));
@@ -6271,7 +6302,7 @@
             const khrNotesHint = breakNotes(khrBase, [100000, 50000, 20000, 10000, 5000, 2000, 1000, 500, 100], d => `៛${khrFormatter.format(d)}`);
 
             return { usdBills, roundedKhrRemainder, usdNotesHint, khrNotesHint };
-        }, [change, validRate, changeMode]);
+        }, [b2cMode, method, change, validRate, changeMode]);
 
         return (
             <div
@@ -7855,9 +7886,13 @@
         const [syncedReportBranchFilter, setSyncedReportBranchFilter] = useState('all');
         const [posCatalogShopId, setPosCatalogShopId] = useState('');
         const [posCatalogSearch, setPosCatalogSearch] = useState('');
+        const debouncedPosCatalogSearch = useDebounce(posCatalogSearch, 150);
         const [posCatalogStockFilter, setPosCatalogStockFilter] = useState('all'); // 'all' | 'in_stock' | 'low_stock' | 'out_of_stock'
+        const [posCatalogVisibleLimit, setPosCatalogVisibleLimit] = useState(50);
         const [showEnableB2cModal, setShowEnableB2cModal] = useState(false);
         const [enableB2cSearch, setEnableB2cSearch] = useState('');
+        const debouncedEnableB2cSearch = useDebounce(enableB2cSearch, 150);
+        const [enableB2cVisibleLimit, setEnableB2cVisibleLimit] = useState(50);
         const [dark, setDark] = useState(false);
         const [greetingMeta, setGreetingMeta] = useState(getTimeGreeting);
 
@@ -7865,7 +7900,6 @@
         const [appName, setAppName] = useState(() => INITIAL_SWR_CACHE?.appName || 'Solaris Store');
         const [dataSourceMode, setDataSourceMode] = useState('connecting'); // 'connecting' | 'live' | 'sandbox'
         const [syncWatchdogStatus, setSyncWatchdogStatus] = useState('idle'); // 'idle' | 'fetching' | 'slow' | 'timeout' | 'offline' | 'permission' | 'live'
-        const [deltaSyncActive, setDeltaSyncActive] = useState(false);
         const [syncRetryNonce, setSyncRetryNonce] = useState(0);
         const autoRetryCountRef = useRef(0);
         const autoRetryTimerRef = useRef(null);
@@ -7879,7 +7913,6 @@
         const [products, setProducts] = useState(() => Array.isArray(INITIAL_SWR_CACHE?.products) ? INITIAL_SWR_CACHE.products : []);
         const [catalogHydrated, setCatalogHydrated] = useState(() => Array.isArray(INITIAL_SWR_CACHE?.products) && INITIAL_SWR_CACHE.products.length > 0);
         const [frontStoreReady, setFrontStoreReady] = useState(false);
-        const [backOfficeSyncState, setBackOfficeSyncState] = useState('idle'); // 'idle' | 'syncing' | 'ready'
         const [isStorefrontStreamPaused, setIsStorefrontStreamPaused] = useState(false);
         const [banners, setBanners] = useState(() =>
             Array.isArray(INITIAL_SWR_CACHE?.banners) ? INITIAL_SWR_CACHE.banners : []
@@ -7924,10 +7957,7 @@
         const [showInstallModal, setShowInstallModal] = useState(false);
         const [installingApp, setInstallingApp] = useState(false);
         const [pwaState, setPwaState] = useState(() => window.SolarisB2CPWAManager?.getState() || { isInstalled: false });
-        const [activeKhqrOrder, setActiveKhqrOrder] = useState(null);
         const [completedOrderTicket, setCompletedOrderTicket] = useState(null);
-        const [khqrCurrency, setKhqrCurrency] = useState('KHR');
-        const [qrLibReady, setQrLibReady] = useState(() => typeof window.qrcode === 'function');
         const [submittingOrder, setSubmittingOrder] = useState(false);
         const [checkoutForm, setCheckoutForm] = useState({
             fulfilmentType: 'pickup',
@@ -7983,14 +8013,6 @@
             : authMode === 'public'
                 ? 'public'
                 : '';
-        // Normalize authFetchKey so upgrading from 'public' -> 'anonymous' or 'employee' automatically triggers a clean re-sync
-        const authFetchKey = authMode === 'employee'
-            ? `employee:${authUser?.uid || employeeProfile?.uid || ''}`
-            : authMode === 'anonymous'
-                ? 'anonymous'
-                : authMode === 'public'
-                    ? 'public'
-                    : '';
 
         const handleRetrySmartFetch = useCallback(() => {
             if (autoRetryTimerRef.current) {
@@ -8101,7 +8123,7 @@
             };
 
             const evaluateVisibility = () => {
-                const isProtectedSession = showCheckoutModal || Boolean(activeKhqrOrder) || activeView === 'pos_queue';
+                const isProtectedSession = showCheckoutModal || activeView === 'pos_queue';
                 if (document.visibilityState === 'hidden' && !isProtectedSession) {
                     clearPauseTimer();
                     pauseTimer = setTimeout(() => {
@@ -8130,7 +8152,7 @@
                 document.removeEventListener('visibilitychange', evaluateVisibility);
                 window.removeEventListener('focus', evaluateVisibility);
             };
-        }, [showCheckoutModal, activeKhqrOrder, activeView]);
+        }, [showCheckoutModal, activeView]);
 
         // Smart Device Location Auto-Detection (calculates live distance to nearest shop on load + watches movement)
         useEffect(() => {
@@ -8317,7 +8339,6 @@
 
             setDataSourceMode('connecting');
             setSyncWatchdogStatus('fetching');
-            setDeltaSyncActive(false);
 
             const classifySyncFailure = (errors) => {
                 if (typeof navigator !== 'undefined' && navigator.onLine === false) return 'offline';
@@ -8390,7 +8411,6 @@
                     SolarisPerfTelemetry.markOneShot(fetchedShopsCount, fetchedProductsCount);
                     SolarisPerfTelemetry.markDeltaSync();
                     setDataSourceMode('live');
-                    setDeltaSyncActive(true);
                     setSyncWatchdogStatus(hadFailure ? failureKind : 'live');
                 } else {
                     setCatalogHydrated(true);
@@ -8487,7 +8507,6 @@
                         } else {
                             setDataSourceMode('live');
                             setSyncWatchdogStatus('live');
-                            setDeltaSyncActive(true);
                         }
                     }, (err) => {
                         if (cancelled) return;
@@ -8599,7 +8618,6 @@
                             } else {
                                 setDataSourceMode('live');
                                 setSyncWatchdogStatus('live');
-                                setDeltaSyncActive(true);
                             }
                         }, (err) => {
                             if (cancelled) return;
@@ -8650,14 +8668,10 @@
 
         const needFullPosProducts = isDbReady && isEmployeeMode && Boolean(employeeProfile) && activeView === 'pos_queue' && posTab === 'catalog';
         useEffect(() => {
-            if (!needFullPosProducts) {
-                setBackOfficeSyncState('idle');
-                return;
-            }
+            if (!needFullPosProducts) return;
             let cancelled = false;
             const fullProductsMap = new Map();
             let hasInitialFullProducts = false;
-            setBackOfficeSyncState('syncing');
 
             const unsub = b2cDb.collection('products').onSnapshot(snap => {
                 if (cancelled) return;
@@ -8684,10 +8698,7 @@
                 const nextList = Array.from(fullProductsMap.values());
                 setProducts(nextList);
                 setCatalogHydrated(true);
-                setBackOfficeSyncState('ready');
-            }, () => {
-                if (!cancelled) setBackOfficeSyncState('ready');
-            });
+            }, () => {});
 
             return () => {
                 cancelled = true;
@@ -8706,8 +8717,7 @@
 
         // [ANCHOR: STAFF_AND_CUSTOMER_ORDERS_STREAM — Phase 1A: Priority Unblocked Staff b2c_orders Stream (Newest 100 + Warm Toggle)]
         const isStaffOrderStream = authMode === 'employee';
-        const needOrdersStream = isStaffOrderStream ||
-            (Boolean(customerAccount?.id) && (activeView === 'orders' || Boolean(activeKhqrOrder)));
+        const needOrdersStream = isStaffOrderStream || (Boolean(customerAccount?.id) && activeView === 'orders');
         const canAttachOrdersStream = isDbReady && needOrdersStream && (isStaffOrderStream || frontStoreReady);
 
         useEffect(() => {
@@ -8872,17 +8882,28 @@
 
         const activeShop = activeShopEval?.shop || null;
 
-        useEffect(() => {
-            if (evaluatedShops.length === 0) return;
-            const currentValid = selectedShopId && evaluatedShops.some(ev => ev.shop.id === selectedShopId);
-            if (!currentValid || (!userManuallySelectedShopRef.current && customerCoords && evaluatedShops[0]?.shop?.id !== selectedShopId)) {
-                const nextId = evaluatedShops[0]?.shop?.id || '';
-                if (nextId && nextId !== selectedShopId) {
-                    setSelectedShopId(nextId);
-                    SolarisSWRCache.writeSelectedShopId(nextId);
+        // Phase 4 (5,000+ Scale): Branch-scoped reservation map with stable reference
+        // Reservations at other branches never trigger a 5,000-item storefront re-filter
+        const activeBranchResCacheRef = useRef({ key: '', map: new Map() });
+        const activeBranchReservationMap = useMemo(() => {
+            const shopId = activeShop?.id || '';
+            if (!shopId) return activeBranchResCacheRef.current.map;
+            const prefix = `${shopId}__`;
+            const entries = [];
+            activeReservationMap.forEach((qty, key) => {
+                if (key.startsWith(prefix) && qty > 0) {
+                    entries.push([key, qty]);
                 }
+            });
+            entries.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+            const sig = `${shopId}|${entries.map(([k, q]) => `${k}:${q}`).join(',')}`;
+            if (activeBranchResCacheRef.current.key === sig) {
+                return activeBranchResCacheRef.current.map;
             }
-        }, [evaluatedShops, selectedShopId, customerCoords]);
+            const nextMap = new Map(entries);
+            activeBranchResCacheRef.current = { key: sig, map: nextMap };
+            return nextMap;
+        }, [activeShop?.id, activeReservationMap]);
 
         useEffect(() => {
             if (!activeShop?.id) {
@@ -8915,9 +8936,36 @@
             setSelectedShopId(shop.id);
             SolarisSWRCache.writeSelectedShopId(shop.id);
             setShowShopModal(false);
+
+            // Phase 1 (Fix B3): Reconcile cart stock & branch pricing immediately on branch switch
+            let removedCount = 0;
+            let clampedCount = 0;
+            setCart(prevCart => {
+                if (!Array.isArray(prevCart) || prevCart.length === 0) return prevCart;
+                const nextCart = [];
+                prevCart.forEach(item => {
+                    const prod = productsById.get(item.productId);
+                    const avail = prod ? computeSellableQty(prod, shop.id, activeReservationMap) : 0;
+                    const livePrice = prod ? getShopPrice(prod, shop.id) : item.unitPrice;
+                    if (avail <= 0) {
+                        removedCount += 1;
+                    } else if (item.quantity > avail) {
+                        clampedCount += 1;
+                        nextCart.push({ ...item, quantity: avail, unitPrice: livePrice });
+                    } else {
+                        nextCart.push({ ...item, unitPrice: livePrice });
+                    }
+                });
+                return nextCart;
+            });
+
             SolarisPerfTelemetry.markBranchSwitch(performance.now() - t0, shop.name || shop.id);
-            showToast(`Switched branch to ${shop.name}.`, 'success');
-        }, [showToast]);
+            if (removedCount > 0 || clampedCount > 0) {
+                showToast(`Switched to ${shop.name} — cart adjusted for live branch stock.`, 'info');
+            } else {
+                showToast(`Switched branch to ${shop.name}.`, 'success');
+            }
+        }, [productsById, activeReservationMap, showToast]);
 
         useEffect(() => {
             if (cart.length === 0) return;
@@ -8963,46 +9011,51 @@
             return count;
         }, [products]);
 
+        const hiddenNonB2cCount = Math.max(0, products.length - b2cCatalogCount);
+
+        useEffect(() => {
+            setPosCatalogVisibleLimit(50);
+        }, [posCatalogShopId, debouncedPosCatalogSearch, posCatalogStockFilter, posTab]);
+
+        useEffect(() => {
+            setEnableB2cVisibleLimit(50);
+        }, [debouncedEnableB2cSearch, showEnableB2cModal]);
+
         const posCatalogRows = useMemo(() => {
             if (activeView !== 'pos_queue' || posTab !== 'catalog' || !activePosCatalogShop) return [];
             const shopId = activePosCatalogShop.id;
-            return products
-                .filter(p => p && p.b2c === true)
-                .map(prod => {
-                    const unitPrice = getShopPrice(prod, shopId);
-                    const reservedQty = activeReservationMap.get(`${shopId}__${prod.id}`) || 0;
-                    const sellableQty = computeSellableQty(prod, shopId, activeReservationMap);
-                    const availableB2cBranches = b2cPlatformShops
-                        .map(sh => ({
-                            id: sh.id,
-                            name: sh.name || sh.id,
-                            qty: computeSellableQty(prod, sh.id, activeReservationMap)
-                        }))
-                        .filter(br => br.qty > 0);
-                    return {
-                        prod,
-                        unitPrice,
-                        reservedQty,
-                        sellableQty,
-                        isOutOfStock: sellableQty <= 0,
-                        availableB2cBranches
-                    };
-                })
-                .sort((a, b) => a.prod.name.localeCompare(b.prod.name));
-        }, [activeView, posTab, products, activePosCatalogShop, b2cPlatformShops, activeReservationMap]);
+            const rows = [];
+            for (let i = 0; i < products.length; i++) {
+                const prod = products[i];
+                if (!prod || prod.b2c !== true) continue;
+                const unitPrice = getShopPrice(prod, shopId);
+                const reservedQty = activeReservationMap.get(`${shopId}__${prod.id}`) || 0;
+                const sellableQty = computeSellableQty(prod, shopId, activeReservationMap);
+                rows.push({
+                    prod,
+                    unitPrice,
+                    reservedQty,
+                    sellableQty,
+                    isOutOfStock: sellableQty <= 0
+                });
+            }
+            rows.sort((a, b) => fastNameCollator.compare(a.prod.name, b.prod.name));
+            return rows;
+        }, [activeView, posTab, products, activePosCatalogShop, activeReservationMap]);
 
         const posCatalogSummary = useMemo(() => {
             let inStock = 0;
             let lowStock = 0;
             let outOfStock = 0;
-            posCatalogRows.forEach(row => {
+            for (let i = 0; i < posCatalogRows.length; i++) {
+                const row = posCatalogRows[i];
                 if (row.isOutOfStock) {
                     outOfStock += 1;
                 } else {
                     inStock += 1;
                     if (row.sellableQty <= 5) lowStock += 1;
                 }
-            });
+            }
             return {
                 total: posCatalogRows.length,
                 inStock,
@@ -9012,7 +9065,7 @@
         }, [posCatalogRows]);
 
         const filteredPosCatalogRows = useMemo(() => {
-            const q = posCatalogSearch.trim().toLowerCase();
+            const q = debouncedPosCatalogSearch.trim().toLowerCase();
             return posCatalogRows.filter(row => {
                 if (posCatalogStockFilter === 'in_stock' && row.isOutOfStock) return false;
                 if (posCatalogStockFilter === 'low_stock' && (row.isOutOfStock || row.sellableQty > 5)) return false;
@@ -9020,30 +9073,54 @@
                 if (q && !(row.prod._search || buildProductSearchIndex(row.prod)).includes(q)) return false;
                 return true;
             });
-        }, [posCatalogRows, posCatalogSearch, posCatalogStockFilter]);
+        }, [posCatalogRows, debouncedPosCatalogSearch, posCatalogStockFilter]);
+
+        // Phase 3 (5,000+ Scale): Compute per-branch availability strictly for the visible paginated slice (50 rows)
+        const renderedPosCatalogRows = useMemo(() => {
+            const slice = filteredPosCatalogRows.slice(0, posCatalogVisibleLimit);
+            return slice.map(row => ({
+                ...row,
+                availableB2cBranches: b2cPlatformShops
+                    .map(sh => ({
+                        id: sh.id,
+                        name: sh.name || sh.id,
+                        qty: computeSellableQty(row.prod, sh.id, activeReservationMap)
+                    }))
+                    .filter(br => br.qty > 0)
+            }));
+        }, [filteredPosCatalogRows, posCatalogVisibleLimit, b2cPlatformShops, activeReservationMap]);
+
+        const remainingPosCatalogCount = Math.max(0, filteredPosCatalogRows.length - renderedPosCatalogRows.length);
 
         const hiddenNonB2cProducts = useMemo(() => {
-            if (activeView !== 'pos_queue' || posTab !== 'catalog') return [];
+            if (!showEnableB2cModal || activeView !== 'pos_queue' || posTab !== 'catalog') return [];
             const shopId = activePosCatalogShop?.id || '';
-            const q = enableB2cSearch.trim().toLowerCase();
-            return products
-                .filter(p => p && p.b2c !== true)
-                .filter(p => !q || (p._search || buildProductSearchIndex(p)).includes(q))
-                .map(prod => ({
+            const q = debouncedEnableB2cSearch.trim().toLowerCase();
+            const rows = [];
+            for (let i = 0; i < products.length; i++) {
+                const prod = products[i];
+                if (!prod || prod.b2c === true) continue;
+                if (q && !(prod._search || buildProductSearchIndex(prod)).includes(q)) continue;
+                rows.push({
                     prod,
                     unitPrice: getShopPrice(prod, shopId),
                     sellableQty: shopId ? computeSellableQty(prod, shopId, activeReservationMap) : 0
-                }))
-                .sort((a, b) => a.prod.name.localeCompare(b.prod.name));
-        }, [activeView, posTab, products, enableB2cSearch, activePosCatalogShop, activeReservationMap]);
+                });
+            }
+            rows.sort((a, b) => fastNameCollator.compare(a.prod.name, b.prod.name));
+            return rows;
+        }, [showEnableB2cModal, activeView, posTab, products, debouncedEnableB2cSearch, activePosCatalogShop, activeReservationMap]);
 
-        // Front Store View Eligible Products & Unified Category Tree
         const branchEligibleProducts = useMemo(() => {
-            if (!activeShop) return [];
-            return products
-                .filter(p => p && p.b2c === true && p.b2cPublished !== false)
-                .filter(p => computeSellableQty(p, activeShop.id, activeReservationMap) > 0);
-        }, [products, activeShop, activeReservationMap]);
+            if (!activeShop?.id) return [];
+            const shopId = activeShop.id;
+            return (products || []).filter(p =>
+                p &&
+                p.b2c === true &&
+                p.b2cPublished !== false &&
+                computeSellableQty(p, shopId, activeBranchReservationMap) > 0
+            );
+        }, [products, activeShop?.id, activeBranchReservationMap]);
 
         const combinedCategoryGroups = useMemo(() => {
             const groupMap = new Map();
@@ -9056,28 +9133,27 @@
                     if (subKey) generalSubs.set(subKey, (generalSubs.get(subKey) || 0) + 1);
                     return;
                 }
-                let entry = groupMap.get(mainKey);
-                if (!entry) {
-                    entry = { value: mainKey, label: mainKey, count: 0, subs: new Map() };
-                    groupMap.set(mainKey, entry);
+                if (!groupMap.has(mainKey)) {
+                    groupMap.set(mainKey, { value: mainKey, label: mainKey, count: 0, subs: new Map() });
                 }
+                const entry = groupMap.get(mainKey);
                 entry.count += 1;
                 if (subKey) entry.subs.set(subKey, (entry.subs.get(subKey) || 0) + 1);
             });
 
             const mainGroups = Array.from(groupMap.values())
-                .sort((a, b) => a.label.localeCompare(b.label))
+                .sort((a, b) => fastNameCollator.compare(a.label, b.label))
                 .map(g => ({
                     value: g.value,
                     label: g.label,
                     count: g.count,
                     subCategories: Array.from(g.subs.entries())
-                        .sort((a, b) => a[0].localeCompare(b[0]))
+                        .sort((a, b) => fastNameCollator.compare(a[0], b[0]))
                         .map(([val, cnt]) => ({ value: val, label: val, count: cnt }))
                 }));
 
             const generalSubList = Array.from(generalSubs.entries())
-                .sort((a, b) => a[0].localeCompare(b[0]))
+                .sort((a, b) => fastNameCollator.compare(a[0], b[0]))
                 .map(([val, cnt]) => ({ value: val, label: val, count: cnt }));
 
             return { totalCount: branchEligibleProducts.length, generalSubList, mainGroups };
@@ -12191,9 +12267,9 @@
                                                         >
                                                             <i className="fas fa-plus text-[10px]"></i>
                                                             <span>Enable B2C Product</span>
-                                                            {hiddenNonB2cProducts.length > 0 && (
+                                                            {hiddenNonB2cCount > 0 && (
                                                                 <span className="px-1.5 py-0.5 rounded-full bg-white/20 text-[10px] font-black tabular-nums">
-                                                                    {hiddenNonB2cProducts.length}
+                                                                    {hiddenNonB2cCount}
                                                                 </span>
                                                             )}
                                                         </button>
@@ -12323,7 +12399,7 @@
                                                                         </tr>
                                                                     </thead>
                                                                     <tbody className={`divide-y ${dark ? 'divide-slate-800/80' : 'divide-slate-200/70'}`}>
-                                                                        {filteredPosCatalogRows.map(({ prod, unitPrice, sellableQty, reservedQty, isOutOfStock, availableB2cBranches }) => (
+                                                                        {renderedPosCatalogRows.map(({ prod, unitPrice, sellableQty, reservedQty, isOutOfStock, availableB2cBranches }) => (
                                                                             <tr
                                                                                 key={prod.id}
                                                                                 className={`transition ${
@@ -12441,6 +12517,22 @@
                                                                     </tbody>
                                                                 </table>
                                                             </div>
+                                                            <div className={`px-3.5 py-2.5 border-t flex flex-wrap items-center justify-between gap-2 text-xs ${
+                                                                dark ? 'bg-slate-950/80 border-slate-800 text-slate-300' : 'bg-slate-50 border-slate-200 text-slate-600'
+                                                            }`}>
+                                                                <span className="font-semibold tabular-nums">
+                                                                    Showing <strong>{renderedPosCatalogRows.length}</strong> of <strong>{filteredPosCatalogRows.length}</strong> B2C products
+                                                                </span>
+                                                                {remainingPosCatalogCount > 0 && (
+                                                                    <button
+                                                                        type="button"
+                                                                        onClick={() => setPosCatalogVisibleLimit(prev => prev + 50)}
+                                                                        className="min-h-[34px] px-3.5 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-extrabold shadow-xs transition active:scale-95"
+                                                                    >
+                                                                        Load More (+50 • {remainingPosCatalogCount} remaining)
+                                                                    </button>
+                                                                )}
+                                                            </div>
                                                         </div>
                                                     )}
                                                 </>
@@ -12527,12 +12619,20 @@
                                             ) : (
                                                 <div className="space-y-2 max-h-[60vh] overflow-y-auto pr-1">
                                                     {auditLogs.map(log => (
-                                                        <div key={log.id} className={`p-3 rounded-2xl border flex items-center justify-between gap-2 text-xs ${dark ? 'bg-slate-950 border-slate-800' : 'bg-slate-50 border-slate-200'}`}>
-                                                            <div className="min-w-0">
-                                                                <div className="font-extrabold truncate">{log.action}</div>
-                                                                <div className="text-[11px] opacity-65 truncate">{log.actorName} ({log.actorRole})</div>
+                                                        <div key={log.id} className={`p-3 rounded-2xl border flex flex-wrap items-center justify-between gap-2 text-xs ${dark ? 'bg-slate-950 border-slate-800' : 'bg-slate-50 border-slate-200'}`}>
+                                                            <div className="min-w-0 flex-1">
+                                                                <div className="flex items-center gap-2 flex-wrap">
+                                                                    <span className="px-2 py-0.5 rounded-lg bg-blue-600/15 text-blue-600 dark:text-blue-400 font-mono text-[10px] font-black">{log.action}</span>
+                                                                    <span className="font-bold">{log.actorName || 'Staff'}</span>
+                                                                    {log.actorRole && <span className="text-[10px] opacity-60 uppercase">({log.actorRole})</span>}
+                                                                </div>
+                                                                {log.details && Object.keys(log.details).length > 0 && (
+                                                                    <div className="text-[10.5px] font-mono opacity-65 mt-1 truncate">
+                                                                        {JSON.stringify(log.details)}
+                                                                    </div>
+                                                                )}
                                                             </div>
-                                                            <span className="text-[10px] opacity-65 shrink-0">{formatDateTime(log.createdAtMs)}</span>
+                                                            <span className="text-[10.5px] opacity-60 whitespace-nowrap">{formatDateTime(log.createdAtMs)}</span>
                                                         </div>
                                                     ))}
                                                 </div>
@@ -12545,154 +12645,76 @@
                     )}
                 </main>
 
-                {/* STOREFRONT FOOTER — CLICK "2027" LABEL TO LOGIN / TOGGLE BACK OFFICE */}
-                {!isPosLoggedIn && (
-                    <footer className={`w-full max-w-[1440px] mx-auto px-3 sm:px-6 pb-24 md:pb-6 pt-2 text-center border-t ${
-                        dark ? 'border-slate-800/70 text-slate-400' : 'border-slate-200/80 text-slate-500'
+                {/* Subtle Footer with POS Staff Access */}
+                <footer className="w-full max-w-[1440px] mx-auto px-4 sm:px-6 pb-24 md:pb-6 pt-2 flex flex-wrap items-center justify-between gap-2 text-[11px] opacity-65">
+                    <span>© {new Date().getFullYear()} {appName} • Live Branch Commerce</span>
+                    <button
+                        type="button"
+                        onClick={() => {
+                            if (authMode === 'employee' && employeeProfile) {
+                                setActiveView(activeView === 'pos_queue' ? 'store' : 'pos_queue');
+                            } else {
+                                setLoginError('');
+                                setShowStaffLoginModal(true);
+                            }
+                        }}
+                        className="inline-flex items-center gap-1.5 font-bold hover:text-blue-600 transition"
+                    >
+                        <i className="fas fa-user-shield text-[10px]"></i>
+                        <span>{authMode === 'employee' && employeeProfile ? (activeView === 'pos_queue' ? 'Back to Storefront' : 'POS Back Office') : 'Staff Login'}</span>
+                    </button>
+                </footer>
+
+                {/* Mobile Sticky Bottom Bar (Catalog / Ticket Cart / Instant Checkout) */}
+                {isStorefront && (
+                    <div className={`md:hidden fixed bottom-0 inset-x-0 z-40 border-t px-3 pt-2 pb-safe backdrop-blur-md ${
+                        dark ? 'bg-slate-950/95 border-slate-800' : 'bg-white/95 border-slate-200 shadow-[0_-8px_24px_rgba(15,23,42,0.08)]'
                     }`}>
-                        <div className="py-3 text-[11px] sm:text-xs font-medium flex items-center justify-center flex-wrap gap-1">
-                            <span>&copy;</span>
+                        <div className="flex items-center gap-2">
                             <button
                                 type="button"
-                                onClick={() => (authMode === 'employee' && employeeProfile)
-                                    ? setActiveView(v => v === 'pos_queue' ? 'store' : 'pos_queue')
-                                    : (setLoginError(''), setShowStaffLoginModal(true))
-                                }
-                                title={authMode === 'employee' ? 'Open POS Back Office' : 'Back Office Staff Login'}
-                                className={`px-1 py-0.5 rounded font-bold transition cursor-pointer ${
-                                    dark
-                                        ? 'text-slate-300 hover:text-blue-400 focus:text-blue-400'
-                                        : 'text-slate-700 hover:text-blue-600 focus:text-blue-600'
-                                }`}
-                            >
-                                2027
-                            </button>
-                            <span>{appName}. All rights reserved.</span>
-                        </div>
-                    </footer>
-                )}
-
-                {/* MOBILE STICKY BOTTOM ACTION BAR: CATALOG • CART • DYNAMIC (SIGN IN / CHECKOUT) */}
-                {!isPosLoggedIn && (
-                    <nav className={`md:hidden fixed bottom-0 left-0 right-0 z-40 border-t backdrop-blur-md px-2.5 pt-2 pb-safe shadow-[0_-8px_24px_rgba(15,23,42,0.12)] ${dark ? 'bg-slate-900/95 border-slate-800' : 'bg-white/95 border-slate-200'}`}>
-                        <div className="grid grid-cols-12 gap-1.5 items-center">
-                            {/* 1. Catalog Tab */}
-                            <button
-                                type="button"
-                                onClick={() => { setActiveView('store'); setMobileStoreTab('catalog'); }}
-                                className={`col-span-3 h-12 rounded-2xl flex flex-col items-center justify-center gap-0.5 transition active:scale-95 ${
-                                    isStorefront && mobileStoreTab === 'catalog'
+                                onClick={() => setMobileStoreTab('catalog')}
+                                className={`flex-1 min-h-[44px] rounded-2xl text-xs font-extrabold flex items-center justify-center gap-1.5 transition ${
+                                    mobileStoreTab === 'catalog'
                                         ? 'bg-blue-600 text-white shadow-sm'
-                                        : dark ? 'bg-slate-800/90 text-slate-300 border border-slate-700/80' : 'bg-slate-100 text-slate-700 border border-slate-200'
+                                        : dark ? 'bg-slate-900 text-slate-300' : 'bg-slate-100 text-slate-700'
                                 }`}
                             >
-                                <i className="fas fa-th-large text-sm"></i>
-                                <span className="text-[10px] font-bold leading-none">Catalog</span>
+                                <i className="fas fa-store text-xs"></i>
+                                <span>Catalog</span>
                             </button>
-
-                            {/* 2. Cart Tab (Live Item Count + Subtotal) */}
                             <button
                                 type="button"
-                                onClick={() => { setActiveView('store'); setMobileStoreTab('cart'); }}
-                                className={`col-span-4 h-12 rounded-2xl px-2 flex items-center justify-center gap-2 transition active:scale-95 ${
-                                    isStorefront && mobileStoreTab === 'cart'
+                                onClick={() => setMobileStoreTab('cart')}
+                                className={`flex-1 min-h-[44px] rounded-2xl text-xs font-extrabold flex items-center justify-center gap-1.5 transition ${
+                                    mobileStoreTab === 'cart'
                                         ? 'bg-blue-600 text-white shadow-sm'
-                                        : dark ? 'bg-slate-800/90 text-slate-200 border border-slate-700/80' : 'bg-slate-100 text-slate-800 border border-slate-200'
+                                        : dark ? 'bg-slate-900 text-slate-300' : 'bg-slate-100 text-slate-700'
                                 }`}
                             >
-                                <div className="relative shrink-0">
-                                    <i className="fas fa-shopping-bag text-sm"></i>
-                                    {cartCount > 0 && (
-                                        <span className={`absolute -top-2 -right-2.5 min-w-[16px] h-4 px-1 rounded-full text-[9px] font-black flex items-center justify-center shadow ${
-                                            isStorefront && mobileStoreTab === 'cart' ? 'bg-amber-400 text-slate-950' : 'bg-rose-500 text-white'
-                                        }`}>
-                                            {cartCount > 99 ? '99+' : cartCount}
-                                        </span>
-                                    )}
-                                </div>
-                                <div className="min-w-0 text-left leading-tight">
-                                    <div className="text-[10px] font-bold opacity-75">Cart</div>
-                                    <div className="text-[11px] font-black tabular-nums truncate">{formatKHR(cartSubtotal)}</div>
-                                </div>
+                                <i className="fas fa-shopping-bag text-xs"></i>
+                                <span>Cart</span>
+                                {cartCount > 0 && (
+                                    <span className="px-1.5 py-0.5 rounded-full bg-rose-500 text-white text-[10px] font-black leading-none tabular-nums">
+                                        {cartCount}
+                                    </span>
+                                )}
                             </button>
-
-                            {/* 3. Dynamic CTA: Sign In (Logged Out) -> Checkout (Logged In) */}
-                            {!customerAccount ? (
+                            {cart.length > 0 && (
                                 <button
                                     type="button"
                                     onClick={handleDynamicCheckoutAction}
-                                    className="col-span-5 h-12 rounded-2xl bg-blue-600 hover:bg-blue-700 text-white font-extrabold text-xs shadow-md shadow-blue-600/25 flex items-center justify-center gap-1.5 px-2 transition active:scale-95"
+                                    className="flex-[1.3] min-h-[44px] px-3 rounded-2xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold shadow-sm flex items-center justify-center gap-1.5 transition active:scale-95"
                                 >
-                                    <i className="fas fa-right-to-bracket text-sm shrink-0"></i>
-                                    <span className="truncate">Sign In</span>
-                                </button>
-                            ) : (
-                                <button
-                                    type="button"
-                                    disabled={cart.length === 0}
-                                    onClick={handleDynamicCheckoutAction}
-                                    className="col-span-5 h-12 rounded-2xl bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 disabled:from-slate-300 disabled:to-slate-300 dark:disabled:from-slate-800 dark:disabled:to-slate-800 disabled:text-slate-500 text-white font-extrabold text-xs shadow-md shadow-emerald-600/25 flex items-center justify-center gap-1.5 px-2 transition active:scale-95"
-                                >
-                                    <i className="fas fa-cash-register text-sm shrink-0"></i>
-                                    <span className="truncate">Checkout</span>
+                                    <i className="fas fa-cash-register text-xs"></i>
+                                    <span className="truncate">{formatKHR(grandTotal)}</span>
                                 </button>
                             )}
                         </div>
-                    </nav>
+                    </div>
                 )}
 
-                {/* ============================================================= */}
-                {/* MODALS & DRAWERS (UNIFIED VIA ModalShell)                     */}
-                {/* ============================================================= */}
-
-                {/* Customer Login Required Popup Alert */}
-                <ModalShell open={Boolean(loginAlertProduct)} onClose={handleCloseLoginAlert} dark={dark} maxWidth="sm:max-w-sm">
-                    <div className="flex items-start justify-between gap-3">
-                        <div className="flex items-center gap-3">
-                            <div className="w-11 h-11 rounded-2xl bg-amber-500/15 text-amber-500 border border-amber-500/30 flex items-center justify-center shrink-0">
-                                <i className="fas fa-user-lock text-lg"></i>
-                            </div>
-                            <div>
-                                <h3 className="font-black text-base leading-tight">Customer Login Required</h3>
-                                <p className="text-[11px] opacity-65 mt-0.5">Account required to add items to cart</p>
-                            </div>
-                        </div>
-                        <button type="button" onClick={handleCloseLoginAlert} className="w-9 h-9 rounded-xl bg-slate-500/10 flex items-center justify-center shrink-0">
-                            <i className="fas fa-times"></i>
-                        </button>
-                    </div>
-
-                    <div className={`p-3.5 rounded-2xl border text-xs leading-relaxed space-y-1.5 ${dark ? 'bg-slate-950 border-slate-800 text-slate-300' : 'bg-slate-50 border-slate-200 text-slate-700'}`}>
-                        <p>
-                            Please <strong>Login</strong> or <strong>Register</strong> a customer account first before adding{' '}
-                            {loginAlertProduct?.name ? <strong className="text-blue-600 dark:text-blue-400">"{loginAlertProduct.name}"</strong> : 'products'}{' '}
-                            to your ticket cart.
-                        </p>
-                        <p className="text-[11px] opacity-70">
-                            Your selected item will be added automatically right after you sign in or register.
-                        </p>
-                    </div>
-
-                    <div className="flex items-center gap-2.5 pt-1">
-                        <button
-                            type="button"
-                            onClick={handleCloseLoginAlert}
-                            className="flex-1 min-h-[44px] py-2.5 px-4 rounded-2xl bg-slate-500/15 hover:bg-slate-500/25 text-xs font-bold transition"
-                        >
-                            Cancel
-                        </button>
-                        <button
-                            type="button"
-                            onClick={handleProceedFromLoginAlert}
-                            className="flex-[1.6] min-h-[44px] py-2.5 px-4 rounded-2xl bg-blue-600 hover:bg-blue-700 text-white text-xs sm:text-sm font-extrabold shadow-md shadow-blue-600/20 flex items-center justify-center gap-2 transition"
-                        >
-                            <i className="fas fa-right-to-bracket"></i>
-                            <span>Login / Register</span>
-                        </button>
-                    </div>
-                </ModalShell>
-
-                {/* Product Quick View Details Modal */}
+                {/* Product Quick View Modal */}
                 <ProductDetailModal
                     product={quickViewProduct}
                     unitPrice={quickViewProduct ? getShopPrice(quickViewProduct, activeShop?.id) : 0}
@@ -12711,272 +12733,33 @@
                     onUpdateQty={updateCartQty}
                 />
 
-                {/* Customer Register / Login / Profile Modal */}
-                <ModalShell open={showCustomerAuthModal} onClose={closeCustomerAuth} dark={dark}>
-                    <div className="flex items-center justify-between">
-                        <div className="flex items-center gap-2.5">
-                            <div className="w-9 h-9 rounded-2xl bg-blue-600/15 text-blue-600 flex items-center justify-center">
-                                <i className={`fas ${customerAuthTab === 'register' ? 'fa-user-plus' : customerAuthTab === 'profile' ? 'fa-user-check' : 'fa-right-to-bracket'}`}></i>
-                            </div>
-                            <div>
-                                <h3 className="font-black text-base leading-tight">
-                                    {customerAuthTab === 'profile' ? 'Customer Account' : customerAuthTab === 'register' ? 'Customer Register' : 'Customer Login'}
-                                </h3>
-                                <div className="text-[11px] opacity-65">{customerAuthTab === 'profile' ? 'Signed in for faster checkout' : 'Phone number & 6-digit PIN'}</div>
-                            </div>
-                        </div>
-                        <button type="button" onClick={closeCustomerAuth} className="w-9 h-9 rounded-xl bg-slate-500/10 flex items-center justify-center"><i className="fas fa-times"></i></button>
-                    </div>
+                {/* Post-Order Confirmation Modal */}
+                <OrderConfirmationModal
+                    order={completedOrderTicket}
+                    shop={completedOrderTicket ? (shopsById.get(completedOrderTicket.shopId) || activeShop) : activeShop}
+                    customerCoords={customerCoords}
+                    dark={dark}
+                    onClose={() => setCompletedOrderTicket(null)}
+                    onBackToStore={() => { setCompletedOrderTicket(null); setActiveView('store'); setMobileStoreTab('catalog'); }}
+                    onViewOrders={() => { setCompletedOrderTicket(null); setActiveView('orders'); }}
+                />
 
-                    {customerAuthTab === 'profile' && customerAccount ? (
-                        <div className="space-y-4">
-                            <div className={`p-4 rounded-2xl border space-y-2 text-xs ${dark ? 'bg-slate-950 border-slate-800' : 'bg-slate-50 border-slate-200'}`}>
-                                <div><div className="text-[10px] font-bold uppercase opacity-60">Customer Name</div><div className="font-extrabold text-sm mt-0.5">{customerAccount.name}</div></div>
-                                <div><div className="text-[10px] font-bold uppercase opacity-60">Phone Number</div><div className="font-bold mt-0.5">{customerAccount.phone}</div></div>
-                                {customerAccount.note && <div><div className="text-[10px] font-bold uppercase opacity-60">Saved Note</div><div className="opacity-85 mt-0.5">{customerAccount.note}</div></div>}
-                            </div>
-                            <div className="flex gap-2">
-                                <button type="button" onClick={() => { closeCustomerAuth(); setActiveView('orders'); }} className="flex-1 min-h-[42px] py-2.5 rounded-2xl bg-blue-600 text-white text-xs font-bold">My Orders</button>
-                                <button type="button" onClick={handleCustomerLogout} className="flex-1 min-h-[42px] py-2.5 rounded-2xl border border-rose-500/40 text-rose-600 text-xs font-bold hover:bg-rose-500/10">Sign Out</button>
-                            </div>
-                        </div>
-                    ) : (
-                        <>
-                            {pendingAddProductRef.current?.name && (
-                                <div className="p-2.5 rounded-2xl bg-blue-600/10 border border-blue-500/30 text-blue-600 dark:text-blue-400 text-[11px] font-bold flex items-center gap-2">
-                                    <i className="fas fa-cart-plus shrink-0"></i>
-                                    <span className="truncate">Login or Register to add "{pendingAddProductRef.current.name}" to your cart.</span>
-                                </div>
-                            )}
-
-                            <div className={`grid grid-cols-2 p-1 rounded-2xl border ${dark ? 'bg-slate-950 border-slate-800' : 'bg-slate-100 border-slate-200'}`}>
-                                {['login', 'register'].map(tab => (
-                                    <button key={tab} type="button" onClick={() => { setCustomerAuthTab(tab); setCustomerAuthError(''); }} className={`min-h-[38px] rounded-xl text-xs font-bold capitalize transition ${customerAuthTab === tab ? 'bg-blue-600 text-white shadow-sm' : 'opacity-70 hover:opacity-100'}`}>
-                                        {tab}
-                                    </button>
-                                ))}
-                            </div>
-
-                            {customerAuthError && (
-                                <div className="p-3 rounded-2xl bg-rose-500/10 border border-rose-500/30 text-rose-600 text-xs font-semibold">
-                                    <i className="fas fa-circle-exclamation mr-1.5"></i>{customerAuthError}
-                                </div>
-                            )}
-
-                            {customerAuthTab === 'login' ? (
-                                <form onSubmit={handleCustomerLogin} className="space-y-3.5">
-                                    <div>
-                                        <label className="block text-xs font-bold mb-1">Phone Number</label>
-                                        <input type="tel" required value={custLoginForm.phone} onChange={e => setCustLoginForm(f => ({ ...f, phone: e.target.value }))} placeholder="e.g. 012 345 678" className={inputClass(dark, 'w-full')} />
-                                    </div>
-                                    <div>
-                                        <div className="flex items-center justify-between mb-1"><label className="text-xs font-bold">6-Digit PIN Code</label><span className="text-[10px] font-bold opacity-60">{custLoginForm.pin.length}/6 digits</span></div>
-                                        <div className="relative">
-                                            <input type={showPinText ? 'text' : 'password'} inputMode="numeric" pattern="[0-9]{6}" maxLength={6} required value={custLoginForm.pin} onChange={e => setCustLoginForm(f => ({ ...f, pin: sanitizeSixDigitPin(e.target.value) }))} placeholder="••••••" className={inputClass(dark, 'w-full pr-11 font-mono tracking-[0.35em]')} />
-                                            <button type="button" onClick={() => setShowPinText(s => !s)} className="absolute right-3 top-1/2 -translate-y-1/2 text-xs opacity-60 hover:opacity-100"><i className={`fas ${showPinText ? 'fa-eye-slash' : 'fa-eye'}`}></i></button>
-                                        </div>
-                                    </div>
-                                    <button type="submit" disabled={customerAuthBusy} className="w-full min-h-[46px] py-3 rounded-2xl bg-blue-600 hover:bg-blue-700 text-white text-xs sm:text-sm font-bold shadow disabled:opacity-60 flex items-center justify-center gap-2 transition">
-                                        {customerAuthBusy && <i className="fas fa-spinner fa-spin"></i>}
-                                        <span>{customerAuthBusy ? (customerAuthStep || 'Signing In...') : 'Sign In'}</span>
-                                    </button>
-                                </form>
-                            ) : (
-                                <form onSubmit={handleCustomerRegister} className="space-y-3">
-                                    <div>
-                                        <label className="block text-xs font-bold mb-1">Customer Name</label>
-                                        <input type="text" required value={custRegisterForm.name} onChange={e => setCustRegisterForm(f => ({ ...f, name: e.target.value }))} placeholder="Full name" className={inputClass(dark, 'w-full')} />
-                                    </div>
-                                    <div>
-                                        <label className="block text-xs font-bold mb-1">Phone Number</label>
-                                        <input type="tel" required value={custRegisterForm.phone} onChange={e => setCustRegisterForm(f => ({ ...f, phone: e.target.value }))} placeholder="e.g. 012 345 678" className={inputClass(dark, 'w-full')} />
-                                    </div>
-                                    <div>
-                                        <div className="flex items-center justify-between mb-1"><label className="text-xs font-bold">PIN Code (6 Digits)</label><span className={`text-[10px] font-bold ${custRegisterForm.pin.length === 6 ? 'text-emerald-600' : 'opacity-60'}`}>{custRegisterForm.pin.length}/6 digits</span></div>
-                                        <div className="relative">
-                                            <input type={showPinText ? 'text' : 'password'} inputMode="numeric" pattern="[0-9]{6}" maxLength={6} required value={custRegisterForm.pin} onChange={e => setCustRegisterForm(f => ({ ...f, pin: sanitizeSixDigitPin(e.target.value) }))} placeholder="6-digit numeric PIN" className={inputClass(dark, 'w-full pr-11 font-mono tracking-[0.35em]')} />
-                                            <button type="button" onClick={() => setShowPinText(s => !s)} className="absolute right-3 top-1/2 -translate-y-1/2 text-xs opacity-60 hover:opacity-100"><i className={`fas ${showPinText ? 'fa-eye-slash' : 'fa-eye'}`}></i></button>
-                                        </div>
-                                    </div>
-                                    <div>
-                                        <div className="flex items-center justify-between gap-2 mb-1">
-                                            <label className="text-xs font-bold">Note <span className="opacity-50 font-normal">(Optional)</span></label>
-                                            <span className="px-2 py-0.5 rounded-full bg-blue-600/15 text-blue-600 dark:text-blue-400 text-[10px] font-extrabold truncate max-w-[190px]" title={`Auto-added note label: B2C+${activeShop?.name || appName}`}>
-                                                Auto: B2C+{activeShop?.name || appName}
-                                            </span>
-                                        </div>
-                                        <textarea rows={2} value={custRegisterForm.note} onChange={e => setCustRegisterForm(f => ({ ...f, note: e.target.value }))} placeholder="Delivery landmark, gate instructions, or preferences..." className={inputClass(dark, 'w-full !min-h-0 resize-none')} />
-                                    </div>
-                                    <button type="submit" disabled={customerAuthBusy} className="w-full min-h-[46px] py-3 rounded-2xl bg-blue-600 hover:bg-blue-700 text-white text-xs sm:text-sm font-bold shadow disabled:opacity-60 flex items-center justify-center gap-2 transition">
-                                        {customerAuthBusy && <i className="fas fa-spinner fa-spin"></i>}
-                                        <span>{customerAuthBusy ? (customerAuthStep || 'Creating Account...') : 'Create Customer Account'}</span>
-                                    </button>
-                                </form>
-                            )}
-                        </>
-                    )}
-                </ModalShell>
-
-                {/* POS Staff Login Modal */}
-                <ModalShell open={showStaffLoginModal} onClose={() => setShowStaffLoginModal(false)} dark={dark}>
-                    <div className="flex items-center justify-between">
-                        <div className="flex items-center gap-2.5">
-                            <div className="w-9 h-9 rounded-2xl bg-blue-600/15 text-blue-600 flex items-center justify-center"><i className="fas fa-user-shield"></i></div>
-                            <div>
-                                <h3 className="font-black text-base leading-tight">POS Staff Login</h3>
-                                <div className="text-[11px] opacity-65">Sign in with your Solaris employee account</div>
-                            </div>
-                        </div>
-                        <button type="button" onClick={() => setShowStaffLoginModal(false)} className="w-9 h-9 rounded-xl bg-slate-500/10 flex items-center justify-center"><i className="fas fa-times"></i></button>
-                    </div>
-                    <StaffLoginForm
-                        dark={dark}
-                        email={loginEmail}
-                        password={loginPassword}
-                        onEmailChange={setLoginEmail}
-                        onPasswordChange={setLoginPassword}
-                        busy={loginBusy}
-                        error={loginError}
-                        onSubmit={handleStaffLogin}
-                    />
-                </ModalShell>
-
-                {/* Branch Selector Modal */}
-                <ModalShell open={showShopModal} onClose={() => setShowShopModal(false)} dark={dark} maxWidth="sm:max-w-lg">
-                    <div className="flex items-center justify-between">
-                        <div>
-                            <h3 className="font-black text-base leading-tight">Select Nearest Branch</h3>
-                            <p className="text-[11px] opacity-65 mt-0.5">
-                                {customerCoords
-                                    ? `Routing from: ${customerAreaLabel || 'Device GPS'}`
-                                    : 'Share GPS or pick an area for live distance & Google Maps routing'}
-                            </p>
-                        </div>
-                        <button type="button" onClick={() => setShowShopModal(false)} className="w-9 h-9 rounded-xl bg-slate-500/10 flex items-center justify-center shrink-0"><i className="fas fa-times"></i></button>
-                    </div>
-                    <div className="flex flex-wrap gap-2">
-                        <button type="button" onClick={handleRequestGPS} className="min-h-[38px] px-3.5 py-2 rounded-xl bg-blue-600 text-white text-xs font-bold flex items-center gap-1.5">
-                            <i className={`fas ${gpsStatus === 'locating' ? 'fa-spinner fa-spin' : 'fa-location-crosshairs'}`}></i>
-                            <span>{gpsStatus === 'locating' ? 'Locating...' : 'Share GPS'}</span>
-                        </button>
-                        {PHNOM_PENH_PRESET_AREAS.map(area => (
-                            <button
-                                key={area.label}
-                                type="button"
-                                onClick={() => {
-                                    userManuallySelectedShopRef.current = false;
-                                    setCustomerCoords({ lat: area.lat, lng: area.lng });
-                                    setCustomerAreaLabel(area.label);
-                                    setGpsStatus('ready');
-                                    writeCachedCustomerCoords(area.lat, area.lng, area.label);
-                                }}
-                                className={`min-h-[36px] px-3 py-1.5 rounded-xl text-[11px] font-semibold transition ${
-                                    customerAreaLabel === area.label
-                                        ? 'bg-blue-600/15 text-blue-600 border border-blue-500/40'
-                                        : 'bg-slate-500/10 hover:bg-blue-600/15'
-                                }`}
-                            >
-                                {area.label}
-                            </button>
-                        ))}
-                    </div>
-                    <div className="space-y-2.5">
-                        {evaluatedShops.map((ev, idx) => {
-                            const routeUrl = buildGoogleMapsRouteUrl(ev.shop, customerCoords);
-                            const isSelected = ev.shop.id === activeShop?.id;
-                            return (
-                                <div
-                                    key={ev.shop.id}
-                                    className={`w-full rounded-2xl border flex items-stretch gap-2 p-2.5 transition ${
-                                        isSelected
-                                            ? 'border-blue-600 bg-blue-600/10'
-                                            : dark
-                                                ? 'border-slate-800 bg-slate-950 hover:border-slate-700'
-                                                : 'border-slate-200 bg-slate-50 hover:border-blue-300'
-                                    }`}
-                                >
-                                    <button
-                                        type="button"
-                                        onClick={() => handleSelectBranch(ev.shop)}
-                                        className="flex-1 min-w-0 px-1.5 py-1 text-left flex items-center justify-between gap-2.5"
-                                    >
-                                        <div className="min-w-0">
-                                            <div className="flex items-center gap-1.5 flex-wrap">
-                                                <span className="font-black text-xs sm:text-sm truncate">{ev.shop.name}</span>
-                                                {idx === 0 && ev.eligible && (
-                                                    <span className="px-1.5 py-0.5 rounded-full bg-emerald-500/15 text-emerald-600 text-[9px] font-black uppercase shrink-0">
-                                                        Nearest
-                                                    </span>
-                                                )}
-                                                {isSelected && (
-                                                    <span className="px-1.5 py-0.5 rounded-full bg-blue-600 text-white text-[9px] font-black uppercase shrink-0">
-                                                        Active
-                                                    </span>
-                                                )}
-                                            </div>
-                                            <div className="text-[11px] opacity-65 truncate mt-0.5">{ev.shop.address || 'Phnom Penh'}</div>
-                                        </div>
-                                        <div className="text-right shrink-0">
-                                            {ev.distanceKm !== null && (
-                                                <div className="text-xs font-extrabold text-blue-600 dark:text-blue-400 tabular-nums">{formatDistanceKm(ev.distanceKm)}</div>
-                                            )}
-                                            <div className={`text-[10px] font-bold ${ev.eligible ? 'text-emerald-600' : 'text-amber-600'}`}>
-                                                {ev.eligible ? 'Available' : 'Limited'}
-                                            </div>
-                                        </div>
-                                    </button>
-
-                                    {routeUrl && (
-                                        <a
-                                            href={routeUrl}
-                                            target="_blank"
-                                            rel="noopener noreferrer"
-                                            title={`Open Google Maps directions to ${ev.shop.name}`}
-                                            aria-label={`Get Google Maps route to ${ev.shop.name}`}
-                                            className={`px-3 py-2 rounded-xl border flex flex-col items-center justify-center gap-0.5 shrink-0 transition active:scale-95 ${
-                                                dark
-                                                    ? 'bg-emerald-500/15 hover:bg-emerald-500/25 border-emerald-500/35 text-emerald-300'
-                                                    : 'bg-emerald-50 hover:bg-emerald-100 border-emerald-200 text-emerald-700'
-                                            }`}
-                                        >
-                                            <i className="fas fa-diamond-turn-right text-sm"></i>
-                                            <span className="text-[9.5px] font-extrabold uppercase tracking-wide leading-none">Route</span>
-                                        </a>
-                                    )}
-                                </div>
-                            );
-                        })}
-                    </div>
-                </ModalShell>
-
-                {/* Checkout Modal (B2C Full-KHQR Checkout + Pickup/Delivery Timer + Customer Note) */}
+                {/* Dynamic KHQR Checkout Modal */}
                 {showCheckoutModal && (
                     <PaymentModal
+                        total={grandTotal}
+                        cart={cart}
+                        products={[]}
+                        loyaltyRule={null}
+                        customer={customerAccount}
+                        shop={activeShop}
+                        systemConfig={null}
+                        todaySales={[]}
+                        activeShift={null}
+                        userProfile={null}
+                        defaultMethod="KHQR"
                         dark={dark}
                         b2cMode={true}
-                        total={grandTotal}
-                        cart={cart.map(item => {
-                            const prod = productsById.get(item.productId);
-                            const price = prod ? getShopPrice(prod, activeShop?.id) : item.unitPrice;
-                            return { ...item, price, originalPrice: price };
-                        })}
-                        products={products}
-                        loyaltyRule={null}
-                        customer={customerAccount ? {
-                            id: customerAccount.id,
-                            name: customerAccount.name,
-                            phone: customerAccount.phone,
-                            points: Number(customerAccount.points) || 0
-                        } : null}
-                        shop={activeShop ? {
-                            ...activeShop,
-                            khqrConfig: {
-                                ...(activeShop.khqrConfig || {}),
-                                ...(activePaywaySecret?.khqrConfigBackup || {})
-                            }
-                        } : null}
-                        systemConfig={{}}
-                        defaultMethod="KHQR"
                         fulfilmentType={checkoutForm.fulfilmentType}
                         onFulfilmentTypeChange={(nextType) => setCheckoutForm(f => ({ ...f, fulfilmentType: nextType, paymentMethod: 'KHQR' }))}
                         pickupMinutes={checkoutForm.pickupMinutes}
@@ -12994,87 +12777,306 @@
                     />
                 )}
 
-                {/* Post-Payment Order Confirmation Modal */}
-                <OrderConfirmationModal
-                    order={completedOrderTicket}
-                    shop={completedOrderTicket ? (shopsById.get(completedOrderTicket.shopId) || activeShop) : null}
-                    customerCoords={customerCoords}
-                    dark={dark}
-                    onClose={() => setCompletedOrderTicket(null)}
-                    onBackToStore={() => { setCompletedOrderTicket(null); setActiveView('store'); }}
-                    onViewOrders={() => { setCompletedOrderTicket(null); setActiveView('orders'); }}
-                />
-
-                {/* Enable B2C Product Modal (Phase 2: Quick-enable hidden POS products without cluttering the restricted B2C table) */}
-                <ModalShell open={showEnableB2cModal} onClose={() => setShowEnableB2cModal(false)} dark={dark} maxWidth="sm:max-w-lg">
-                    <div className="flex items-center justify-between gap-2">
-                        <div>
-                            <h3 className="font-black text-base leading-tight">Enable B2C Products</h3>
-                            <p className="text-[11px] opacity-65 mt-0.5">
-                                Turn on <strong>b2c: true</strong> for POS products to display them in {activePosCatalogShop?.name || 'B2C Storefront'}.
-                            </p>
+                {/* Guest Sign-In Prompt Before Adding to Cart */}
+                <ModalShell open={Boolean(loginAlertProduct)} onClose={handleCloseLoginAlert} dark={dark} maxWidth="sm:max-w-sm">
+                    {loginAlertProduct && (
+                        <div className="space-y-4 text-center">
+                            <div className="w-12 h-12 rounded-2xl bg-blue-600/15 text-blue-600 flex items-center justify-center mx-auto">
+                                <i className="fas fa-user-lock text-xl"></i>
+                            </div>
+                            <div className="space-y-1">
+                                <h3 className="font-black text-base">Sign In to Order</h3>
+                                <p className="text-xs opacity-75">
+                                    Please sign in with your phone number &amp; 6-digit PIN to add <strong>{loginAlertProduct.name}</strong> to your cart.
+                                </p>
+                            </div>
+                            <div className="flex gap-2">
+                                <button type="button" onClick={handleCloseLoginAlert} className="flex-1 min-h-[42px] rounded-2xl bg-slate-500/15 text-xs font-bold">
+                                    Cancel
+                                </button>
+                                <button type="button" onClick={handleProceedFromLoginAlert} className="flex-[1.5] min-h-[42px] rounded-2xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-extrabold shadow-sm transition">
+                                    Sign In / Register
+                                </button>
+                            </div>
                         </div>
-                        <button type="button" onClick={() => setShowEnableB2cModal(false)} className="w-9 h-9 rounded-xl bg-slate-500/10 flex items-center justify-center shrink-0">
-                            <i className="fas fa-times"></i>
+                    )}
+                </ModalShell>
+
+                {/* Customer Authentication & Profile Modal */}
+                <ModalShell open={showCustomerAuthModal} onClose={closeCustomerAuth} dark={dark} maxWidth="sm:max-w-md">
+                    <div className="flex items-center justify-between gap-2">
+                        <h3 className="font-black text-base">
+                            {customerAuthTab === 'profile' ? 'Customer Profile' : customerAuthTab === 'register' ? 'Create Account' : 'Customer Sign In'}
+                        </h3>
+                        <button type="button" onClick={closeCustomerAuth} className="w-8 h-8 rounded-xl bg-slate-500/10 flex items-center justify-center">
+                            <i className="fas fa-times text-xs"></i>
                         </button>
                     </div>
 
-                    <div className="relative">
-                        <i className="fas fa-search absolute left-3.5 top-1/2 -translate-y-1/2 text-xs opacity-50 pointer-events-none"></i>
-                        <input
-                            type="text"
-                            value={enableB2cSearch}
-                            onChange={e => setEnableB2cSearch(e.target.value)}
-                            placeholder="Search hidden POS products by name, barcode, category..."
-                            className={inputClass(dark, 'w-full pl-9')}
-                        />
+                    {customerAuthTab === 'profile' && customerAccount ? (
+                        <div className="space-y-3 text-xs">
+                            <div className={`p-4 rounded-2xl border space-y-1.5 ${dark ? 'bg-slate-950 border-slate-800' : 'bg-slate-50 border-slate-200'}`}>
+                                <div className="font-black text-sm">{customerAccount.name}</div>
+                                <div className="font-mono opacity-75">{customerAccount.phone}</div>
+                                {customerAccount.note && <div className="opacity-65">{customerAccount.note}</div>}
+                                <div className="pt-1 font-bold text-blue-600 dark:text-blue-400">Loyalty Points: {customerAccount.points || 0} pts</div>
+                            </div>
+                            <div className="flex gap-2">
+                                <button type="button" onClick={() => { closeCustomerAuth(); setActiveView('orders'); }} className="flex-1 min-h-[42px] rounded-2xl bg-blue-600 text-white font-bold">
+                                    My Orders
+                                </button>
+                                <button type="button" onClick={handleCustomerLogout} className="flex-1 min-h-[42px] rounded-2xl bg-rose-500/15 text-rose-600 font-bold">
+                                    Sign Out
+                                </button>
+                            </div>
+                        </div>
+                    ) : (
+                        <>
+                            <div className={`grid grid-cols-2 p-1 rounded-2xl border gap-1 ${dark ? 'bg-slate-950 border-slate-800' : 'bg-slate-100 border-slate-200'}`}>
+                                {[
+                                    { id: 'login', label: 'Sign In' },
+                                    { id: 'register', label: 'Register' }
+                                ].map(t => (
+                                    <button
+                                        key={t.id}
+                                        type="button"
+                                        onClick={() => { setCustomerAuthTab(t.id); setCustomerAuthError(''); }}
+                                        className={`min-h-[36px] rounded-xl text-xs font-extrabold transition ${
+                                            customerAuthTab === t.id ? 'bg-blue-600 text-white shadow-sm' : 'opacity-70 hover:opacity-100'
+                                        }`}
+                                    >
+                                        {t.label}
+                                    </button>
+                                ))}
+                            </div>
+
+                            {customerAuthError && (
+                                <div className="p-3 rounded-2xl bg-rose-500/10 border border-rose-500/30 text-rose-600 text-xs font-semibold">
+                                    <i className="fas fa-circle-exclamation mr-1.5"></i>{customerAuthError}
+                                </div>
+                            )}
+
+                            {customerAuthTab === 'login' ? (
+                                <form onSubmit={handleCustomerLogin} className="space-y-3">
+                                    <div>
+                                        <label className="block text-xs font-bold mb-1">Phone Number</label>
+                                        <input type="tel" required value={custLoginForm.phone} onChange={e => setCustLoginForm(f => ({ ...f, phone: e.target.value }))} placeholder="012 345 678" className={inputClass(dark, 'w-full')} />
+                                    </div>
+                                    <div>
+                                        <div className="flex items-center justify-between mb-1">
+                                            <label className="text-xs font-bold">6-Digit PIN</label>
+                                            <button type="button" onClick={() => setShowPinText(v => !v)} className="text-[11px] font-bold text-blue-600">{showPinText ? 'Hide' : 'Show'}</button>
+                                        </div>
+                                        <input type={showPinText ? 'text' : 'password'} inputMode="numeric" maxLength={6} required value={custLoginForm.pin} onChange={e => setCustLoginForm(f => ({ ...f, pin: sanitizeSixDigitPin(e.target.value) }))} placeholder="••••••" className={inputClass(dark, 'w-full font-mono tracking-widest')} />
+                                    </div>
+                                    <button type="submit" disabled={customerAuthBusy} className="w-full min-h-[46px] rounded-2xl bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white text-xs sm:text-sm font-extrabold shadow transition">
+                                        {customerAuthBusy ? (customerAuthStep || 'Signing In...') : 'Sign In'}
+                                    </button>
+                                </form>
+                            ) : (
+                                <form onSubmit={handleCustomerRegister} className="space-y-3">
+                                    <div>
+                                        <label className="block text-xs font-bold mb-1">Full Name</label>
+                                        <input type="text" required value={custRegisterForm.name} onChange={e => setCustRegisterForm(f => ({ ...f, name: e.target.value }))} placeholder="Your name" className={inputClass(dark, 'w-full')} />
+                                    </div>
+                                    <div>
+                                        <label className="block text-xs font-bold mb-1">Phone Number</label>
+                                        <input type="tel" required value={custRegisterForm.phone} onChange={e => setCustRegisterForm(f => ({ ...f, phone: e.target.value }))} placeholder="012 345 678" className={inputClass(dark, 'w-full')} />
+                                    </div>
+                                    <div>
+                                        <div className="flex items-center justify-between mb-1">
+                                            <label className="text-xs font-bold">Create 6-Digit PIN</label>
+                                            <button type="button" onClick={() => setShowPinText(v => !v)} className="text-[11px] font-bold text-blue-600">{showPinText ? 'Hide' : 'Show'}</button>
+                                        </div>
+                                        <input type={showPinText ? 'text' : 'password'} inputMode="numeric" maxLength={6} required value={custRegisterForm.pin} onChange={e => setCustRegisterForm(f => ({ ...f, pin: sanitizeSixDigitPin(e.target.value) }))} placeholder="••••••" className={inputClass(dark, 'w-full font-mono tracking-widest')} />
+                                    </div>
+                                    <div>
+                                        <label className="block text-xs font-bold mb-1">Note (Optional)</label>
+                                        <input type="text" value={custRegisterForm.note} onChange={e => setCustRegisterForm(f => ({ ...f, note: e.target.value }))} placeholder="Delivery landmark or preference" className={inputClass(dark, 'w-full')} />
+                                    </div>
+                                    <button type="submit" disabled={customerAuthBusy} className="w-full min-h-[46px] rounded-2xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs sm:text-sm font-extrabold shadow transition">
+                                        {customerAuthBusy ? (customerAuthStep || 'Creating Account...') : 'Create Account'}
+                                    </button>
+                                </form>
+                            )}
+                        </>
+                    )}
+                </ModalShell>
+
+                {/* Branch & Location Selector Modal */}
+                <ModalShell open={showShopModal} onClose={() => setShowShopModal(false)} dark={dark} maxWidth="sm:max-w-lg">
+                    <div className="flex items-center justify-between gap-2">
+                        <div>
+                            <h3 className="font-black text-base">Select Store Branch</h3>
+                            <p className="text-[11px] opacity-65">Sorted by nearest distance &amp; live inventory availability.</p>
+                        </div>
+                        <button type="button" onClick={() => setShowShopModal(false)} className="w-8 h-8 rounded-xl bg-slate-500/10 flex items-center justify-center">
+                            <i className="fas fa-times text-xs"></i>
+                        </button>
                     </div>
 
-                    <div className="space-y-2 max-h-[52vh] overflow-y-auto pr-1">
-                        {hiddenNonB2cProducts.length === 0 ? (
-                            <div className={`p-6 rounded-2xl border text-center text-xs opacity-65 ${dark ? 'bg-slate-950 border-slate-800' : 'bg-slate-50 border-slate-200'}`}>
-                                {enableB2cSearch.trim()
-                                    ? 'No hidden products match your search.'
-                                    : 'All products already have B2C enabled!'}
-                            </div>
-                        ) : (
-                            hiddenNonB2cProducts.slice(0, 60).map(({ prod, unitPrice, sellableQty }) => (
-                                <div
-                                    key={prod.id}
-                                    className={`p-2.5 rounded-2xl border flex items-center justify-between gap-2.5 ${
-                                        dark ? 'bg-slate-950 border-slate-800' : 'bg-slate-50 border-slate-200'
+                    <div className="space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                            <span className="text-[11px] font-bold opacity-70">Your Location: {customerAreaLabel || 'Not set'}</span>
+                            <button type="button" onClick={handleRequestGPS} className="px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-extrabold inline-flex items-center gap-1.5">
+                                <i className={`fas ${gpsStatus === 'locating' ? 'fa-spinner fa-spin' : 'fa-location-crosshairs'}`}></i>
+                                <span>Use GPS</span>
+                            </button>
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                            {PHNOM_PENH_PRESET_AREAS.map(area => (
+                                <button
+                                    key={area.label}
+                                    type="button"
+                                    onClick={() => {
+                                        userManuallySelectedShopRef.current = false;
+                                        setCustomerCoords({ lat: area.lat, lng: area.lng });
+                                        setCustomerAreaLabel(area.label);
+                                        setGpsStatus('ready');
+                                        writeCachedCustomerCoords(area.lat, area.lng, area.label);
+                                    }}
+                                    className={`px-2.5 py-1 rounded-xl border text-[10.5px] font-bold transition ${
+                                        customerAreaLabel === area.label
+                                            ? 'bg-blue-600 text-white border-blue-600'
+                                            : dark ? 'bg-slate-950 border-slate-800 hover:border-slate-700' : 'bg-slate-50 border-slate-200 hover:bg-slate-100'
                                     }`}
                                 >
-                                    <div className="flex items-center gap-2.5 min-w-0 flex-1">
-                                        <div className={`w-9 h-9 rounded-xl overflow-hidden border flex items-center justify-center shrink-0 ${
-                                            dark ? 'bg-slate-900 border-slate-800' : 'bg-white border-slate-200'
+                                    {area.label}
+                                </button>
+                            ))}
+                        </div>
+                    </div>
+
+                    <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
+                        {evaluatedShops.map(ev => {
+                            const selected = activeShop?.id === ev.shop.id;
+                            return (
+                                <button
+                                    key={ev.shop.id}
+                                    type="button"
+                                    onClick={() => handleSelectBranch(ev.shop)}
+                                    className={`w-full text-left p-3.5 rounded-2xl border flex items-center justify-between gap-3 transition ${
+                                        selected
+                                            ? 'border-blue-600 bg-blue-600/10'
+                                            : dark ? 'bg-slate-950 border-slate-800 hover:border-slate-700' : 'bg-slate-50 border-slate-200 hover:border-blue-300'
+                                    }`}
+                                >
+                                    <div className="min-w-0 flex-1">
+                                        <div className="font-black text-xs sm:text-sm truncate">{ev.shop.name}</div>
+                                        <div className="text-[11px] opacity-65 truncate">{ev.shop.address || 'Phnom Penh'}</div>
+                                    </div>
+                                    <div className="text-right shrink-0 space-y-0.5">
+                                        {ev.distanceKm !== null && (
+                                            <div className="text-xs font-black text-blue-600 dark:text-blue-400 tabular-nums">{formatDistanceKm(ev.distanceKm)}</div>
+                                        )}
+                                        <span className={`inline-block px-2 py-0.5 rounded-full text-[9.5px] font-black uppercase ${
+                                            selected ? 'bg-blue-600 text-white' : 'bg-emerald-500/15 text-emerald-600'
                                         }`}>
-                                            {prod.imageUrl ? (
-                                                <img src={prod.imageUrl} alt={prod.name} loading="lazy" className="w-full h-full object-cover" />
-                                            ) : (
-                                                <i className="fas fa-box text-[11px] opacity-35"></i>
-                                            )}
-                                        </div>
-                                        <div className="min-w-0 flex-1">
-                                            <div className="font-bold text-xs truncate">{prod.name}</div>
-                                            <div className="text-[10.5px] opacity-65 flex items-center gap-2 flex-wrap">
-                                                <span className="font-bold text-blue-600 dark:text-blue-400">{formatKHR(unitPrice)}</span>
-                                                <span>•</span>
-                                                <span className={sellableQty <= 0 ? 'text-rose-500 font-bold' : 'text-emerald-600 dark:text-emerald-400 font-bold'}>
-                                                    {sellableQty <= 0 ? '0 • Out of Stock' : `Qty: ${sellableQty}`}
-                                                </span>
+                                            {selected ? 'Selected' : 'Select'}
+                                        </span>
+                                    </div>
+                                </button>
+                            );
+                        })}
+                    </div>
+                </ModalShell>
+
+                {/* POS Staff Login Modal */}
+                <ModalShell open={showStaffLoginModal} onClose={() => setShowStaffLoginModal(false)} dark={dark} maxWidth="sm:max-w-sm">
+                    <div className="flex items-center justify-between">
+                        <h3 className="font-black text-base">POS Staff Sign In</h3>
+                        <button type="button" onClick={() => setShowStaffLoginModal(false)} className="w-8 h-8 rounded-xl bg-slate-500/10 flex items-center justify-center">
+                            <i className="fas fa-times text-xs"></i>
+                        </button>
+                    </div>
+                    <StaffLoginForm
+                        dark={dark}
+                        email={loginEmail}
+                        password={loginPassword}
+                        onEmailChange={setLoginEmail}
+                        onPasswordChange={setLoginPassword}
+                        busy={loginBusy}
+                        error={loginError}
+                        onSubmit={handleStaffLogin}
+                    />
+                </ModalShell>
+
+                {/* Enable B2C Products Modal */}
+                <ModalShell open={showEnableB2cModal} onClose={() => setShowEnableB2cModal(false)} dark={dark} maxWidth="sm:max-w-lg">
+                    <div className="flex items-center justify-between gap-2">
+                        <div>
+                            <h3 className="font-black text-base">Enable POS Products for B2C</h3>
+                            <p className="text-[11px] opacity-65">Search hidden POS items and publish them to the B2C storefront.</p>
+                        </div>
+                        <button type="button" onClick={() => setShowEnableB2cModal(false)} className="w-8 h-8 rounded-xl bg-slate-500/10 flex items-center justify-center">
+                            <i className="fas fa-times text-xs"></i>
+                        </button>
+                    </div>
+                    <input
+                        type="text"
+                        value={enableB2cSearch}
+                        onChange={e => setEnableB2cSearch(e.target.value)}
+                        placeholder="Search POS products by name, barcode, category..."
+                        className={inputClass(dark, 'w-full')}
+                    />
+                    <div className="space-y-2 max-h-[52vh] overflow-y-auto pr-1">
+                        {hiddenNonB2cProducts.length === 0 ? (
+                            <div className="py-8 text-center text-xs opacity-65">No hidden POS products match your search.</div>
+                        ) : (
+                            <>
+                                {hiddenNonB2cProducts.slice(0, enableB2cVisibleLimit).map(({ prod, unitPrice, sellableQty }) => (
+                                    <div
+                                        key={prod.id}
+                                        className={`p-2.5 rounded-2xl border flex items-center justify-between gap-2.5 ${
+                                            dark ? 'bg-slate-950 border-slate-800' : 'bg-slate-50 border-slate-200'
+                                        }`}
+                                    >
+                                        <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                                            <div className={`w-9 h-9 rounded-xl overflow-hidden border flex items-center justify-center shrink-0 ${
+                                                dark ? 'bg-slate-900 border-slate-800' : 'bg-white border-slate-200'
+                                            }`}>
+                                                {prod.imageUrl ? (
+                                                    <img src={prod.imageUrl} alt={prod.name} loading="lazy" className="w-full h-full object-cover" />
+                                                ) : (
+                                                    <i className="fas fa-box text-[11px] opacity-35"></i>
+                                                )}
+                                            </div>
+                                            <div className="min-w-0 flex-1">
+                                                <div className="font-bold text-xs truncate">{prod.name}</div>
+                                                <div className="text-[10.5px] opacity-65 flex items-center gap-2 flex-wrap">
+                                                    <span className="font-bold text-blue-600 dark:text-blue-400">{formatKHR(unitPrice)}</span>
+                                                    <span>•</span>
+                                                    <span className={sellableQty <= 0 ? 'text-rose-500 font-bold' : 'text-emerald-600 dark:text-emerald-400 font-bold'}>
+                                                        {sellableQty <= 0 ? '0 • Out of Stock' : `Qty: ${sellableQty}`}
+                                                    </span>
+                                                </div>
                                             </div>
                                         </div>
+                                        <button
+                                            type="button"
+                                            onClick={() => handleToggleProductField(prod, 'b2c')}
+                                            className="min-h-[34px] px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-extrabold shrink-0 transition"
+                                        >
+                                            Enable B2C
+                                        </button>
                                     </div>
-                                    <button
-                                        type="button"
-                                        onClick={() => handleToggleProductField(prod, 'b2c')}
-                                        className="min-h-[34px] px-3 py-1.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-extrabold shrink-0 transition"
-                                    >
-                                        Enable B2C
-                                    </button>
-                                </div>
-                            ))
+                                ))}
+                                {hiddenNonB2cProducts.length > enableB2cVisibleLimit && (
+                                    <div className="pt-1 flex justify-center">
+                                        <button
+                                            type="button"
+                                            onClick={() => setEnableB2cVisibleLimit(prev => prev + 50)}
+                                            className={`min-h-[36px] px-4 py-1.5 rounded-xl border text-xs font-extrabold transition ${
+                                                dark
+                                                    ? 'bg-slate-900 border-slate-700 hover:border-blue-500 text-slate-200'
+                                                    : 'bg-white border-slate-200 hover:border-blue-400 text-slate-700'
+                                            }`}
+                                        >
+                                            Load More (+50 • {hiddenNonB2cProducts.length - enableB2cVisibleLimit} remaining)
+                                        </button>
+                                    </div>
+                                )}
+                            </>
                         )}
                     </div>
                 </ModalShell>
