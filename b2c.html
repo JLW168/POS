@@ -304,7 +304,7 @@
                     }
                     h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
                     h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
-                    return `v98b2_react_${str.length}_${(h2 >>> 0).toString(16)}${(h1 >>> 0).toString(16)}`;
+                    return `v99h_react_${str.length}_${(h2 >>> 0).toString(16)}${(h1 >>> 0).toString(16)}`;
                 },
 
                 async _readCompiledCache(key) {
@@ -693,9 +693,11 @@
     // Note: Intentionally avoids Firestore Native IndexedDB Offline Persistence to prevent multi-tab locks & stale hangs.
     const SOLARIS_HOT_KEY = 'solaris_b2c_hot_v5';
     const SOLARIS_SHOP_KEY = 'solaris_b2c_selected_shop_v1';
+    const SOLARIS_CATALOG_SYNC_KEY = 'solaris_b2c_catalog_sync_ms_v1';
     const SOLARIS_CATALOG_DB_NAME = 'solaris_b2c_catalog_cache_v1';
     const SOLARIS_CATALOG_STORE = 'catalog_kv';
     const SOLARIS_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+    const SOLARIS_DELTA_MAX_AGE_MS = 6 * 60 * 60 * 1000;
 
     const buildProductSearchIndex = (p) => {
         if (!p) return '';
@@ -732,6 +734,18 @@
                 if (clean) localStorage.setItem(SOLARIS_SHOP_KEY, clean);
             } catch (e) {}
         },
+        readLastCatalogSyncMs() {
+            try {
+                const val = Number(localStorage.getItem(SOLARIS_CATALOG_SYNC_KEY) || 0);
+                return isFinite(val) && val > 0 ? val : 0;
+            } catch (e) { return 0; }
+        },
+        writeLastCatalogSyncMs(tsMs) {
+            try {
+                const val = Math.max(0, Math.round(Number(tsMs) || 0));
+                if (val > 0) localStorage.setItem(SOLARIS_CATALOG_SYNC_KEY, String(val));
+            } catch (e) {}
+        },
         read() {
             try {
                 const parsed = JSON.parse(localStorage.getItem(SOLARIS_HOT_KEY) || 'null');
@@ -752,12 +766,16 @@
             const pool = inStockFirst.length > 0 ? inStockFirst : b2cList;
             return pool.slice(0, 48).map(({ _search, ...rest }) => rest);
         },
-        write(patch, preferredShopId = '') {
+        write(patch, preferredShopId = '', syncWatermarkMs = 0) {
             if (!patch || typeof patch !== 'object') return;
             try {
                 const fullProducts = Array.isArray(patch.products) ? patch.products : null;
+                if (syncWatermarkMs > 0) {
+                    this.writeLastCatalogSyncMs(syncWatermarkMs);
+                }
                 if (fullProducts) {
-                    this._writeFullCatalogAsync(fullProducts);
+                    const effectiveSyncMs = syncWatermarkMs > 0 ? syncWatermarkMs : this.readLastCatalogSyncMs();
+                    this._writeFullCatalogAsync(fullProducts, effectiveSyncMs);
                 }
                 const prev = this.read() || {};
                 const nextHot = {
@@ -776,18 +794,22 @@
                 }
             } catch (e) {}
         },
-        async _writeFullCatalogAsync(products) {
+        async _writeFullCatalogAsync(products, lastCatalogSyncMs = 0) {
             const idb = await this._openCatalogDB();
             if (!idb) return;
             try {
                 const compact = products.map(({ _search, ...rest }) => rest);
                 const tx = idb.transaction(SOLARIS_CATALOG_STORE, 'readwrite');
-                tx.objectStore(SOLARIS_CATALOG_STORE).put({ products: compact, savedAtMs: Date.now() }, 'full_products');
+                tx.objectStore(SOLARIS_CATALOG_STORE).put({
+                    products: compact,
+                    savedAtMs: Date.now(),
+                    lastCatalogSyncMs: Math.max(0, Number(lastCatalogSyncMs) || 0)
+                }, 'full_products');
                 tx.oncomplete = () => { try { idb.close(); } catch (_) {} };
                 tx.onerror = () => { try { idb.close(); } catch (_) {} };
             } catch (e) { try { idb.close(); } catch (_) {} }
         },
-        async readFullCatalogAsync() {
+        async readFullCatalogEntryAsync() {
             const idb = await this._openCatalogDB();
             if (!idb) return null;
             return new Promise((resolve) => {
@@ -800,11 +822,21 @@
                             resolve(null);
                             return;
                         }
-                        resolve(rec.products.map(p => (p && !p._search) ? { ...p, _search: buildProductSearchIndex(p) } : p));
+                        const hydrated = rec.products.map(p => (p && !p._search) ? { ...p, _search: buildProductSearchIndex(p) } : p);
+                        const watermark = Math.max(Number(rec.lastCatalogSyncMs) || 0, this.readLastCatalogSyncMs());
+                        resolve({
+                            products: hydrated,
+                            savedAtMs: Number(rec.savedAtMs) || 0,
+                            lastCatalogSyncMs: watermark
+                        });
                     };
                     req.onerror = () => { try { idb.close(); } catch (_) {} resolve(null); };
                 } catch (e) { try { idb.close(); } catch (_) {} resolve(null); }
             });
+        },
+        async readFullCatalogAsync() {
+            const entry = await this.readFullCatalogEntryAsync();
+            return entry ? entry.products : null;
         }
     };
     const INITIAL_SWR_CACHE = SolarisSWRCache.read();
@@ -1096,6 +1128,10 @@
             ? (ratingSum > 0 ? (ratingSum / reviewCount) : rawAvg)
             : 0;
         const ratingAvg = Math.max(0, Math.min(5, Math.round(computedAvg * 10) / 10));
+        const rawUpdatedAtMs = Number(raw.updatedAtMs) ||
+            (typeof raw.updatedAt?.toMillis === 'function' ? raw.updatedAt.toMillis() : 0) ||
+            (Number(raw.updatedAt?.seconds) > 0 ? Number(raw.updatedAt.seconds) * 1000 : 0) ||
+            Number(raw.createdAtMs) || 0;
         const projected = {
             id: raw.id,
             name: String(raw.name || 'Unnamed Product').trim(),
@@ -1116,7 +1152,8 @@
             featured: Boolean(raw.b2cFeatured || raw.featured),
             ratingAvg,
             ratingSum,
-            reviewCount
+            reviewCount,
+            updatedAtMs: rawUpdatedAtMs
         };
         projected._search = buildProductSearchIndex(projected);
         return projected;
@@ -7760,6 +7797,7 @@
         const [catalogHydrated, setCatalogHydrated] = useState(() => Array.isArray(INITIAL_SWR_CACHE?.products) && INITIAL_SWR_CACHE.products.length > 0);
         const [frontStoreReady, setFrontStoreReady] = useState(false);
         const [backOfficeSyncState, setBackOfficeSyncState] = useState('idle'); // 'idle' | 'syncing' | 'ready'
+        const [isStorefrontStreamPaused, setIsStorefrontStreamPaused] = useState(false);
         const [banners, setBanners] = useState(() =>
             Array.isArray(INITIAL_SWR_CACHE?.banners) ? INITIAL_SWR_CACHE.banners : []
         );
@@ -7962,6 +8000,51 @@
             };
         }, [authMode, isDbReady, showToast]);
 
+        // Phase 3 (Cost Optimization): Pause Front Store Firestore listeners on idle background tabs (>60s hidden)
+        // Never pauses during active KHQR checkout or POS Back Office; resumes via Phase 2 Delta Sync (0-3 reads).
+        useEffect(() => {
+            const IDLE_PAUSE_DELAY_MS = 60000;
+            let pauseTimer = null;
+
+            const clearPauseTimer = () => {
+                if (pauseTimer !== null) {
+                    clearTimeout(pauseTimer);
+                    pauseTimer = null;
+                }
+            };
+
+            const evaluateVisibility = () => {
+                const isProtectedSession = showCheckoutModal || Boolean(activeKhqrOrder) || activeView === 'pos_queue';
+                if (document.visibilityState === 'hidden' && !isProtectedSession) {
+                    clearPauseTimer();
+                    pauseTimer = setTimeout(() => {
+                        pauseTimer = null;
+                        if (document.visibilityState === 'hidden') {
+                            console.info('[Solaris CostGuard] Tab idle >60s — pausing storefront Firestore listeners to save reads.');
+                            setIsStorefrontStreamPaused(true);
+                        }
+                    }, IDLE_PAUSE_DELAY_MS);
+                } else {
+                    clearPauseTimer();
+                    setIsStorefrontStreamPaused(prev => {
+                        if (prev) {
+                            console.info('[Solaris CostGuard] Tab active — resuming storefront via IndexedDB Delta Sync.');
+                        }
+                        return false;
+                    });
+                }
+            };
+
+            evaluateVisibility();
+            document.addEventListener('visibilitychange', evaluateVisibility);
+            window.addEventListener('focus', evaluateVisibility);
+            return () => {
+                clearPauseTimer();
+                document.removeEventListener('visibilitychange', evaluateVisibility);
+                window.removeEventListener('focus', evaluateVisibility);
+            };
+        }, [showCheckoutModal, activeKhqrOrder, activeView]);
+
         // Smart Device Location Auto-Detection (calculates live distance to nearest shop on load + watches movement)
         useEffect(() => {
             const applyFallbackIfMissing = () => {
@@ -8038,145 +8121,112 @@
             return () => { active = false; };
         }, []);
 
-        // Firebase Auth & Fast-Boot Readiness (Zero-Stall Fallback to Public Mode)
+        // Firebase Auth Session Bootstrap (Public/Anonymous for Front Store + Employee Profile for Back Office)
         useEffect(() => {
-            if (!b2cDb) {
-                setAuthMode('none');
-                setDataSourceMode('sandbox');
-                setCatalogHydrated(true);
-                return;
-            }
             if (!b2cAuth) {
-                setAuthMode('public');
+                setAuthMode(b2cDb ? 'public' : 'none');
                 return;
             }
-
-            let cancelled = false;
+            let active = true;
             let anonAttempted = false;
-            let anonFallbackTimer = null;
 
-            // Watchdog: never let slow/blocked Firebase Auth stall the storefront on "Connecting..."
-            const authReadyFallbackTimer = setTimeout(() => {
-                if (!cancelled) {
-                    setAuthMode(prev => (prev === 'initializing' ? 'public' : prev));
-                }
-            }, 2000);
-
-            const unsubAuth = b2cAuth.onAuthStateChanged(async (user) => {
-                if (cancelled) return;
-                clearTimeout(authReadyFallbackTimer);
-                clearTimeout(anonFallbackTimer);
-
+            const unsub = b2cAuth.onAuthStateChanged(async (user) => {
+                if (!active) return;
                 if (!user) {
                     setAuthUser(null);
                     setEmployeeProfile(null);
+                    setAuthMode(b2cDb ? 'public' : 'none');
                     if (!anonAttempted) {
                         anonAttempted = true;
-                        // Give anonymous sign-in a 1600ms head start so Firestore receives a valid token on first read
-                        anonFallbackTimer = setTimeout(() => {
-                            if (!cancelled) {
-                                setAuthMode(prev => (prev === 'initializing' ? 'public' : prev));
-                            }
-                        }, 1600);
-                        withTimeout(b2cAuth.signInAnonymously(), 4000, 'Anonymous Auth').catch(() => {
-                            if (!cancelled) {
-                                clearTimeout(anonFallbackTimer);
-                                setAuthMode(prev => (prev === 'initializing' ? 'public' : prev));
-                            }
-                        });
-                    } else {
-                        setAuthMode('public');
+                        withTimeout(b2cAuth.signInAnonymously(), 5000, 'Anonymous Auth').catch(() => {});
                     }
                     return;
                 }
-
                 if (user.isAnonymous) {
                     setAuthUser(user);
                     setEmployeeProfile(null);
                     setAuthMode('anonymous');
                     return;
                 }
-
-                // Authenticated Employee Account -> verify active profile in Firestore
                 setAuthUser(user);
                 try {
-                    let profileData = null;
-                    const directSnap = await withTimeout(
-                        b2cDb.collection('users').doc(user.uid).get(),
-                        6000,
-                        'Staff Profile Lookup'
-                    );
-                    if (directSnap.exists) {
-                        profileData = { id: directSnap.id, ...directSnap.data() };
-                    } else if (user.email) {
-                        const emailSnap = await withTimeout(
-                            b2cDb.collection('users').where('email', '==', user.email).limit(1).get(),
-                            6000,
-                            'Staff Email Lookup'
-                        );
-                        if (!emailSnap.empty) {
-                            const d = emailSnap.docs[0];
-                            profileData = { id: d.id, ...d.data() };
+                    let profile = null;
+                    if (b2cDb) {
+                        const directSnap = await withTimeout(b2cDb.collection('users').doc(user.uid).get(), 7000, 'Load Staff Profile');
+                        if (directSnap.exists) {
+                            profile = { uid: user.uid, id: directSnap.id, ...(directSnap.data() || {}) };
+                        } else if (user.email) {
+                            const byEmail = await withTimeout(
+                                b2cDb.collection('users').where('email', '==', user.email).limit(1).get(),
+                                7000,
+                                'Load Staff Profile By Email'
+                            );
+                            if (!byEmail.empty) {
+                                const d = byEmail.docs[0];
+                                profile = { uid: user.uid, id: d.id, ...(d.data() || {}) };
+                            }
                         }
                     }
-
-                    if (cancelled) return;
-
-                    const st = String(profileData?.status || '').trim().toLowerCase();
-                    if (profileData && DEACTIVATED_STATUSES.has(st)) {
-                        showToast('This staff account is deactivated. Signing out.', 'error');
-                        b2cAuth.signOut().catch(() => {});
+                    if (!active) return;
+                    const statusLower = String(profile?.status || '').trim().toLowerCase();
+                    if (profile && DEACTIVATED_STATUSES.has(statusLower)) {
+                        await b2cAuth.signOut().catch(() => {});
                         setEmployeeProfile(null);
-                        setAuthMode('public');
+                        setAuthMode(b2cDb ? 'public' : 'none');
+                        showToast('This staff account is deactivated.', 'error');
                         return;
                     }
-
-                    setEmployeeProfile({
+                    setEmployeeProfile(profile || {
                         uid: user.uid,
                         email: user.email || '',
-                        name: profileData?.name || profileData?.displayName || user.displayName || user.email || 'Staff',
-                        role: profileData?.role || 'staff',
-                        ...(profileData || {})
+                        name: user.displayName || user.email || 'Staff',
+                        role: 'staff'
                     });
                     setAuthMode('employee');
                 } catch (err) {
-                    if (!cancelled) {
-                        setEmployeeProfile({
-                            uid: user.uid,
-                            email: user.email || '',
-                            name: user.displayName || user.email || 'Staff',
-                            role: 'staff'
-                        });
-                        setAuthMode('employee');
-                    }
-                }
-            }, () => {
-                if (!cancelled) {
-                    clearTimeout(authReadyFallbackTimer);
-                    clearTimeout(anonFallbackTimer);
-                    setAuthMode('public');
+                    if (!active) return;
+                    setEmployeeProfile({
+                        uid: user.uid,
+                        email: user.email || '',
+                        name: user.displayName || user.email || 'Staff',
+                        role: 'staff'
+                    });
+                    setAuthMode('employee');
                 }
             });
 
             return () => {
-                cancelled = true;
-                clearTimeout(authReadyFallbackTimer);
-                clearTimeout(anonFallbackTimer);
-                try { unsubAuth(); } catch (e) {}
+                active = false;
+                try { unsub(); } catch (e) {}
             };
         }, [showToast]);
-        // Phase 1B: 100% Front Store View Priority One-Shot Bootstrap -> Secondary Streams & Live Delta Sync
+
+        // Phase 2 & 3 (Cost Optimization): One-Shot /shops + IndexedDB Timestamp Delta Sync + Idle-Tab Pause
         useEffect(() => {
-            if (!isDbReady) return;
+            if (!isDbReady || isStorefrontStreamPaused) return;
             let cancelled = false;
-            let shopsLiveFromSnapshot = false;
-            let productsLiveFromSnapshot = false;
-            let oneShotDone = false;
-            let deltaListenersAttached = false;
+            let shopsInitialDone = false;
+            let productsInitialDone = false;
+            let shopsSucceeded = false;
+            let productsSucceeded = false;
+            let fetchedShopsCount = 0;
+            let fetchedProductsCount = 0;
+            let initialErrors = [];
+            let initialSettled = false;
             let secondaryStreamsAttached = false;
             let hasInitialProductsDelta = false;
+            let deltaFallbackTriggered = false;
+            const forceFullReconcile = syncRetryNonce > 0;
             const productsDeltaMap = new Map();
             const unsubs = [];
+
+            const registerUnsub = (unsub) => {
+                if (cancelled) {
+                    try { unsub(); } catch (e) {}
+                    return;
+                }
+                unsubs.push(unsub);
+            };
 
             setDataSourceMode('connecting');
             setSyncWatchdogStatus('fetching');
@@ -8190,44 +8240,128 @@
                 return 'timeout';
             };
 
-            // 6s soft warning watchdog so customers know slow network is being handled gracefully
+            // Stage 2: Attach secondary storefront reads ONLY after Front Store View delivers
+            const attachSecondaryStreams = () => {
+                if (cancelled || secondaryStreamsAttached) return;
+                secondaryStreamsAttached = true;
+
+                withTimeout(b2cDb.collection('system_settings').doc('config').get(), 6000, 'System Config')
+                    .then(doc => {
+                        if (cancelled || !doc.exists) return;
+                        const nextName = String(doc.data()?.appName || '').trim();
+                        if (nextName) {
+                            setAppName(nextName);
+                            SolarisSWRCache.write({ appName: nextName });
+                        }
+                    })
+                    .catch(() => {});
+
+                // One-shot banner fetch (saves a persistent listener on every storefront visit)
+                withTimeout(b2cDb.collection('b2c_banners').get(), 6000, 'Storefront Banners')
+                    .then(snap => {
+                        if (cancelled) return;
+                        if (!snap.empty) {
+                            const list = snap.docs.map(d => ({ id: d.id, ...d.data() }))
+                                .sort((a, b) => (Number(b.updatedAtMs || b.createdAtMs) || 0) - (Number(a.updatedAtMs || a.createdAtMs) || 0));
+                            setBanners(list);
+                            SolarisSWRCache.write({ banners: list });
+                        } else {
+                            setBanners([]);
+                            SolarisSWRCache.write({ banners: [] });
+                        }
+                    })
+                    .catch(() => {});
+
+                // Active-only reservation query: never downloads historical released/consumed rows
+                registerUnsub(
+                    b2cDb.collection('b2c_stock_reservations')
+                        .where('state', '==', 'active')
+                        .onSnapshot(snap => {
+                            if (!cancelled) setReservations(snap.docs.map(d => ({ id: d.id, ...d.data() })));
+                        }, () => {})
+                );
+            };
+
+            const finalizeInitialBoot = (timedOut = false) => {
+                if (cancelled || initialSettled) return;
+                if (!timedOut && (!shopsInitialDone || !productsInitialDone)) return;
+                initialSettled = true;
+                clearTimeout(softSlowTimer);
+                clearTimeout(hardTimeoutTimer);
+
+                const anySuccess = shopsSucceeded || productsSucceeded;
+                const hadFailure = initialErrors.length > 0 || (timedOut && (!shopsSucceeded || !productsSucceeded));
+                const failureKind = hadFailure
+                    ? (timedOut && initialErrors.length === 0 ? 'timeout' : classifySyncFailure(initialErrors))
+                    : null;
+
+                if (anySuccess) {
+                    SolarisPerfTelemetry.markOneShot(fetchedShopsCount, fetchedProductsCount);
+                    SolarisPerfTelemetry.markDeltaSync();
+                    setDataSourceMode('live');
+                    setDeltaSyncActive(true);
+                    setSyncWatchdogStatus(hadFailure ? failureKind : 'live');
+                } else {
+                    setCatalogHydrated(true);
+                    setSyncWatchdogStatus(failureKind || 'timeout');
+                    setProducts(prev => {
+                        if (prev.length === 0) setDataSourceMode('sandbox');
+                        return prev;
+                    });
+                }
+
+                setFrontStoreReady(true);
+                if (failureKind !== 'permission') {
+                    attachSecondaryStreams();
+                }
+            };
+
+            // 6s soft warning + 15s hard watchdog (replaces duplicate .get() without sacrificing resilience)
             const softSlowTimer = setTimeout(() => {
-                if (!cancelled && !oneShotDone && !productsLiveFromSnapshot) {
+                if (!cancelled && !initialSettled && !productsSucceeded) {
                     setSyncWatchdogStatus('slow');
                 }
             }, 6000);
 
-            // Stage 1 strictly fetches ONLY the lean Front Store View slice first (b2cPlatform shops + b2c products)
+            const hardTimeoutTimer = setTimeout(() => {
+                if (!cancelled && !initialSettled) {
+                    finalizeInitialBoot(true);
+                }
+            }, 15000);
+
+            // Phase 3: Lightweight one-shot .get() for B2C branches (eliminates 1 persistent listener per storefront visitor)
             const shopsQuery = b2cDb.collection('shops').where('b2cPlatform', '==', true);
-            const productsQuery = b2cDb.collection('products').where('b2c', '==', true);
+            withTimeout(shopsQuery.get(), 8000, 'Load B2C Branches')
+                .then(snap => {
+                    if (cancelled) return;
+                    const list = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+                    fetchedShopsCount = list.length;
+                    shopsSucceeded = true;
+                    setShops(list);
+                    SolarisSWRCache.write({ shops: list });
+                    if (!shopsInitialDone) {
+                        shopsInitialDone = true;
+                        finalizeInitialBoot(false);
+                    }
+                })
+                .catch(err => {
+                    if (cancelled) return;
+                    initialErrors.push(err);
+                    if (!shopsInitialDone) {
+                        shopsInitialDone = true;
+                        finalizeInitialBoot(false);
+                    }
+                });
 
-            // Stage 2A: Attach non-blocking Front Store live delta listeners ONLY after one-shot fetch completes 100%
-            const attachPrimaryDeltaListeners = () => {
-                if (cancelled || deltaListenersAttached) return;
-                deltaListenersAttached = true;
-
-                unsubs.push(
-                    shopsQuery.onSnapshot(snap => {
-                        if (cancelled) return;
-                        shopsLiveFromSnapshot = true;
-                        setDataSourceMode('live');
-                        setDeltaSyncActive(true);
-                        const list = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-                        setShops(list);
-                        SolarisSWRCache.write({ shops: list });
-                    }, () => {})
-                );
-
-                unsubs.push(
+            // Full B2C products stream (used on cold first visit, >6h reconciliation, manual Retry, or if composite index is absent)
+            const attachFullProductsStream = () => {
+                if (cancelled) return;
+                const productsQuery = b2cDb.collection('products').where('b2c', '==', true);
+                registerUnsub(
                     productsQuery.onSnapshot(snap => {
                         if (cancelled) return;
-                        productsLiveFromSnapshot = true;
                         liveProductsLoadedRef.current = true;
-                        clearTimeout(softSlowTimer);
-                        setDataSourceMode('live');
-                        setSyncWatchdogStatus('live');
-                        setDeltaSyncActive(true);
-                        SolarisPerfTelemetry.markDeltaSync();
+                        productsSucceeded = true;
 
                         if (!hasInitialProductsDelta || productsDeltaMap.size === 0) {
                             hasInitialProductsDelta = true;
@@ -8236,6 +8370,7 @@
                                 const projected = projectCustomerSafeProduct({ id: d.id, ...d.data() });
                                 if (projected) productsDeltaMap.set(projected.id, projected);
                             });
+                            fetchedProductsCount = productsDeltaMap.size;
                         } else {
                             const changes = typeof snap.docChanges === 'function' ? snap.docChanges() : [];
                             if (changes.length === 0) return;
@@ -8253,10 +8388,24 @@
                         const nextList = Array.from(productsDeltaMap.values());
                         setProducts(nextList);
                         setCatalogHydrated(true);
-                        SolarisSWRCache.write({ products: nextList }, SolarisSWRCache.readSelectedShopId());
+                        SolarisSWRCache.write({ products: nextList }, SolarisSWRCache.readSelectedShopId(), Date.now());
+
+                        if (!productsInitialDone) {
+                            productsInitialDone = true;
+                            finalizeInitialBoot(false);
+                        } else {
+                            setDataSourceMode('live');
+                            setSyncWatchdogStatus('live');
+                            setDeltaSyncActive(true);
+                        }
                     }, (err) => {
-                        if (!cancelled) {
-                            setCatalogHydrated(true);
+                        if (cancelled) return;
+                        initialErrors.push(err);
+                        setCatalogHydrated(true);
+                        if (!productsInitialDone) {
+                            productsInitialDone = true;
+                            finalizeInitialBoot(false);
+                        } else {
                             setSyncWatchdogStatus(classifySyncFailure([err]));
                             setProducts(prev => { if (prev.length === 0) setDataSourceMode('sandbox'); return prev; });
                         }
@@ -8264,132 +8413,133 @@
                 );
             };
 
-            // Stage 2B: Attach secondary storefront streams ONLY after Front Store View is 100% loaded
-            const attachSecondaryStreams = () => {
-                if (cancelled || secondaryStreamsAttached) return;
-                secondaryStreamsAttached = true;
+            // Phase 2: Check IndexedDB catalog & watermark first — returning visitors read ONLY changed products (0-3 reads)
+            SolarisSWRCache.readFullCatalogEntryAsync()
+                .then(cachedEntry => {
+                    if (cancelled) return;
+                    const nowMs = Date.now();
+                    const hasWarmDeltaCache = Boolean(
+                        !forceFullReconcile &&
+                        cachedEntry &&
+                        Array.isArray(cachedEntry.products) &&
+                        cachedEntry.products.length > 0 &&
+                        cachedEntry.lastCatalogSyncMs > 0 &&
+                        (nowMs - cachedEntry.lastCatalogSyncMs) < SOLARIS_DELTA_MAX_AGE_MS
+                    );
 
-                withTimeout(b2cDb.collection('system_settings').doc('config').get(), 6000, 'System Config')
-                    .then(doc => {
-                        if (cancelled || !doc.exists) return;
-                        const nextName = String(doc.data()?.appName || '').trim();
-                        if (nextName) {
-                            setAppName(nextName);
-                            SolarisSWRCache.write({ appName: nextName });
-                        }
-                    })
-                    .catch(() => {});
-
-                unsubs.push(
-                    b2cDb.collection('b2c_banners').onSnapshot(snap => {
-                        if (cancelled) return;
-                        if (!snap.empty) {
-                            const list = snap.docs.map(d => ({ id: d.id, ...d.data() }))
-                                .sort((a, b) => (Number(b.updatedAtMs || b.createdAtMs) || 0) - (Number(a.updatedAtMs || a.createdAtMs) || 0));
-                            setBanners(list);
-                            SolarisSWRCache.write({ banners: list });
-                        } else {
-                            setBanners([]);
-                            SolarisSWRCache.write({ banners: [] });
-                        }
-                    }, () => {})
-                );
-
-                // Active-only reservation query: never downloads historical released/consumed rows
-                unsubs.push(
-                    b2cDb.collection('b2c_stock_reservations')
-                        .where('state', '==', 'active')
-                        .onSnapshot(snap => {
-                            if (!cancelled) setReservations(snap.docs.map(d => ({ id: d.id, ...d.data() })));
-                        }, () => {})
-                );
-            };
-
-            // Stage 1 (0ms Priority): Single Parallel One-Shot .get() for Front Store View Only
-            Promise.allSettled([
-                withTimeout(shopsQuery.get(), 15000, 'Shops Fetch'),
-                withTimeout(productsQuery.get(), 15000, 'Products Fetch')
-            ]).then(([shopsRes, productsRes]) => {
-                if (cancelled) return;
-                oneShotDone = true;
-                clearTimeout(softSlowTimer);
-
-                let anySuccess = false;
-                let hadFailure = false;
-                let fetchedShopsCount = 0;
-                let fetchedProductsCount = 0;
-                const failures = [];
-
-                if (shopsRes.status === 'fulfilled' && shopsRes.value) {
-                    anySuccess = true;
-                    fetchedShopsCount = shopsRes.value.docs.length;
-                    if (!shopsLiveFromSnapshot) {
-                        const list = shopsRes.value.docs.map(d => ({ id: d.id, ...d.data() }));
-                        setShops(list);
-                        SolarisSWRCache.write({ shops: list });
+                    if (!hasWarmDeltaCache) {
+                        attachFullProductsStream();
+                        return;
                     }
-                } else {
-                    hadFailure = true;
-                    failures.push(shopsRes.reason);
-                }
 
-                if (productsRes.status === 'fulfilled' && productsRes.value) {
-                    anySuccess = true;
-                    fetchedProductsCount = productsRes.value.docs.length;
-                    if (!productsLiveFromSnapshot) {
-                        liveProductsLoadedRef.current = true;
-                        productsDeltaMap.clear();
-                        productsRes.value.docs.forEach(d => {
-                            const projected = projectCustomerSafeProduct({ id: d.id, ...d.data() });
-                            if (projected) productsDeltaMap.set(projected.id, projected);
-                        });
-                        const safeList = Array.from(productsDeltaMap.values());
-                        setProducts(safeList);
-                        setCatalogHydrated(true);
-                        SolarisSWRCache.write({ products: safeList }, SolarisSWRCache.readSelectedShopId());
-                    }
-                } else {
-                    hadFailure = true;
-                    failures.push(productsRes.reason);
-                }
-
-                if (anySuccess) {
-                    SolarisPerfTelemetry.markOneShot(fetchedShopsCount, fetchedProductsCount);
-                }
-
-                const failureKind = hadFailure ? classifySyncFailure(failures) : null;
-
-                if (anySuccess && !hadFailure) {
-                    setDataSourceMode('live');
-                    setSyncWatchdogStatus('live');
-                } else if (anySuccess) {
-                    setDataSourceMode('live');
-                    setSyncWatchdogStatus(failureKind);
-                } else {
-                    setCatalogHydrated(true);
-                    setSyncWatchdogStatus(failureKind);
-                    setProducts(prev => {
-                        if (prev.length === 0) setDataSourceMode('sandbox');
-                        return prev;
+                    // Hydrate immediately from IndexedDB (0 Firestore reads)
+                    productsDeltaMap.clear();
+                    cachedEntry.products.forEach(p => {
+                        if (p && p.id && p.b2c === true) productsDeltaMap.set(p.id, p);
                     });
-                }
 
-                // Mark Front Store View 100% complete before starting any secondary or Back Office sync
-                setFrontStoreReady(true);
+                    if (productsDeltaMap.size === 0) {
+                        attachFullProductsStream();
+                        return;
+                    }
 
-                // Hand off cleanly to live delta & secondary streams only after Front Store View finishes
-                if (failureKind !== 'permission') {
-                    attachPrimaryDeltaListeners();
-                    attachSecondaryStreams();
-                }
-            });
+                    liveProductsLoadedRef.current = true;
+                    hasInitialProductsDelta = true;
+                    const hydratedList = Array.from(productsDeltaMap.values());
+                    setProducts(hydratedList);
+                    setCatalogHydrated(true);
+
+                    // Attach lightweight delta listener (60s overlap buffer for clock skew)
+                    const deltaWatermark = Math.max(0, cachedEntry.lastCatalogSyncMs - 60000);
+                    const deltaQuery = b2cDb.collection('products')
+                        .where('b2c', '==', true)
+                        .where('updatedAtMs', '>', deltaWatermark);
+
+                    let firstDeltaEvent = true;
+                    registerUnsub(
+                        deltaQuery.onSnapshot(snap => {
+                            if (cancelled) return;
+                            productsSucceeded = true;
+                            const changes = typeof snap.docChanges === 'function' ? snap.docChanges() : [];
+
+                            if (firstDeltaEvent) {
+                                firstDeltaEvent = false;
+                                fetchedProductsCount = snap.docs.length;
+                                console.info(`[Solaris DeltaSync] Warm cache hydrated (${productsDeltaMap.size} items) • Delta reads: ${snap.docs.length}`);
+                            }
+
+                            let mutated = false;
+                            if (changes.length > 0) {
+                                changes.forEach(change => {
+                                    if (change.type === 'removed') {
+                                        if (productsDeltaMap.delete(change.doc.id)) mutated = true;
+                                    } else {
+                                        const projected = projectCustomerSafeProduct({ id: change.doc.id, ...change.doc.data() });
+                                        if (projected) {
+                                            productsDeltaMap.set(projected.id, projected);
+                                            mutated = true;
+                                        } else if (productsDeltaMap.delete(change.doc.id)) {
+                                            mutated = true;
+                                        }
+                                    }
+                                });
+                            } else if (snap.docs.length > 0) {
+                                snap.docs.forEach(d => {
+                                    const projected = projectCustomerSafeProduct({ id: d.id, ...d.data() });
+                                    if (projected) {
+                                        productsDeltaMap.set(projected.id, projected);
+                                        mutated = true;
+                                    }
+                                });
+                            }
+
+                            const syncNow = Date.now();
+                            if (mutated) {
+                                const nextList = Array.from(productsDeltaMap.values());
+                                setProducts(nextList);
+                                SolarisSWRCache.write({ products: nextList }, SolarisSWRCache.readSelectedShopId(), syncNow);
+                            } else {
+                                SolarisSWRCache.writeLastCatalogSyncMs(syncNow);
+                            }
+
+                            if (!productsInitialDone) {
+                                productsInitialDone = true;
+                                finalizeInitialBoot(false);
+                            } else {
+                                setDataSourceMode('live');
+                                setSyncWatchdogStatus('live');
+                                setDeltaSyncActive(true);
+                            }
+                        }, (err) => {
+                            if (cancelled) return;
+                            // Graceful automatic fallback if Firestore composite index (b2c + updatedAtMs) isn't created yet
+                            if (!deltaFallbackTriggered && (err?.code === 'failed-precondition' || /index/i.test(String(err?.message || '')))) {
+                                deltaFallbackTriggered = true;
+                                console.info('[Solaris DeltaSync] Composite index (products: b2c + updatedAtMs) not found yet — falling back to single-stream B2C query.');
+                                hasInitialProductsDelta = false;
+                                attachFullProductsStream();
+                                return;
+                            }
+                            // Keep cached catalog usable on transient network errors
+                            productsSucceeded = true;
+                            if (!productsInitialDone) {
+                                productsInitialDone = true;
+                                finalizeInitialBoot(false);
+                            }
+                        })
+                    );
+                })
+                .catch(() => {
+                    if (!cancelled) attachFullProductsStream();
+                });
 
             return () => {
                 cancelled = true;
                 clearTimeout(softSlowTimer);
+                clearTimeout(hardTimeoutTimer);
                 unsubs.forEach(u => { try { u(); } catch (e) {} });
             };
-        }, [isDbReady, frontStoreAuthKey, syncRetryNonce]);
+        }, [isDbReady, frontStoreAuthKey, syncRetryNonce, isStorefrontStreamPaused]);
 
         useEffect(() => {
             if (!isDbReady || !frontStoreReady || !isEmployeeMode || !employeeProfile) {
@@ -8441,7 +8591,9 @@
                                 }
                             });
                         }
-                        setProducts(Array.from(fullProductsMap.values()));
+                        const nextList = Array.from(fullProductsMap.values());
+                        setProducts(nextList);
+                        setCatalogHydrated(true);
                         setBackOfficeSyncState('ready');
                     }, () => {
                         if (!cancelled) setBackOfficeSyncState('ready');
@@ -8449,13 +8601,12 @@
                 );
             };
 
-            // Start immediately if staff is already inside Back Office; otherwise sync silently on browser idle
             if (activeView === 'pos_queue') {
                 startBackOfficeSync();
             } else if (typeof window.requestIdleCallback === 'function') {
-                idleHandle = window.requestIdleCallback(startBackOfficeSync, { timeout: 1800 });
+                idleHandle = window.requestIdleCallback(startBackOfficeSync, { timeout: 2500 });
             } else {
-                idleHandle = setTimeout(startBackOfficeSync, 600);
+                idleHandle = setTimeout(startBackOfficeSync, 800);
             }
 
             return () => {
@@ -8468,10 +8619,9 @@
                 }
                 unsubs.forEach(u => { try { u(); } catch (e) {} });
             };
-        }, [isDbReady, frontStoreReady, isEmployeeMode, employeeProfile?.uid, activeView === 'pos_queue']);
+        }, [isDbReady, frontStoreReady, isEmployeeMode, employeeProfile, activeView]);
 
-        // Lazy Firestore Subscriptions (Delivery Zones, Orders, Audit Logs) — Gated on frontStoreReady
-        const needDeliveryZones = checkoutForm.fulfilmentType === 'delivery' || showCheckoutModal || showShopModal || activeView === 'pos_queue';
+        const needDeliveryZones = checkoutForm.fulfilmentType === 'delivery' || showCheckoutModal || showShopModal || (activeView === 'pos_queue' && posTab === 'config');
         useEffect(() => {
             if (!needDeliveryZones || !isDbReady || !frontStoreReady) return;
             const unsub = b2cDb.collection('b2c_delivery_zones').onSnapshot(snap => {
@@ -8480,14 +8630,23 @@
             return () => { try { unsub(); } catch (e) {} };
         }, [needDeliveryZones, isDbReady, frontStoreReady]);
 
-        const needOrdersStream = Boolean(customerAccount) || activeView === 'pos_queue' || Boolean(activeKhqrOrder) || authMode === 'employee';
+        const needOrdersStream = (activeView === 'pos_queue' && authMode === 'employee') ||
+            (Boolean(customerAccount?.id) && (activeView === 'orders' || Boolean(activeKhqrOrder)));
         useEffect(() => {
             if (!needOrdersStream) {
-                setOrders([]);
+                if (!customerAccount && authMode !== 'employee') setOrders([]);
                 return;
             }
             if (!isDbReady || !frontStoreReady) return;
-            const unsub = b2cDb.collection('b2c_orders').onSnapshot(snap => {
+
+            // Phase 1 (Cost Optimization): Scope b2c_orders strictly to the signed-in customer or cap Staff queue
+            const ordersQuery = (authMode === 'employee' && activeView === 'pos_queue')
+                ? b2cDb.collection('b2c_orders').limit(100)
+                : b2cDb.collection('b2c_orders')
+                    .where('customerAccountId', '==', customerAccount.id)
+                    .limit(30);
+
+            const unsub = ordersQuery.onSnapshot(snap => {
                 const cloudOrders = snap.docs.map(d => ({ id: d.id, ...d.data() }));
                 let localFallbackOrders = [];
                 try {
@@ -8501,7 +8660,7 @@
                 setOrders(merged);
             }, () => {});
             return () => { try { unsub(); } catch (e) {} };
-        }, [needOrdersStream, isDbReady, frontStoreReady]);
+        }, [needOrdersStream, isDbReady, frontStoreReady, authMode, activeView, customerAccount?.id]);
 
         useEffect(() => {
             if (!frontStoreReady || authMode !== 'employee' || !employeeProfile || activeView !== 'pos_queue' || !b2cDb) {
@@ -9407,68 +9566,17 @@
                         registeredShopName: shopLabel,
                         source: 'B2C',
                         status: 'active',
-                        updatedAtMs: nowMs,
-                        updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
-                        ...(existingDoc ? {} : {
-                            createdAtMs: nowMs,
-                            createdAt: firebase.firestore.FieldValue.serverTimestamp()
-                        })
-                    };
-
-                    setCustomerAuthStep(existingDoc ? 'Linking POS profile...' : 'Creating account...');
-                    await withTimeout(
-                        b2cDb.collection('customers').doc(targetDocId).set(customerPayload, { merge: true }),
-                        8000,
-                        'Save Customer Registration'
-                    );
-
-                    const accountObj = {
-                        id: targetDocId,
-                        name,
-                        phone: rawPhone,
-                        phoneKey,
-                        note: mergedNote,
-                        points: existingPoints,
-                        registeredShopId: shopId,
-                        registeredShopName: shopLabel
-                    };
-                    writeCustomerQuickCache(phoneKey, { ...accountObj, pinHash });
-                    setCustRegisterForm({ name: '', phone: '', pin: '', note: '' });
-                    finishCustomerAuth(accountObj, existingDoc ? `Account linked! Welcome, ${name}.` : `Account created! Welcome, ${name}.`);
-                } else {
-                    const pinHash = await hashCustomerPin(phoneKey, pin);
-                    const localMap = JSON.parse(localStorage.getItem('solaris_b2c_local_customers_v1') || '{}');
-                    if (localMap[phoneKey]) {
-                        setCustLoginForm(f => ({ ...f, phone: rawPhone }));
-                        setCustomerAuthError('An account with this phone number already exists. Please sign in.');
-                        return;
-                    }
-                    const localRecord = {
-                        id: defaultDocId,
-                        name,
-                        phone: rawPhone,
-                        phoneKey,
-                        pinHash,
-                        note: combinedNote,
-                        b2cNoteLabel: autoNoteLabel,
-                        points: 0,
-                        shopId,
-                        shopName: shopLabel,
-                        registeredShopId: shopId,
-                        registeredShopName: shopLabel,
-                        source: 'B2C',
-                        status: 'active',
                         createdAtMs: nowMs,
                         updatedAtMs: nowMs
                     };
                     localMap[phoneKey] = localRecord;
                     localStorage.setItem('solaris_b2c_local_customers_v1', JSON.stringify(localMap));
                     const accountObj = {
-                        id: defaultDocId,
-                        name,
-                        phone: rawPhone,
+                        id: localRecord.id,
+                        name: localRecord.name,
+                        phone: localRecord.phone,
                         phoneKey,
-                        note: combinedNote,
+                        note: localRecord.note,
                         points: 0,
                         registeredShopId: shopId,
                         registeredShopName: shopLabel
@@ -9491,9 +9599,189 @@
             setCustomerAuthError('');
             setCustomerAuthStep('');
             setShowPinText(false);
-            showToast('Signed out of customer account.', 'info');
-        }, [showToast]);
+            if (activeView === 'orders') setActiveView('store');
+            showToast('Signed out of your customer account.', 'info');
+        }, [activeView, showToast]);
 
+        // Phase 3: 15-second per-cart deduplication + smart diffing to eliminate redundant re-renders & cache writes
+        const lastStockVerifyRef = useRef({ key: '', ts: 0, promise: null });
+
+        const verifyCartStockBeforeCheckout = useCallback(async ({ force = false } = {}) => {
+            if (!isDbReady || !b2cDb || !activeShop?.id || cart.length === 0) {
+                return { ok: true, adjusted: false };
+            }
+
+            const uniqueIds = Array.from(new Set(cart.map(i => i.productId).filter(Boolean))).sort();
+            if (uniqueIds.length === 0) return { ok: true, adjusted: false };
+
+            const verifyKey = `${activeShop.id}::${uniqueIds.join(',')}`;
+            const nowMs = Date.now();
+            const cache = lastStockVerifyRef.current;
+
+            if (!force && cache.key === verifyKey) {
+                if (cache.promise) return cache.promise;
+                if ((nowMs - cache.ts) < 15000) {
+                    return { ok: true, adjusted: false, skipped: true };
+                }
+            }
+
+            const runVerify = (async () => {
+                try {
+                    const freshMap = new Map();
+                    const docIdField = firebase?.firestore?.FieldPath?.documentId?.();
+
+                    if (uniqueIds.length === 1) {
+                        const snap = await withTimeout(
+                            b2cDb.collection('products').doc(uniqueIds[0]).get(),
+                            5500,
+                            'Verify Cart Stock'
+                        );
+                        if (snap && snap.exists) {
+                            const projected = projectCustomerSafeProduct({ id: snap.id, ...snap.data() });
+                            if (projected) freshMap.set(projected.id, projected);
+                        }
+                    } else if (docIdField) {
+                        const chunks = [];
+                        for (let i = 0; i < uniqueIds.length; i += 10) {
+                            chunks.push(uniqueIds.slice(i, i + 10));
+                        }
+                        const querySnaps = await withTimeout(
+                            Promise.all(
+                                chunks.map(chunk =>
+                                    b2cDb.collection('products').where(docIdField, 'in', chunk).get()
+                                )
+                            ),
+                            5500,
+                            'Verify Cart Stock (Batched)'
+                        );
+                        querySnaps.forEach(qSnap => {
+                            if (!qSnap || !Array.isArray(qSnap.docs)) return;
+                            qSnap.docs.forEach(doc => {
+                                const projected = projectCustomerSafeProduct({ id: doc.id, ...doc.data() });
+                                if (projected) freshMap.set(projected.id, projected);
+                            });
+                        });
+                    } else {
+                        const snaps = await withTimeout(
+                            Promise.all(uniqueIds.map(pid => b2cDb.collection('products').doc(pid).get())),
+                            5500,
+                            'Verify Cart Stock'
+                        );
+                        snaps.forEach(snap => {
+                            if (snap && snap.exists) {
+                                const projected = projectCustomerSafeProduct({ id: snap.id, ...snap.data() });
+                                if (projected) freshMap.set(projected.id, projected);
+                            }
+                        });
+                    }
+
+                    // Smart diff: only mutate React products state & SWR cache if stock, price, or B2C visibility actually changed
+                    let hasCatalogChange = false;
+                    freshMap.forEach((freshProd, pid) => {
+                        const cur = productsById.get(pid);
+                        if (!cur) {
+                            hasCatalogChange = true;
+                            return;
+                        }
+                        const curStock = Number(cur.stockByShop?.[activeShop.id]);
+                        const newStock = Number(freshProd.stockByShop?.[activeShop.id]);
+                        const curPrice = getShopPrice(cur, activeShop.id);
+                        const newPrice = getShopPrice(freshProd, activeShop.id);
+                        if (
+                            curStock !== newStock ||
+                            curPrice !== newPrice ||
+                            Boolean(cur.b2c) !== Boolean(freshProd.b2c) ||
+                            Boolean(cur.b2cPublished) !== Boolean(freshProd.b2cPublished)
+                        ) {
+                            hasCatalogChange = true;
+                        }
+                    });
+
+                    if (hasCatalogChange && freshMap.size > 0) {
+                        setProducts(prev => {
+                            const next = prev.map(p => (freshMap.has(p.id) ? freshMap.get(p.id) : p));
+                            SolarisSWRCache.write({ products: next }, activeShop.id);
+                            return next;
+                        });
+                    }
+
+                    const issues = [];
+                    const nextCart = [];
+                    let cartPriceChanged = false;
+                    cart.forEach(item => {
+                        const liveProd = freshMap.get(item.productId) || productsById.get(item.productId);
+                        const avail = liveProd ? computeSellableQty(liveProd, activeShop.id, activeReservationMap) : 0;
+                        const livePrice = liveProd ? getShopPrice(liveProd, activeShop.id) : item.unitPrice;
+                        if (livePrice !== item.unitPrice) cartPriceChanged = true;
+                        if (avail <= 0) {
+                            issues.push(`${item.name} is now out of stock`);
+                        } else if (item.quantity > avail) {
+                            issues.push(`Only ${avail} left for ${item.name}`);
+                            nextCart.push({ ...item, quantity: avail, unitPrice: livePrice });
+                        } else {
+                            nextCart.push({ ...item, unitPrice: livePrice });
+                        }
+                    });
+
+                    if (issues.length > 0) {
+                        lastStockVerifyRef.current = { key: '', ts: 0, promise: null };
+                        setCart(nextCart);
+                        showToast(`Live stock updated: ${issues[0]}. Please review your cart.`, 'error');
+                        return { ok: false, adjusted: true, remainingCount: nextCart.length };
+                    }
+
+                    if (cartPriceChanged) {
+                        setCart(nextCart);
+                    }
+
+                    lastStockVerifyRef.current = { key: verifyKey, ts: Date.now(), promise: null };
+                    return { ok: true, adjusted: false };
+                } catch (err) {
+                    if (lastStockVerifyRef.current.key === verifyKey) {
+                        lastStockVerifyRef.current.promise = null;
+                    }
+                    // Fail-open on transient timeout so customer isn't blocked if network hiccups
+                    console.warn('[Solaris CostGuard] One-shot checkout stock check skipped:', err?.message || err);
+                    return { ok: true, adjusted: false };
+                }
+            })();
+
+            lastStockVerifyRef.current = { key: verifyKey, ts: cache.key === verifyKey ? cache.ts : 0, promise: runVerify };
+            return runVerify;
+        }, [isDbReady, activeShop, cart, productsById, activeReservationMap, showToast]);
+
+        // Phase 1A: 0ms synchronous in-memory cart stock & price validation
+        const validateCartInMemorySync = useCallback(() => {
+            if (!activeShop?.id || cart.length === 0) {
+                return { ok: true, adjusted: false };
+            }
+            const issues = [];
+            const nextCart = [];
+            let priceChanged = false;
+            cart.forEach(item => {
+                const liveProd = productsById.get(item.productId);
+                const avail = liveProd ? computeSellableQty(liveProd, activeShop.id, activeReservationMap) : 0;
+                const livePrice = liveProd ? getShopPrice(liveProd, activeShop.id) : item.unitPrice;
+                if (livePrice !== item.unitPrice) priceChanged = true;
+                if (avail <= 0) {
+                    issues.push(`${item.name} is now out of stock`);
+                } else if (item.quantity > avail) {
+                    issues.push(`Only ${avail} left for ${item.name}`);
+                    nextCart.push({ ...item, quantity: avail, unitPrice: livePrice });
+                } else {
+                    nextCart.push({ ...item, unitPrice: livePrice });
+                }
+            });
+            if (issues.length > 0) {
+                setCart(nextCart);
+                showToast(`Live stock updated: ${issues[0]}. Please review your cart.`, 'error');
+                return { ok: false, adjusted: true, remainingCount: nextCart.length };
+            }
+            if (priceChanged) setCart(nextCart);
+            return { ok: true, adjusted: false };
+        }, [activeShop, cart, productsById, activeReservationMap, showToast]);
+
+        // Phase 1A + 1B: 0ms instant Checkout open + silent background server verification guard
         const handleDynamicCheckoutAction = useCallback(() => {
             if (!customerAccount) {
                 if (cart.length > 0) pendingCheckoutRef.current = true;
@@ -9504,39 +9792,65 @@
                 showToast('Your ticket cart is empty.', 'info');
                 return;
             }
+            const syncCheck = validateCartInMemorySync();
+            if (!syncCheck.ok) return;
+
             setShowCheckoutModal(true);
-        }, [customerAccount, cart.length, openCustomerAuth, showToast]);
+
+            // Silent background server verification — never blocks Checkout opening
+            verifyCartStockBeforeCheckout()
+                .then((bgCheck) => {
+                    if (bgCheck && !bgCheck.ok) {
+                        setShowCheckoutModal(false);
+                    }
+                })
+                .catch(() => {});
+        }, [customerAccount, cart.length, validateCartInMemorySync, verifyCartStockBeforeCheckout, openCustomerAuth, showToast]);
 
         const handlePaymentModalConfirm = useCallback(async (paymentData) => {
-            if (!activeShop || cart.length === 0) {
-                showToast('Your ticket cart is empty.', 'error');
+            if (!activeShop) {
+                showToast('Please select a branch first.', 'error');
+                return { ok: false, error: 'No branch selected.' };
+            }
+            if (!Array.isArray(cart) || cart.length === 0) {
+                showToast('Your cart is empty.', 'error');
                 return { ok: false, error: 'Cart is empty.' };
             }
+
+            const isVerifiedPaid = Boolean(paymentData?.verifiedAba || paymentData?.autoVerified);
+            const fulfilmentType = paymentData?.fulfilmentType || checkoutForm.fulfilmentType || 'pickup';
+            const nowMs = Date.now();
+            const orderId = `b2c_${nowMs}_${Math.random().toString(36).slice(2, 6)}`;
+            const posSaleId = `b2c_sale_${orderId}`;
+            const rate = Math.max(100, Number(paymentData?.exchangeRate) || exchangeRate || 4000);
+            const previewInvoiceNo = String(
+                paymentData?.invoiceNo ||
+                window.SolarisInvoiceEngine?.peekNextInvoiceNumber?.(activeShop) ||
+                `B2C•${String(activeShop.name || 'Shop').trim() || 'Shop'}-000000001`
+            ).trim();
+
             setSubmittingOrder(true);
             try {
-                const nowMs = Date.now();
-                const orderId = `ord_${nowMs}_${Math.random().toString(36).slice(2, 6)}`;
-                const posSaleId = `b2c_sale_${orderId}`;
-                const allocatedInvoice = window.SolarisInvoiceEngine?.allocateNextInvoiceNumber
-                    ? await window.SolarisInvoiceEngine.allocateNextInvoiceNumber(activeShop)
-                    : null;
-                const fallbackInvoiceNo = window.SolarisInvoiceEngine?.formatB2cInvoiceNo
-                    ? window.SolarisInvoiceEngine.formatB2cInvoiceNo(activeShop, 1)
-                    : `B2C•${String(activeShop?.name || 'Shop').trim() || 'Shop'}-000000001`;
-                const invoiceNo = String(allocatedInvoice?.receiptNo || paymentData?.invoiceNo || fallbackInvoiceNo).trim();
-                const orderNo = invoiceNo;
-                const rate = Math.max(100, Number(paymentData?.exchangeRate || exchangeRate) || 4000);
-                const fulfilmentType = (paymentData?.fulfilmentType || checkoutForm.fulfilmentType) === 'delivery' ? 'delivery' : 'pickup';
+                // Only run blocking pre-submit stock check for unpaid/manual orders (never delay verified KHQR)
+                if (!isVerifiedPaid) {
+                    const stockCheck = await verifyCartStockBeforeCheckout();
+                    if (!stockCheck.ok) {
+                        setShowCheckoutModal(false);
+                        return { ok: false, error: 'Live stock changed. Please review your cart.' };
+                    }
+                }
 
                 const orderItems = cart.map(item => {
                     const prod = productsById.get(item.productId);
-                    const unitPrice = prod ? getShopPrice(prod, activeShop.id) : (Number(item.unitPrice) || 0);
+                    const unitPrice = prod ? getShopPrice(prod, activeShop.id) : (Number(item.unitPrice ?? item.price) || 0);
                     const qty = Math.max(1, parseInt(item.quantity, 10) || 1);
                     return {
                         productId: item.productId,
                         name: item.name,
-                        code: item.code || '',
+                        code: item.code || prod?.code || '',
+                        imageUrl: item.imageUrl || prod?.imageUrl || '',
                         unitPrice,
+                        price: unitPrice,
                         quantity: qty,
                         lineTotal: unitPrice * qty
                     };
@@ -9547,7 +9861,6 @@
                 const discountKHR = Math.max(0, Number(paymentData?.discount) || 0);
                 const voidCreditKHR = Math.max(0, Number(paymentData?.voidCreditApplied) || 0);
                 const totalKHR = Math.max(0, subtotalKHR + deliveryFeeKHR - discountKHR - voidCreditKHR);
-                const isVerifiedPaid = Boolean(paymentData?.verifiedAba || paymentData?.autoVerified);
                 const rawMethod = String(paymentData?.method || 'KHQR');
                 const normalizedMethod = rawMethod.toUpperCase().includes('KHQR') && !paymentData?.isSplitPayment
                     ? 'KHQR'
@@ -9564,12 +9877,12 @@
                     ? Number(paymentData.expectedReadyAtMs)
                     : (nowMs + (fulfilmentType === 'pickup' ? (pickupMinutesVal * 60 * 1000) : (35 * 60 * 1000)));
 
-                const orderDoc = {
+                const buildOrderDoc = (finalInvoiceNo, finalSeq = null) => ({
                     id: orderId,
-                    orderNo,
+                    orderNo: finalInvoiceNo,
                     posSaleId,
-                    posReceiptNo: invoiceNo,
-                    invoiceSeq: allocatedInvoice?.seq || null,
+                    posReceiptNo: finalInvoiceNo,
+                    invoiceSeq: finalSeq,
                     shopId: activeShop.id,
                     shopName: activeShop.name || appName,
                     customerAccountId: customerAccount?.id || null,
@@ -9605,21 +9918,22 @@
                     createdAtMs: nowMs,
                     updatedAtMs: nowMs,
                     ...(isVerifiedPaid ? { paidAtMs: nowMs } : {})
-                };
+                });
 
                 const expiresAtMs = nowMs + 15 * 60 * 1000;
-                const persistLocalOrder = () => {
+                const persistLocalOrder = (docToSave) => {
                     try {
                         const existingLocal = JSON.parse(localStorage.getItem('solaris_b2c_local_orders_v1') || '[]');
-                        const nextLocal = [orderDoc, ...(Array.isArray(existingLocal) ? existingLocal.filter(o => o?.id !== orderId) : [])].slice(0, 50);
+                        const nextLocal = [docToSave, ...(Array.isArray(existingLocal) ? existingLocal.filter(o => o?.id !== orderId) : [])].slice(0, 50);
                         localStorage.setItem('solaris_b2c_local_orders_v1', JSON.stringify(nextLocal));
                     } catch (e) {}
                 };
 
-                const commitOrderBatchToFirestore = async () => {
+                const commitOrderBatchToFirestore = async (docToCommit) => {
+                    const finalInvoiceNo = docToCommit.posReceiptNo || docToCommit.orderNo;
                     const batch = b2cDb.batch();
                     batch.set(b2cDb.collection('b2c_orders').doc(orderId), {
-                        ...orderDoc,
+                        ...docToCommit,
                         createdAt: firebase.firestore.FieldValue.serverTimestamp(),
                         updatedAt: firebase.firestore.FieldValue.serverTimestamp()
                     });
@@ -9628,7 +9942,7 @@
                         batch.set(b2cDb.collection('b2c_stock_reservations').doc(resId), {
                             id: resId,
                             orderId,
-                            orderNo,
+                            orderNo: finalInvoiceNo,
                             shopId: activeShop.id,
                             productId: line.productId,
                             quantity: line.quantity,
@@ -9640,34 +9954,34 @@
                     batch.set(b2cDb.collection('b2c_payments').doc(`pay_${orderId}`), {
                         id: `pay_${orderId}`,
                         orderId,
-                        orderNo,
-                        receiptNo: invoiceNo,
+                        orderNo: finalInvoiceNo,
+                        receiptNo: finalInvoiceNo,
                         shopId: activeShop.id,
                         amountKHR: totalKHR,
                         method: normalizedMethod,
                         status: isVerifiedPaid ? 'paid' : 'pending',
-                        apvRef: orderDoc.apvRef || null,
-                        trxId: orderDoc.verifiedTrxId || null,
+                        apvRef: docToCommit.apvRef || null,
+                        trxId: docToCommit.verifiedTrxId || null,
                         createdAtMs: nowMs,
                         ...(isVerifiedPaid ? { paidAtMs: nowMs } : {})
                     });
                     if (isVerifiedPaid) {
                         batch.set(b2cDb.collection('sales').doc(posSaleId), {
                             id: posSaleId,
-                            receiptNo: invoiceNo,
+                            receiptNo: finalInvoiceNo,
                             origin: 'B2C_ONLINE',
                             b2cOrderId: orderId,
-                            b2cOrderNo: orderNo,
+                            b2cOrderNo: finalInvoiceNo,
                             shopId: activeShop.id,
                             shopName: activeShop.name || appName,
                             customerAccountId: customerAccount?.id || null,
-                            customerName: orderDoc.customerName,
-                            customerPhone: orderDoc.customerPhone,
+                            customerName: docToCommit.customerName,
+                            customerPhone: docToCommit.customerPhone,
                             fulfilmentType,
                             paymentMethod: normalizedMethod,
                             paymentStatus: 'paid',
-                            apvRef: orderDoc.apvRef || null,
-                            verifiedTrxId: orderDoc.verifiedTrxId || null,
+                            apvRef: docToCommit.apvRef || null,
+                            verifiedTrxId: docToCommit.verifiedTrxId || null,
                             items: orderItems,
                             subtotal: subtotalKHR,
                             deliveryFee: deliveryFeeKHR,
@@ -9683,39 +9997,66 @@
                     await withTimeout(batch.commit(), 12000, 'Submit Order');
                 };
 
-                if (isDbReady && isVerifiedPaid) {
-                    // 0ms Optimistic Instant Completion for Auto-Verified KHQR Payments
-                    persistLocalOrder();
-                    setOrders(prev => [orderDoc, ...prev.filter(o => o?.id !== orderId)]);
+                // 0ms Instant Completion for Auto-Verified KHQR Payments (Zero awaiting before UI transition)
+                if (isVerifiedPaid) {
+                    const instantOrderDoc = buildOrderDoc(previewInvoiceNo, null);
+                    persistLocalOrder(instantOrderDoc);
+                    setOrders(prev => [instantOrderDoc, ...prev.filter(o => o?.id !== orderId)]);
                     setCart([]);
                     setCheckoutForm(prev => ({ ...prev, notes: '' }));
                     setShowCheckoutModal(false);
-                    setCompletedOrderTicket(orderDoc);
-                    showToast(`Payment Verified! Invoice ${invoiceNo} completed instantly.`, 'success');
+                    setCompletedOrderTicket(instantOrderDoc);
+                    showToast(`Payment Verified! Invoice ${previewInvoiceNo} completed instantly.`, 'success');
 
-                    // Background Firestore persistence with automatic retry (never blocks customer UI)
-                    (async () => {
-                        for (let attempt = 1; attempt <= 3; attempt++) {
+                    if (isDbReady) {
+                        // Background atomic invoice_counters/{shopId} allocation + Firestore batch commit (never blocks UI)
+                        (async () => {
+                            let finalDoc = instantOrderDoc;
                             try {
-                                await commitOrderBatchToFirestore();
-                                return;
-                            } catch (bgErr) {
-                                if (attempt < 3) {
-                                    await new Promise(r => setTimeout(r, attempt * 1500));
-                                } else {
-                                    console.warn('[Solaris B2C] Background order sync warning:', bgErr?.message || bgErr);
-                                    showToast(`Order ${orderNo} saved locally — retrying cloud sync.`, 'info');
+                                if (window.SolarisInvoiceEngine?.allocateNextInvoiceNumber) {
+                                    const allocated = await window.SolarisInvoiceEngine.allocateNextInvoiceNumber(activeShop);
+                                    if (allocated?.receiptNo) {
+                                        finalDoc = buildOrderDoc(allocated.receiptNo, allocated.seq || null);
+                                        if (allocated.receiptNo !== previewInvoiceNo) {
+                                            persistLocalOrder(finalDoc);
+                                            setOrders(prev => prev.map(o => (o?.id === orderId ? { ...o, orderNo: finalDoc.orderNo, posReceiptNo: finalDoc.posReceiptNo, invoiceSeq: finalDoc.invoiceSeq } : o)));
+                                            setCompletedOrderTicket(prev => (prev && prev.id === orderId ? { ...prev, orderNo: finalDoc.orderNo, posReceiptNo: finalDoc.posReceiptNo, invoiceSeq: finalDoc.invoiceSeq } : prev));
+                                        }
+                                    }
+                                }
+                            } catch (allocErr) {
+                                console.warn('[Solaris B2C] Background invoice allocation fallback:', allocErr?.message || allocErr);
+                            }
+
+                            for (let attempt = 1; attempt <= 3; attempt++) {
+                                try {
+                                    await commitOrderBatchToFirestore(finalDoc);
+                                    return;
+                                } catch (bgErr) {
+                                    if (attempt < 3) {
+                                        await new Promise(r => setTimeout(r, attempt * 1500));
+                                    } else {
+                                        console.warn('[Solaris B2C] Background order sync warning:', bgErr?.message || bgErr);
+                                        showToast(`Order ${finalDoc.orderNo} saved locally — retrying cloud sync.`, 'info');
+                                    }
                                 }
                             }
-                        }
-                    })();
-                    return { ok: true, order: orderDoc };
+                        })();
+                    }
+                    return { ok: true, order: instantOrderDoc };
                 }
 
+                // Unpaid / Manual Order Path
+                const allocatedInvoice = window.SolarisInvoiceEngine?.allocateNextInvoiceNumber
+                    ? await window.SolarisInvoiceEngine.allocateNextInvoiceNumber(activeShop)
+                    : null;
+                const finalInvoiceNo = String(allocatedInvoice?.receiptNo || previewInvoiceNo).trim();
+                const orderDoc = buildOrderDoc(finalInvoiceNo, allocatedInvoice?.seq || null);
+
                 if (isDbReady) {
-                    await commitOrderBatchToFirestore();
+                    await commitOrderBatchToFirestore(orderDoc);
                 } else {
-                    persistLocalOrder();
+                    persistLocalOrder(orderDoc);
                     setOrders(prev => [orderDoc, ...prev]);
                 }
 
@@ -9723,7 +10064,7 @@
                 setCheckoutForm(prev => ({ ...prev, notes: '' }));
                 setShowCheckoutModal(false);
                 setCompletedOrderTicket(orderDoc);
-                showToast(`Order ${orderNo} submitted!`, 'success');
+                showToast(`Order ${orderDoc.orderNo} submitted!`, 'success');
                 return { ok: true, order: orderDoc };
             } catch (err) {
                 const msg = formatFirestoreErr(err, 'Failed to submit order.');
@@ -9732,7 +10073,7 @@
             } finally {
                 setSubmittingOrder(false);
             }
-        }, [activeShop, activeShopEval, appName, cart, checkoutForm, customerAccount, deliveryFee, exchangeRate, isDbReady, productsById, showToast]);
+        }, [activeShop, activeShopEval, appName, cart, checkoutForm, customerAccount, deliveryFee, exchangeRate, isDbReady, productsById, verifyCartStockBeforeCheckout, showToast]);
 
         const handleCancelOrRejectOrder = useCallback(async (order, reasonText = '', isStaffReject = false) => {
             if (!order) return;
@@ -9877,7 +10218,8 @@
                     (order.items || []).forEach((line, idx) => {
                         const qty = Math.abs(Number(line.quantity) || 0);
                         batch.update(b2cDb.collection('products').doc(line.productId), {
-                            [`stockByShop.${order.shopId}`]: firebase.firestore.FieldValue.increment(-qty)
+                            [`stockByShop.${order.shopId}`]: firebase.firestore.FieldValue.increment(-qty),
+                            updatedAtMs: nowMs
                         });
                         const movId = `mov_${order.id}_${idx}`;
                         batch.set(b2cDb.collection('productMovement').doc(movId), {
@@ -9936,12 +10278,13 @@
             if (authMode !== 'employee' || !employeeProfile) return showToast('Sign in as POS Staff to update catalog visibility.', 'error');
             const isB2cToggle = field === 'b2c' || field === 'b2cPublished';
             const nextVal = field === 'b2cFeatured' ? !Boolean(prod.featured) : prod.b2c !== true;
+            const nowMs = Date.now();
             const firestorePatch = isB2cToggle
-                ? { b2c: nextVal, b2cPublished: nextVal, updatedAt: firebase.firestore.FieldValue.serverTimestamp() }
-                : { [field]: nextVal, updatedAt: firebase.firestore.FieldValue.serverTimestamp() };
+                ? { b2c: nextVal, b2cPublished: nextVal, updatedAtMs: nowMs, updatedAt: firebase.firestore.FieldValue.serverTimestamp() }
+                : { [field]: nextVal, updatedAtMs: nowMs, updatedAt: firebase.firestore.FieldValue.serverTimestamp() };
             try {
                 if (isDbReady) await b2cDb.collection('products').doc(prod.id).update(firestorePatch);
-                setProducts(prev => prev.map(p => p.id === prod.id ? { ...p, ...(field === 'b2cFeatured' ? { featured: nextVal } : { b2c: nextVal, b2cPublished: nextVal }) } : p));
+                setProducts(prev => prev.map(p => p.id === prod.id ? { ...p, updatedAtMs: nowMs, ...(field === 'b2cFeatured' ? { featured: nextVal } : { b2c: nextVal, b2cPublished: nextVal }) } : p));
                 await appendAuditLog('PRODUCT_VISIBILITY_UPDATED', { productId: prod.id, name: prod.name, field: isB2cToggle ? 'b2c' : field, value: nextVal });
                 showToast(`${prod.name}: ${field === 'b2cFeatured' ? (nextVal ? 'Featured' : 'Standard') : (nextVal ? 'B2C Enabled' : 'Hidden from Storefront')}.`, 'success');
             } catch (err) { showToast(formatFirestoreErr(err, 'Failed to update product'), 'error'); }
@@ -10354,14 +10697,10 @@
                                     )}
                                 </div>
 
-                                {/* Non-Intrusive Watchdog Slow / Timeout / Offline / Permission Sync Banner */}
-                                {(['slow', 'timeout', 'offline', 'permission'].includes(syncWatchdogStatus)) && (() => {
+                                {/* Non-Intrusive Watchdog Timeout / Offline / Permission Sync Banner (Slow-network notice hidden from customer view) */}
+                                {(['timeout', 'offline', 'permission'].includes(syncWatchdogStatus)) && (() => {
                                     const isErrorTone = syncWatchdogStatus === 'offline' || syncWatchdogStatus === 'permission';
                                     const bannerMeta = {
-                                        slow: {
-                                            icon: 'fa-wifi text-amber-500',
-                                            text: 'Network is slow — showing cached catalog while syncing live stock...'
-                                        },
                                         timeout: {
                                             icon: 'fa-clock text-amber-500',
                                             text: 'Live sync timed out — browsing cached catalog.'
