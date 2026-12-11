@@ -304,7 +304,7 @@
                     }
                     h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
                     h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
-                    return `v82_react_${str.length}_${(h2 >>> 0).toString(16)}${(h1 >>> 0).toString(16)}`;
+                    return `v89b2_react_${str.length}_${(h2 >>> 0).toString(16)}${(h1 >>> 0).toString(16)}`;
                 },
 
                 async _readCompiledCache(key) {
@@ -1760,6 +1760,341 @@
         </form>
     ));
 
+    // Phase 2: Dedicated B2C Post-Payment Confirmation Modal with Isolated 1-Second Live Countdown
+    const OrderConfirmationModal = memo(({ order, shop, customerCoords, dark, onClose, onBackToStore, onViewOrders }) => {
+        const [nowMs, setNowMs] = useState(() => Date.now());
+
+        useEffect(() => {
+            if (!order) return;
+            setNowMs(Date.now());
+            const timer = setInterval(() => setNowMs(Date.now()), 1000);
+            return () => clearInterval(timer);
+        }, [order?.id]);
+
+        const scheduleInfo = useMemo(() => {
+            if (!order) return null;
+            const isDelivery = order.fulfilmentType === 'delivery';
+            const createdMs = Number(order.createdAtMs) || Date.now();
+            const fallbackDurationMs = isDelivery ? (35 * 60 * 1000) : ((Number(order.pickupMinutes) || 20) * 60 * 1000);
+            const targetMs = Number(order.expectedReadyAtMs) > createdMs
+                ? Number(order.expectedReadyAtMs)
+                : (createdMs + fallbackDurationMs);
+            const totalDurationMs = Math.max(60000, targetMs - createdMs);
+            const remainingMs = Math.max(0, targetMs - nowMs);
+            const remainingSec = Math.ceil(remainingMs / 1000);
+            const mins = Math.floor(remainingSec / 60);
+            const secs = remainingSec % 60;
+            const countdownLabel = remainingSec <= 0
+                ? (isDelivery ? 'Arriving Now' : 'Ready Now')
+                : `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+            const progressPct = Math.min(100, Math.max(6, Math.round(((totalDurationMs - remainingMs) / totalDurationMs) * 100)));
+            const targetClock = new Date(targetMs).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
+            return {
+                isDelivery,
+                remainingSec,
+                countdownLabel,
+                progressPct,
+                targetClock,
+                etaBadge: isDelivery
+                    ? (order.deliveryZoneEta || '25–40 mins')
+                    : `${Number(order.pickupMinutes) || 20} mins`
+            };
+        }, [order, nowMs]);
+
+        if (!order || !scheduleInfo) return null;
+
+        const isPaid = order.paymentStatus === 'paid' || Boolean(order.verifiedAba || order.autoVerified);
+        const routeUrl = !scheduleInfo.isDelivery ? buildGoogleMapsRouteUrl(shop || { name: order.shopName }, customerCoords) : '';
+        const itemCount = (order.items || []).reduce((sum, it) => sum + (Number(it.quantity) || 1), 0);
+        const orderNote = String(order.notes || '').trim();
+        const deliveryAddr = String(order.deliveryAddress || '').trim();
+
+        return (
+            <ModalShell open={Boolean(order)} onClose={onClose} dark={dark} maxWidth="sm:max-w-md">
+                <div className="space-y-4">
+                    {/* Header Badge & Order Number */}
+                    <div className="text-center space-y-2 pt-1">
+                        <div className={`w-16 h-16 rounded-full border-2 flex items-center justify-center mx-auto shadow-lg ${
+                            isPaid
+                                ? 'bg-emerald-500/15 border-emerald-500 text-emerald-500 shadow-emerald-500/15'
+                                : 'bg-blue-500/15 border-blue-500 text-blue-500 shadow-blue-500/15'
+                        }`}>
+                            <i className={`fas ${isPaid ? 'fa-check' : 'fa-receipt'} text-2xl`}></i>
+                        </div>
+                        <div className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-full border text-[10px] font-black uppercase tracking-wider ${
+                            isPaid
+                                ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-600 dark:text-emerald-400'
+                                : 'bg-blue-500/15 border-blue-500/30 text-blue-600 dark:text-blue-400'
+                        }`}>
+                            <i className={`fas ${order.autoVerified ? 'fa-bolt' : isPaid ? 'fa-shield-check' : 'fa-clock'}`}></i>
+                            <span>{order.autoVerified ? 'KHQR Auto-Verified' : isPaid ? 'KHQR Payment Confirmed' : 'Order Submitted'}</span>
+                        </div>
+                        <h3 className="text-xl font-black tracking-tight">{order.orderNo}</h3>
+                        <p className="text-xs opacity-70">
+                            {order.shopName} • {scheduleInfo.isDelivery ? 'Delivery to Door' : 'Store Pickup'} • {formatDateTime(order.createdAtMs)}
+                        </p>
+                    </div>
+
+                    {/* Live Ticking Pickup Countdown / Expected Delivery-to-Door ETA Tracker */}
+                    <div className={`p-4 rounded-2xl border space-y-3 ${
+                        scheduleInfo.isDelivery
+                            ? dark ? 'bg-sky-950/35 border-sky-500/35' : 'bg-sky-50/90 border-sky-200'
+                            : dark ? 'bg-emerald-950/30 border-emerald-500/35' : 'bg-emerald-50/90 border-emerald-200'
+                    }`}>
+                        <div className="flex items-center justify-between gap-2">
+                            <div className="min-w-0">
+                                <div className={`text-[10px] font-black uppercase tracking-wider flex items-center gap-1.5 ${
+                                    scheduleInfo.isDelivery ? 'text-sky-600 dark:text-sky-400' : 'text-emerald-600 dark:text-emerald-400'
+                                }`}>
+                                    <i className={`fas ${scheduleInfo.isDelivery ? 'fa-truck-fast' : 'fa-stopwatch'}`}></i>
+                                    <span>{scheduleInfo.isDelivery ? 'Expected Delivery to Door' : 'Store Pickup Countdown'}</span>
+                                </div>
+                                <div className="text-xs font-bold opacity-80 mt-0.5">
+                                    {scheduleInfo.isDelivery
+                                        ? `Est. Arrival ~${scheduleInfo.targetClock} (${scheduleInfo.etaBadge})`
+                                        : `Target Pickup ~${scheduleInfo.targetClock} (${scheduleInfo.etaBadge})`}
+                                </div>
+                            </div>
+                            <div className={`px-3 py-1.5 rounded-xl font-mono text-base font-black tabular-nums shrink-0 shadow-xs ${
+                                scheduleInfo.isDelivery
+                                    ? 'bg-sky-600 text-white'
+                                    : 'bg-emerald-600 text-white'
+                            }`}>
+                                {scheduleInfo.countdownLabel}
+                            </div>
+                        </div>
+
+                        {/* Animated Progress Bar */}
+                        <div className={`w-full h-2 rounded-full overflow-hidden ${dark ? 'bg-slate-800' : 'bg-white/90 border border-slate-200/70'}`}>
+                            <div
+                                className={`h-full rounded-full transition-all duration-700 ${
+                                    scheduleInfo.isDelivery
+                                        ? 'bg-gradient-to-r from-sky-500 to-blue-600'
+                                        : 'bg-gradient-to-r from-emerald-500 to-teal-500'
+                                }`}
+                                style={{ width: `${scheduleInfo.progressPct}%` }}
+                            ></div>
+                        </div>
+
+                        {/* 3-Step B2C Journey */}
+                        <div className="grid grid-cols-3 gap-1 text-[10px] font-bold pt-0.5">
+                            <div className="flex items-center gap-1 text-emerald-600 dark:text-emerald-400">
+                                <i className="fas fa-circle-check"></i>
+                                <span className="truncate">{isPaid ? 'KHQR Paid' : 'Placed'}</span>
+                            </div>
+                            <div className={`flex items-center justify-center gap-1 ${
+                                scheduleInfo.isDelivery ? 'text-sky-600 dark:text-sky-400' : 'text-emerald-600 dark:text-emerald-400'
+                            }`}>
+                                <i className="fas fa-spinner fa-spin text-[9px]"></i>
+                                <span className="truncate">Preparing</span>
+                            </div>
+                            <div className={`flex items-center justify-end gap-1 ${
+                                scheduleInfo.remainingSec <= 0
+                                    ? 'text-emerald-600 dark:text-emerald-400 font-black'
+                                    : 'opacity-55'
+                            }`}>
+                                <i className={`fas ${scheduleInfo.isDelivery ? 'fa-house-chimney' : 'fa-bag-shopping'}`}></i>
+                                <span className="truncate">{scheduleInfo.isDelivery ? 'At Door' : 'Ready'}</span>
+                            </div>
+                        </div>
+                    </div>
+
+                    {/* Delivery Address OR Store Pickup Directions */}
+                    {scheduleInfo.isDelivery && deliveryAddr && (
+                        <div className={`p-3 rounded-2xl border text-xs flex items-start gap-2.5 ${dark ? 'bg-slate-950 border-slate-800' : 'bg-slate-50 border-slate-200'}`}>
+                            <i className="fas fa-location-dot text-sky-500 mt-0.5 shrink-0"></i>
+                            <div className="min-w-0 flex-1">
+                                <div className="text-[10px] font-extrabold uppercase tracking-wider opacity-60">Delivery Address</div>
+                                <div className="font-bold leading-snug break-words mt-0.5">{deliveryAddr}</div>
+                            </div>
+                        </div>
+                    )}
+
+                    {!scheduleInfo.isDelivery && routeUrl && (
+                        <div className={`p-3 rounded-2xl border text-xs flex items-center justify-between gap-2.5 ${dark ? 'bg-slate-950 border-slate-800' : 'bg-slate-50 border-slate-200'}`}>
+                            <div className="min-w-0 flex-1">
+                                <div className="text-[10px] font-extrabold uppercase tracking-wider opacity-60">Pickup Location</div>
+                                <div className="font-bold truncate mt-0.5">{order.shopName}</div>
+                                {shop?.address && <div className="text-[11px] opacity-65 truncate">{shop.address}</div>}
+                            </div>
+                            <a
+                                href={routeUrl}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="min-h-[38px] px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-extrabold flex items-center gap-1.5 shrink-0 shadow-xs transition"
+                            >
+                                <i className="fas fa-diamond-turn-right"></i>
+                                <span>Directions</span>
+                            </a>
+                        </div>
+                    )}
+
+                    {/* Customer Note Card */}
+                    {orderNote && (
+                        <div className={`p-3 rounded-2xl border text-xs flex items-start gap-2.5 ${dark ? 'bg-slate-950 border-slate-800' : 'bg-amber-50/70 border-amber-200/80'}`}>
+                            <i className="fas fa-comment-dots text-amber-500 mt-0.5 shrink-0"></i>
+                            <div className="min-w-0 flex-1">
+                                <div className="text-[10px] font-extrabold uppercase tracking-wider opacity-60">Customer Note</div>
+                                <p className="font-medium leading-snug break-words mt-0.5 whitespace-pre-line">{orderNote}</p>
+                            </div>
+                        </div>
+                    )}
+
+                    {/* Verified ABA PayWay Details */}
+                    {order.verifiedAba && (
+                        <div className={`p-3 rounded-2xl border text-xs space-y-1 ${dark ? 'bg-emerald-950/30 border-emerald-500/30' : 'bg-emerald-50 border-emerald-200'}`}>
+                            <div className="flex items-center justify-between font-black text-emerald-600 dark:text-emerald-400">
+                                <span><i className="fas fa-shield-check mr-1.5"></i>ABA PayWay Verified</span>
+                                <span className="font-mono">APV: {order.apvRef || order.verifiedAba.apv || 'OK'}</span>
+                            </div>
+                            <div className="text-[11px] opacity-80 flex items-center justify-between gap-2">
+                                <span className="truncate">
+                                    {order.verifiedAba.payerName || 'ABA Customer'} ({order.verifiedAba.maskedAccount || '*ABA'})
+                                </span>
+                                {order.verifiedTrxId && (
+                                    <span className="font-mono text-[10px] opacity-75 shrink-0">Trx: {order.verifiedTrxId}</span>
+                                )}
+                            </div>
+                        </div>
+                    )}
+
+                    {/* Order Items Breakdown */}
+                    <div className={`p-3.5 rounded-2xl border space-y-2 text-xs ${dark ? 'bg-slate-950 border-slate-800' : 'bg-slate-50 border-slate-200'}`}>
+                        <div className="flex items-center justify-between text-[11px] font-bold opacity-65 pb-1.5 border-b border-slate-200/60 dark:border-slate-800">
+                            <span>Order Items ({itemCount})</span>
+                            <span className="uppercase">{order.paymentMethod}</span>
+                        </div>
+                        <div className="space-y-1.5 max-h-32 overflow-y-auto pr-1">
+                            {(order.items || []).map((it, idx) => (
+                                <div key={idx} className="flex items-center justify-between gap-2">
+                                    <span className="truncate font-semibold">{it.quantity} × {it.name}</span>
+                                    <span className="font-bold tabular-nums shrink-0">{formatKHR(it.lineTotal)}</span>
+                                </div>
+                            ))}
+                        </div>
+                        <div className="pt-2 border-t border-slate-200/60 dark:border-slate-800 space-y-1">
+                            {Number(order.deliveryFeeKHR) > 0 && (
+                                <div className="flex justify-between text-[11px] opacity-75">
+                                    <span>Delivery Fee</span>
+                                    <span>+{formatKHR(order.deliveryFeeKHR)}</span>
+                                </div>
+                            )}
+                            {Number(order.discountKHR) > 0 && (
+                                <div className="flex justify-between text-[11px] text-emerald-600 font-semibold">
+                                    <span>Discount</span>
+                                    <span>-{formatKHR(order.discountKHR)}</span>
+                                </div>
+                            )}
+                            <div className="flex items-baseline justify-between pt-1">
+                                <span className="font-black text-sm">{isPaid ? 'Total Paid' : 'Total Due'}</span>
+                                <div className="text-right">
+                                    <div className="font-black text-base text-blue-600 dark:text-blue-400 tabular-nums">{formatKHR(order.totalKHR)}</div>
+                                    <div className="text-[10px] opacity-65 tabular-nums">≈ {formatUSD(order.totalKHR, order.exchangeRate)}</div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    {/* Footer Action Buttons */}
+                    <div className="grid grid-cols-2 gap-2.5 pt-1">
+                        <button
+                            type="button"
+                            onClick={onBackToStore}
+                            className="min-h-[44px] py-2.5 px-4 rounded-2xl bg-slate-500/15 hover:bg-slate-500/25 text-xs font-bold transition"
+                        >
+                            Back to Store
+                        </button>
+                        <button
+                            type="button"
+                            onClick={onViewOrders}
+                            className="min-h-[44px] py-2.5 px-4 rounded-2xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-extrabold shadow-md shadow-blue-600/20 flex items-center justify-center gap-1.5 transition"
+                        >
+                            <i className="fas fa-receipt"></i>
+                            <span>View My Orders</span>
+                        </button>
+                    </div>
+                </div>
+            </ModalShell>
+        );
+    });
+
+    // Phase 3: Reusable Live Pickup Timer & Delivery-to-Door ETA Badge (My Orders + POS Queue)
+    const OrderEtaBadge = memo(({ order, dark, isStaffView = false }) => {
+        const isDone = ['completed', 'cancelled', 'rejected'].includes(order?.orderStatus);
+        const [nowMs, setNowMs] = useState(() => Date.now());
+
+        useEffect(() => {
+            if (!order || isDone) return;
+            setNowMs(Date.now());
+            const timer = setInterval(() => setNowMs(Date.now()), 1000);
+            return () => clearInterval(timer);
+        }, [order?.id, isDone]);
+
+        const meta = useMemo(() => {
+            if (!order) return null;
+            const isDelivery = order.fulfilmentType === 'delivery';
+            const createdMs = Number(order.createdAtMs) || Date.now();
+            const fallbackDurationMs = isDelivery ? (35 * 60 * 1000) : ((Number(order.pickupMinutes) || 20) * 60 * 1000);
+            const targetMs = Number(order.expectedReadyAtMs) > createdMs
+                ? Number(order.expectedReadyAtMs)
+                : (createdMs + fallbackDurationMs);
+            const remainingMs = Math.max(0, targetMs - nowMs);
+            const remainingSec = Math.ceil(remainingMs / 1000);
+            const mins = Math.floor(remainingSec / 60);
+            const secs = remainingSec % 60;
+            const targetClock = new Date(targetMs).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
+            const etaLabel = isDelivery
+                ? (order.deliveryZoneEta || '25–40 mins')
+                : `${Number(order.pickupMinutes) || 20} mins`;
+            const isDue = !isDone && remainingSec <= 0;
+            const countdown = isDone
+                ? (order.orderStatus === 'completed' ? (isDelivery ? 'Delivered' : 'Collected') : String(order.orderStatus || '').toUpperCase())
+                : isDue
+                    ? (isStaffView ? 'Due Now' : (isDelivery ? 'Arriving Now' : 'Ready Now'))
+                    : `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+            return { isDelivery, targetClock, etaLabel, isDue, countdown };
+        }, [order, nowMs, isDone, isStaffView]);
+
+        if (!order || !meta) return null;
+
+        return (
+            <div className={`px-3 py-2 rounded-2xl border flex items-center justify-between gap-2 text-xs ${
+                isDone
+                    ? dark ? 'bg-slate-950/60 border-slate-800 text-slate-400' : 'bg-slate-50 border-slate-200 text-slate-600'
+                    : meta.isDue && isStaffView
+                        ? dark ? 'bg-amber-950/40 border-amber-500/45 text-amber-200' : 'bg-amber-50 border-amber-300 text-amber-900'
+                        : meta.isDelivery
+                            ? dark ? 'bg-sky-950/35 border-sky-500/35 text-sky-200' : 'bg-sky-50/90 border-sky-200 text-sky-900'
+                            : dark ? 'bg-emerald-950/30 border-emerald-500/35 text-emerald-200' : 'bg-emerald-50/90 border-emerald-200 text-emerald-900'
+            }`}>
+                <div className="min-w-0 flex items-center gap-2">
+                    <i className={`fas ${meta.isDelivery ? 'fa-truck-fast text-sky-500' : 'fa-stopwatch text-emerald-500'} shrink-0`}></i>
+                    <div className="min-w-0">
+                        <div className="text-[10px] font-black uppercase tracking-wider opacity-75 truncate">
+                            {meta.isDelivery ? 'Expected Delivery to Door' : 'Store Pickup Timer'}
+                        </div>
+                        <div className="text-[11px] font-bold truncate">
+                            {isDone
+                                ? `${meta.isDelivery ? 'Delivery' : 'Pickup'} • Target ${meta.targetClock}`
+                                : `Est. ~${meta.targetClock} (${meta.etaLabel})`}
+                        </div>
+                    </div>
+                </div>
+                <span className={`px-2.5 py-1 rounded-xl font-mono text-[11px] font-black tabular-nums shrink-0 ${
+                    isDone
+                        ? dark ? 'bg-slate-800 text-slate-300' : 'bg-slate-200/80 text-slate-700'
+                        : meta.isDue && isStaffView
+                            ? 'bg-amber-500 text-white'
+                            : meta.isDelivery
+                                ? 'bg-sky-600 text-white'
+                                : 'bg-emerald-600 text-white'
+                }`}>
+                    {meta.countdown}
+                </span>
+            </div>
+        );
+    });
+
     const ProductCard = memo(({ prod, unitPrice, avail, inCartQty, exchangeRate, dark, onAdd, onUpdateQty, onQuickView }) => {
         const [imgFailed, setImgFailed] = useState(false);
         const [wishlisted, setWishlisted] = useState(false);
@@ -2310,8 +2645,8 @@
                     </div>
                     <div className={`relative overflow-hidden rounded-2xl sm:rounded-3xl bg-gradient-to-br ${draft.gradient || BANNER_GRADIENT_PRESETS[0].gradient} text-white shadow-lg px-4 py-3.5 sm:px-6 sm:py-4 lg:px-7 transition-all`}>
                         <div className="flex flex-col lg:grid lg:grid-cols-[minmax(0,1fr)_minmax(0,2fr)_minmax(0,1fr)] lg:items-center gap-2.5 sm:gap-3 lg:gap-4">
-                            {/* Top Row (Mobile/Tablet) / Left Brand & Status (Desktop) */}
-                            <div className="flex items-center justify-between lg:justify-start gap-2.5 w-full min-w-0">
+                            {/* Top Row (Mobile/Tablet) / Left Brand with Integrated Live Connection Status (Desktop) */}
+                            <div className="flex items-center justify-start gap-2.5 w-full min-w-0">
                                 <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
                                     <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl sm:rounded-2xl bg-white/15 backdrop-blur border border-white/20 flex items-center justify-center shrink-0 shadow-sm">
                                         <i className={`fas ${greetingMeta.icon} ${greetingMeta.iconColor} text-sm sm:text-base`}></i>
@@ -2320,15 +2655,20 @@
                                         <div className="text-[11px] sm:text-xs font-bold text-white/80 leading-tight truncate">
                                             {greetingMeta.label}
                                         </div>
-                                        <div className="text-xs sm:text-sm font-black tracking-tight text-white leading-tight truncate">
-                                            {appName || activeShopName || 'Solaris Store'}
+                                        <div className="flex items-center gap-1.5 min-w-0">
+                                            <span className="text-xs sm:text-sm font-black tracking-tight text-white leading-tight truncate">
+                                                {appName || activeShopName || 'Solaris Store'}
+                                            </span>
+                                            <span
+                                                title="Connection Status: Live"
+                                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-white/15 border border-white/20 text-[9px] font-extrabold text-white/95 shrink-0"
+                                            >
+                                                <i className="fas fa-tower-broadcast text-[8px] text-emerald-300"></i>
+                                                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
+                                            </span>
                                         </div>
                                     </div>
                                 </div>
-                                <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white/15 backdrop-blur border border-white/20 text-[10px] font-extrabold text-white shrink-0">
-                                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
-                                    <span>Live</span>
-                                </span>
                             </div>
 
                             {/* Center Column: Badge Text, Banner Headline & Subtitle Centered Across Full Banner */}
@@ -3822,9 +4162,9 @@
         });
     };
 
-    const PaymentModal = ({ total, cart = [], products = [], loyaltyRule = null, customer, shop, systemConfig, todaySales = [], activeShift = null, userProfile = null, defaultMethod = 'Cash', fulfilmentType = 'pickup', deliveryAddress = '', onDeliveryAddressChange = null, deliveryNote = '', onDeliveryNoteChange = null, onConfirm, onCancel, isProcessing }) => {
+    const PaymentModal = ({ total, cart = [], products = [], loyaltyRule = null, customer, shop, systemConfig, todaySales = [], activeShift = null, userProfile = null, defaultMethod = 'KHQR', dark = false, b2cMode = false, fulfilmentType = 'pickup', onFulfilmentTypeChange = null, pickupMinutes = 20, onPickupMinutesChange = null, deliveryZoneEta = '25–40 mins', deliveryFeeKHR = 0, customerAreaLabel = '', deliveryAddress = '', onDeliveryAddressChange = null, deliveryNote = '', onDeliveryNoteChange = null, onConfirm, onCancel, isProcessing }) => {
         const hasOwnOpenShift = isShiftOwnedByUser(activeShift, userProfile);
-        const [method, setMethod] = useState(() => defaultMethod || 'Cash');
+        const [method, setMethod] = useState(() => (b2cMode ? 'KHQR' : (defaultMethod || 'KHQR')));
         const [tenderedKHR, setTenderedKHR] = useState('');
         const [tenderedUSD, setTenderedUSD] = useState('');
         const [exchangeRate, setExchangeRate] = useState(() => Number(shop?.khqrConfig?.exchangeRate) || 4000);
@@ -4222,6 +4562,31 @@
         const isDeliveryOrder = fulfilmentType === 'delivery';
         const trimmedDeliveryAddress = String(deliveryAddress || '').trim();
         const isMissingDeliveryAddress = isDeliveryOrder && trimmedDeliveryAddress.length === 0;
+        const safePickupMinutes = Math.max(10, Math.min(180, Number(pickupMinutes) || 20));
+        const etaScheduleMeta = useMemo(() => {
+            const nowMs = Date.now();
+            const fmtClock = (ms) => new Date(ms).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
+            if (isDeliveryOrder) {
+                const nums = String(deliveryZoneEta || '25–40 mins').match(/\d+/g)?.map(Number).filter(n => n > 0) || [25, 40];
+                const minMins = nums[0] || 25;
+                const maxMins = nums[1] || Math.max(minMins + 15, 40);
+                const estStartMs = nowMs + minMins * 60 * 1000;
+                const estEndMs = nowMs + maxMins * 60 * 1000;
+                return {
+                    expectedReadyAtMs: estEndMs,
+                    etaMins: maxMins,
+                    windowLabel: `${fmtClock(estStartMs)} – ${fmtClock(estEndMs)}`,
+                    badgeText: deliveryZoneEta || `${minMins}–${maxMins} mins`
+                };
+            }
+            const pickupAtMs = nowMs + safePickupMinutes * 60 * 1000;
+            return {
+                expectedReadyAtMs: pickupAtMs,
+                etaMins: safePickupMinutes,
+                windowLabel: fmtClock(pickupAtMs),
+                badgeText: `In ${safePickupMinutes} mins`
+            };
+        }, [isDeliveryOrder, safePickupMinutes, deliveryZoneEta]);
         const canPay = !isBelowVoidCredit && !isMissingDeliveryAddress && (method === 'KHQR' ? true : (isSplitMethod ? isSplitReady : totalTendered >= netTotal));
 
         // Atomic KHQR verification timer session (prevents stale Cash-mode timestamps & auto-stops at 0:00)
@@ -4746,6 +5111,10 @@
                     verifiedAba: parsedAba,
                     autoVerified: true,
                     khqrCurrency,
+                    fulfilmentType,
+                    pickupMinutes: isDeliveryOrder ? null : safePickupMinutes,
+                    expectedReadyAtMs: etaScheduleMeta.expectedReadyAtMs,
+                    deliveryZoneEta: isDeliveryOrder ? etaScheduleMeta.badgeText : '',
                     deliveryAddress: trimmedDeliveryAddress,
                     deliveryNote: String(deliveryNote || '').trim()
                 });
@@ -5068,11 +5437,15 @@
         return (
             <div
                 onClick={e => { if (e.target === e.currentTarget && !isProcessing && !verifiedAbaPayload && onCancel) onCancel(); }}
-                className="fixed inset-0 bg-slate-950/80 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4 z-[220]"
+                className="fixed inset-0 bg-slate-950/60 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4 z-[220]"
             >
-                <div className="bg-slate-800 rounded-t-2xl sm:rounded-2xl shadow-2xl w-full max-w-4xl border border-slate-700 overflow-hidden flex flex-col max-h-[94dvh] relative animate-fade-in-up">
+                <div className={`rounded-t-3xl sm:rounded-3xl shadow-2xl w-full max-w-4xl border overflow-hidden flex flex-col max-h-[94dvh] relative animate-fade-in-up ${
+                    dark ? 'bg-slate-900 border-slate-800 text-slate-100' : 'bg-white border-slate-200 text-slate-900'
+                }`}>
                     {localToast && (
-                        <div className="absolute top-3 left-1/2 -translate-x-1/2 z-50 bg-slate-900/95 border border-emerald-500/40 text-slate-100 px-3.5 py-2 rounded-xl shadow-2xl text-xs font-bold flex items-center gap-2 max-w-[92%] animate-fade-in-up">
+                        <div className={`absolute top-3 left-1/2 -translate-x-1/2 z-50 border px-3.5 py-2 rounded-2xl shadow-2xl text-xs font-bold flex items-center gap-2 max-w-[92%] animate-fade-in-up ${
+                            dark ? 'bg-slate-900/95 border-emerald-500/40 text-slate-100' : 'bg-slate-900/95 border-slate-800 text-white'
+                        }`}>
                             <i className="fa-solid fa-circle-check text-emerald-400"></i>
                             <span>{localToast}</span>
                         </div>
@@ -5105,35 +5478,41 @@
                         </div>
                     )}
 
-                    <div className="p-3.5 sm:p-4 border-b border-slate-700 text-center shrink-0">
-                        <h2 className="text-slate-400 text-[11px] uppercase font-bold tracking-wider mb-0.5">
+                    <div className={`p-3.5 sm:p-4 border-b text-center shrink-0 ${
+                        dark ? 'border-slate-800 bg-slate-950/60' : 'border-slate-200/80 bg-slate-50/70'
+                    }`}>
+                        <h2 className={`text-[11px] uppercase font-bold tracking-wider mb-0.5 ${dark ? 'text-slate-400' : 'text-slate-500'}`}>
                             {linkedVoidCredit ? 'Net Balance Due (After Void Credit)' : 'Total Amount Due'}
                         </h2>
                         {(totalDiscount > 0 || voidCreditApplied > 0) && (
-                            <div className="text-xs text-slate-400 flex items-center justify-center gap-2 flex-wrap">
+                            <div className={`text-xs flex items-center justify-center gap-2 flex-wrap ${dark ? 'text-slate-400' : 'text-slate-500'}`}>
                                 {totalDiscount > 0 && (
                                     <span className="line-through">Subtotal: ៛{khrFormatter.format(effectiveGrossTotal)}</span>
                                 )}
                                 {voidCreditApplied > 0 && (
-                                    <span className="text-sky-300 font-bold">
+                                    <span className="text-blue-600 dark:text-sky-300 font-bold">
                                         Bill: ៛{khrFormatter.format(billAfterDiscount)} − Void Credit ({linkedVoidCredit.receiptNo}): ៛{khrFormatter.format(voidCreditApplied)}
                                     </span>
                                 )}
                             </div>
                         )}
-                        <div className="text-2xl sm:text-3xl md:text-4xl font-bold text-white">៛{khrFormatter.format(netTotal)}</div>
-                        <div className="text-xs text-slate-400 mt-0.5">≈ {usdFormatter.format(netTotal / validRate)}</div>
+                        <div className="text-2xl sm:text-3xl md:text-4xl font-black text-blue-600 dark:text-blue-400 tabular-nums">៛{khrFormatter.format(netTotal)}</div>
+                        <div className={`text-xs font-semibold mt-0.5 tabular-nums ${dark ? 'text-slate-400' : 'text-slate-500'}`}>≈ {usdFormatter.format(netTotal / validRate)}</div>
                     </div>
 
                     <div className="p-3.5 sm:p-4 space-y-3 overflow-y-auto flex-1 flex flex-col">
                         {verifiedAbaPayload && (
-                            <div className="p-3 rounded-xl bg-emerald-600/20 border-2 border-emerald-400 text-emerald-100 text-xs flex flex-wrap items-center justify-between gap-2 animate-fade-in-up">
+                            <div className={`p-3 rounded-2xl border-2 text-xs flex flex-wrap items-center justify-between gap-2 animate-fade-in-up ${
+                                dark
+                                    ? 'bg-emerald-950/40 border-emerald-500/60 text-emerald-100'
+                                    : 'bg-emerald-50 border-emerald-300 text-emerald-900'
+                            }`}>
                                 <div className="flex items-center gap-2.5 min-w-0">
-                                    <div className="w-8 h-8 rounded-full bg-emerald-500 text-white flex items-center justify-center shrink-0 shadow">
+                                    <div className="w-8 h-8 rounded-full bg-emerald-600 text-white flex items-center justify-center shrink-0 shadow">
                                         <i className={`fas ${isProcessing ? 'fa-spinner fa-spin' : 'fa-check'}`}></i>
                                     </div>
                                     <div className="min-w-0">
-                                        <div className="font-black text-emerald-300 uppercase tracking-wide">
+                                        <div className="font-black text-emerald-700 dark:text-emerald-300 uppercase tracking-wide">
                                             {isMissingDeliveryAddress
                                                 ? 'ABA Payment Verified — Enter Delivery Address'
                                                 : autoSubmitStatus === 'failed'
@@ -5142,7 +5521,7 @@
                                                         ? 'ABA Payment Verified — Auto-Submitting Bill...'
                                                         : 'ABA Payment Verified'}
                                         </div>
-                                        <div className="text-[11px] text-emerald-100/90 truncate">
+                                        <div className={`text-[11px] truncate ${dark ? 'text-emerald-100/90' : 'text-emerald-800'}`}>
                                             {verifiedAbaPayload.currency === 'KHR'
                                                 ? `៛${Number(verifiedAbaPayload.amount).toLocaleString()}`
                                                 : `$${Number(verifiedAbaPayload.amount).toFixed(2)}`}
@@ -5152,7 +5531,7 @@
                                             <strong className="font-mono">{verifiedAbaPayload.apv || apvRefInput || 'OK'}</strong>
                                         </div>
                                         {autoSubmitError && (
-                                            <div className="text-[11px] text-amber-300 font-semibold mt-1">
+                                            <div className="text-[11px] text-amber-600 dark:text-amber-300 font-semibold mt-1">
                                                 <i className="fas fa-exclamation-circle mr-1"></i>{autoSubmitError}
                                             </div>
                                         )}
@@ -5163,303 +5542,250 @@
                                         type="button"
                                         disabled={isProcessing}
                                         onClick={() => handleAutoVerifiedMatch(verifiedAbaPayload, true)}
-                                        className="px-3 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-[11px] font-black uppercase shrink-0 transition shadow"
+                                        className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-black uppercase shrink-0 transition shadow"
                                     >
                                         <i className="fas fa-redo mr-1"></i>Retry Submit
                                     </button>
                                 ) : (
-                                    <span className="px-2.5 py-1 rounded-full bg-emerald-500 text-white text-[10px] font-black uppercase shrink-0">
-                                        PAID
+                                    <span className={`px-2.5 py-1 rounded-xl border text-[10px] font-black uppercase shrink-0 ${
+                                        dark
+                                            ? 'bg-emerald-500/20 border-emerald-400/40 text-emerald-200'
+                                            : 'bg-emerald-100 border-emerald-300 text-emerald-700'
+                                    }`}>
+                                        {isMissingDeliveryAddress ? 'Address Needed' : 'Verified'}
                                     </span>
                                 )}
                             </div>
                         )}
 
-                        {/* Loyalty Points Section */}
-                        {customer && (
-                            <div className="bg-slate-900/60 p-3 rounded-lg border border-slate-700 space-y-2">
-                                <div className="flex justify-between items-center text-xs">
-                                    <span className="text-orange-400 font-bold flex items-center gap-1.5">
-                                        <i className="fas fa-star"></i>
-                                        <span>Loyalty ({customer.name})</span>
-                                        {loyaltyStatus.isExpired && (
-                                            <span className="px-1.5 py-0.5 text-[9px] font-black uppercase bg-red-500/20 text-red-300 border border-red-500/30 rounded">
-                                                Expired ({loyaltyRule?.expirationPeriod})
-                                            </span>
-                                        )}
-                                    </span>
-                                    <span className="text-slate-400">
-                                        Active: <strong className="text-orange-300">{khrFormatter.format(availablePoints)} Pts</strong>
-                                    </span>
-                                </div>
-
-                                {loyaltyRule && requiredRedeemPts > 0 ? (
-                                    <div className="bg-slate-800/90 p-2.5 rounded-lg border border-orange-500/30 space-y-2">
-                                        <div className="flex items-center justify-between gap-2">
-                                            <div className="text-xs min-w-0">
-                                                <div className="font-bold text-slate-200 truncate">
-                                                    Redeem {requiredRedeemPts} Pts &rarr; 1 Free Product (&le; ៛{khrFormatter.format(loyaltyRule.maxRewardPriceKhr || 0)})
-                                                </div>
-                                                {!canClaimFreeReward ? (
-                                                    <div className="text-[11px] text-slate-400 truncate mt-0.5">
-                                                        Need <strong>{requiredRedeemPts - availablePoints} more pts</strong> to claim a free product
-                                                    </div>
-                                                ) : resolvedRewardSelection ? (
-                                                    <div className="text-[11px] text-emerald-400 truncate mt-0.5">
-                                                        {resolvedRewardSelection.source === 'cart' ? 'In Cart:' : 'Auto-Add Free Item:'}{' '}
-                                                        <strong>{resolvedRewardSelection.name}</strong> (-៛{khrFormatter.format(resolvedRewardSelection.price)})
-                                                    </div>
-                                                ) : (
-                                                    <div className="text-[11px] text-amber-300 truncate mt-0.5">
-                                                        No eligible reward products found under ៛{khrFormatter.format(loyaltyRule.maxRewardPriceKhr || 0)}
-                                                    </div>
-                                                )}
-                                            </div>
-                                            <button
-                                                type="button"
-                                                disabled={!canClaimFreeReward || !resolvedRewardSelection}
-                                                onClick={() => setClaimFreeProduct(prev => !prev)}
-                                                className={`px-3 py-1.5 rounded-lg text-xs font-black shrink-0 transition ${
-                                                    claimFreeProduct
-                                                        ? 'bg-emerald-600 text-white shadow-md shadow-emerald-900/40'
-                                                        : 'bg-orange-500/20 text-orange-300 border border-orange-500/40 hover:bg-orange-600 hover:text-white disabled:opacity-40 disabled:cursor-not-allowed'
-                                                }`}
-                                            >
-                                                {claimFreeProduct
-                                                    ? `Claimed (-៛${khrFormatter.format(resolvedRewardSelection?.price || 0)})`
-                                                    : `Redeem ${requiredRedeemPts} Pts`}
-                                            </button>
-                                        </div>
-
-                                        {canClaimFreeReward && (eligibleCartRewardItems.length + eligibleCatalogRewardProducts.length > 0) && (
-                                            <div className="flex items-center gap-2 pt-1 border-t border-slate-700/70">
-                                                <span className="text-[10px] font-bold uppercase text-slate-400 shrink-0">
-                                                    <i className="fas fa-gift text-pink-400 mr-1"></i>Reward Item:
-                                                </span>
-                                                <select
-                                                    value={selectedRewardKey}
-                                                    onChange={e => setSelectedRewardKey(e.target.value)}
-                                                    className="flex-1 min-w-0 bg-slate-900 text-slate-200 text-xs font-semibold px-2.5 py-1 rounded-lg border border-slate-600 outline-none focus:border-orange-400"
-                                                >
-                                                    {eligibleCartRewardItems.length > 0 && (
-                                                        <optgroup label="Items in Current Ticket">
-                                                            {eligibleCartRewardItems.map(item => (
-                                                                <option key={`cart:${item.productId}`} value={`cart:${item.productId}`}>
-                                                                    [In Cart] {item.name} — ៛{khrFormatter.format(item.price)}
-                                                                </option>
-                                                            ))}
-                                                        </optgroup>
-                                                    )}
-                                                    {eligibleCatalogRewardProducts.length > 0 && (
-                                                        <optgroup label="Add Free Reward Item to Ticket">
-                                                            {eligibleCatalogRewardProducts.map(prod => (
-                                                                <option key={`catalog:${prod.id}`} value={`catalog:${prod.id}`}>
-                                                                    [+ Add Free] {prod.name} — ៛{khrFormatter.format(getEffectiveShopPrice(prod, shop?.id))}
-                                                                </option>
-                                                            ))}
-                                                        </optgroup>
-                                                    )}
-                                                </select>
-                                            </div>
-                                        )}
-                                    </div>
-                                ) : (
-                                    <div className="flex gap-2">
-                                        <input
-                                            type="number"
-                                            value={redeemPoints}
-                                            onChange={e => handleRedeemChange(e.target.value)}
-                                            disabled={availablePoints <= 0}
-                                            placeholder={availablePoints > 0 ? 'Enter points to redeem (៛)' : 'No points available'}
-                                            className="flex-1 bg-slate-800 text-orange-300 font-bold px-3 py-2 rounded border border-slate-600 focus:border-orange-500 outline-none text-sm disabled:opacity-50"
-                                            min="0"
-                                            max={maxRedeemable}
-                                        />
-                                        {availablePoints > 0 && (
-                                            <button
-                                                type="button"
-                                                onClick={() => setRedeemPoints(parsedRedemption === maxRedeemable ? '' : maxRedeemable.toString())}
-                                                className="px-3 py-2 text-xs font-bold bg-orange-600/20 text-orange-300 border border-orange-500/40 rounded hover:bg-orange-600 hover:text-white transition whitespace-nowrap"
-                                            >
-                                                {parsedRedemption === maxRedeemable && maxRedeemable > 0 ? 'Clear' : 'Use Max'}
-                                            </button>
-                                        )}
-                                    </div>
-                                )}
-
-                                <div className="flex items-center justify-between text-[11px] pt-1 border-t border-slate-800 text-slate-400">
-                                    <span>Earn on ៛{khrFormatter.format(netTotal)}: <strong className="text-emerald-400">+{previewPointsEarned} Pts</strong></span>
-                                    {effectivePointsUsed > 0 && <span>Used: <strong className="text-rose-400">-{effectivePointsUsed} Pts</strong></span>}
-                                    <span>New Balance: <strong className="text-amber-300">{khrFormatter.format(previewEndingPoints)} Pts</strong></span>
-                                </div>
-                            </div>
-                        )}
-
-                        {/* Main Payment Workspace: Permanent 2-Column Grid across Cash, KHQR & Split */}
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 items-start">
-                            {/* LEFT COLUMN: Received Bill Payment (Cash/Split) or ABA KHQR Verification (KHQR) + Voided Bill Exchange Credit */}
+                        <div className={`grid grid-cols-1 ${(isKhqrLiveActive || (isSplitMethod && !isSplitReady) || (method === 'KHQR' && netTotal === 0)) ? 'md:grid-cols-2' : ''} gap-4 items-start`}>
+                            {/* Left Column: B2C Fulfilment/Timer/Note + Cash/Split Tendered or ABA KHQR Verification */}
                             <div className="space-y-3">
-                                {(method === 'Cash' || method === 'Split') ? (
-                                    <div className={`p-3.5 rounded-xl border space-y-3 ${isSplitMethod ? 'bg-purple-950/20 border-purple-500/40' : 'bg-slate-900/50 border-slate-700'}`}>
-                                        {isSplitMethod && (
-                                            <div className="space-y-2 pb-2 border-b border-purple-500/30">
-                                                <div className="flex items-center justify-between text-xs">
-                                                    <span className="font-black text-purple-300 uppercase tracking-wider flex items-center gap-1.5">
-                                                        <i className="fas fa-layer-group"></i>
-                                                        <span>1. Cash Portion</span>
+                                {b2cMode && (
+                                    <div className={`rounded-2xl border p-3.5 sm:p-4 space-y-3 ${
+                                        dark ? 'bg-slate-950/70 border-slate-800' : 'bg-slate-50 border-slate-200'
+                                    }`}>
+                                        <div className={`flex items-center justify-between gap-2 pb-2.5 border-b ${
+                                            dark ? 'border-slate-800' : 'border-slate-200/80'
+                                        }`}>
+                                            <span className="text-xs font-black text-blue-600 dark:text-blue-400 uppercase tracking-wider flex items-center gap-1.5">
+                                                <i className={`fas ${isDeliveryOrder ? 'fa-motorcycle' : 'fa-store'}`}></i>
+                                                <span>{isDeliveryOrder ? 'Delivery to Door' : 'Store Pickup'}</span>
+                                            </span>
+                                            <span className={`px-2.5 py-0.5 rounded-full border text-[10px] font-black uppercase ${
+                                                dark
+                                                    ? 'bg-rose-500/15 border-rose-500/35 text-rose-300'
+                                                    : 'bg-rose-50 border-rose-200 text-rose-600'
+                                            }`}>
+                                                Full KHQR Payment
+                                            </span>
+                                        </div>
+
+                                        {typeof onFulfilmentTypeChange === 'function' && (
+                                            <div className={`grid grid-cols-2 gap-1 p-1 rounded-2xl border ${
+                                                dark ? 'bg-slate-900 border-slate-800' : 'bg-slate-100 border-slate-200/80'
+                                            }`}>
+                                                {[
+                                                    { id: 'pickup', label: 'Store Pickup', icon: 'fa-store', disabled: shop?.b2cPickupEnabled === false },
+                                                    { id: 'delivery', label: 'Delivery to Door', icon: 'fa-motorcycle', disabled: shop?.b2cDeliveryEnabled === false }
+                                                ].map(opt => (
+                                                    <button
+                                                        key={opt.id}
+                                                        type="button"
+                                                        disabled={opt.disabled || Boolean(verifiedAbaPayload)}
+                                                        onClick={() => onFulfilmentTypeChange(opt.id)}
+                                                        className={`min-h-[38px] py-1.5 px-2 rounded-xl text-[11px] font-extrabold flex items-center justify-center gap-1.5 transition disabled:opacity-45 ${
+                                                            fulfilmentType === opt.id
+                                                                ? 'bg-blue-600 text-white shadow-sm'
+                                                                : dark ? 'text-slate-300 hover:bg-slate-800' : 'text-slate-600 hover:bg-white/80'
+                                                        }`}
+                                                    >
+                                                        <i className={`fas ${opt.icon} text-[10px]`}></i>
+                                                        <span>{opt.label}</span>
+                                                    </button>
+                                                ))}
+                                            </div>
+                                        )}
+
+                                        {isDeliveryOrder ? (
+                                            <div className="space-y-2.5">
+                                                <div className={`p-3 rounded-2xl border flex items-center justify-between gap-2 ${
+                                                    dark ? 'bg-sky-950/35 border-sky-500/35' : 'bg-sky-50/90 border-sky-200'
+                                                }`}>
+                                                    <div className="min-w-0">
+                                                        <div className="text-[10px] font-black uppercase tracking-wider text-sky-600 dark:text-sky-400 flex items-center gap-1">
+                                                            <i className="fas fa-truck-fast"></i>
+                                                            <span>Expected Delivery to Door</span>
+                                                        </div>
+                                                        <div className={`text-xs font-black mt-0.5 ${dark ? 'text-slate-100' : 'text-slate-900'}`}>
+                                                            {etaScheduleMeta.badgeText}{' '}
+                                                            <span className="text-sky-600 dark:text-sky-300 font-bold">• Est. {etaScheduleMeta.windowLabel}</span>
+                                                        </div>
+                                                    </div>
+                                                    <span className={`px-2.5 py-1 rounded-xl text-[10px] font-black shrink-0 tabular-nums ${
+                                                        dark ? 'bg-sky-500/20 text-sky-200' : 'bg-sky-100 text-sky-700'
+                                                    }`}>
+                                                        {deliveryFeeKHR > 0 ? `+៛${khrFormatter.format(deliveryFeeKHR)}` : 'Free'}
                                                     </span>
-                                                    <div className="flex items-center gap-1">
-                                                        {[25, 50, 75].map(pct => (
-                                                            <button
-                                                                key={pct}
-                                                                type="button"
-                                                                onClick={() => {
-                                                                    const amt = Math.round((netTotal * (pct / 100)) / 100) * 100;
-                                                                    setTenderedKHR(String(amt));
-                                                                    setTenderedUSD('');
-                                                                    setAutoExact(false);
-                                                                }}
-                                                                className="px-2 py-0.5 rounded bg-purple-600/25 hover:bg-purple-600 text-purple-200 hover:text-white border border-purple-500/40 text-[10px] font-bold transition"
-                                                            >
-                                                                {pct}%
-                                                            </button>
-                                                        ))}
-                                                    </div>
                                                 </div>
-                                                <div className="grid grid-cols-2 gap-2">
-                                                    <div className="bg-slate-900/90 p-2 rounded-lg border border-emerald-500/30">
-                                                        <div className="text-[10px] font-bold uppercase text-emerald-400">Cash Portion</div>
-                                                        <div className="text-base font-black text-white font-mono">៛{khrFormatter.format(splitCashAmount)}</div>
-                                                        <div className="text-[10px] text-slate-400 font-mono">≈ ${(splitCashAmount / validRate).toFixed(2)}</div>
+                                                <div>
+                                                    <label className={`block text-[11px] font-bold mb-1 ${dark ? 'text-slate-300' : 'text-slate-700'}`}>
+                                                        Delivery Address <span className="text-rose-500">*</span>
+                                                        {customerAreaLabel && <span className="opacity-60 font-normal ml-1">({customerAreaLabel})</span>}
+                                                    </label>
+                                                    <input
+                                                        type="text"
+                                                        value={deliveryAddress}
+                                                        onChange={e => onDeliveryAddressChange && onDeliveryAddressChange(e.target.value)}
+                                                        placeholder="House #, Street, Borey / Building, Landmark..."
+                                                        className={`w-full min-h-[42px] px-3 py-2 rounded-xl border text-xs outline-none focus:ring-2 focus:ring-blue-500 transition ${
+                                                            dark
+                                                                ? 'bg-slate-900 text-slate-100 placeholder:text-slate-500'
+                                                                : 'bg-white text-slate-900 placeholder:text-slate-400'
+                                                        } ${
+                                                            isMissingDeliveryAddress
+                                                                ? 'border-amber-500 focus:border-amber-500'
+                                                                : dark ? 'border-slate-700' : 'border-slate-200'
+                                                        }`}
+                                                    />
+                                                </div>
+                                            </div>
+                                        ) : (
+                                            <div className="space-y-2.5">
+                                                <div className={`p-3 rounded-2xl border flex items-center justify-between gap-2 ${
+                                                    dark ? 'bg-emerald-950/30 border-emerald-500/35' : 'bg-emerald-50/90 border-emerald-200'
+                                                }`}>
+                                                    <div className="min-w-0">
+                                                        <div className="text-[10px] font-black uppercase tracking-wider text-emerald-600 dark:text-emerald-400 flex items-center gap-1">
+                                                            <i className="fas fa-stopwatch"></i>
+                                                            <span>Pickup Timer • {shop?.name || 'Branch'}</span>
+                                                        </div>
+                                                        <div className={`text-xs font-black mt-0.5 ${dark ? 'text-slate-100' : 'text-slate-900'}`}>
+                                                            Ready in {safePickupMinutes} mins{' '}
+                                                            <span className="text-emerald-600 dark:text-emerald-300 font-bold">• Around {etaScheduleMeta.windowLabel}</span>
+                                                        </div>
                                                     </div>
-                                                    <div className="bg-slate-900/90 p-2 rounded-lg border border-sky-500/30">
-                                                        <div className="text-[10px] font-bold uppercase text-sky-400">KHQR Balance</div>
-                                                        <div className="text-base font-black text-sky-300 font-mono">៛{khrFormatter.format(splitKhqrAmount)}</div>
-                                                        <div className="text-[10px] text-slate-400 font-mono">≈ ${usdEquivalent}</div>
-                                                    </div>
+                                                    <span className={`px-2.5 py-1 rounded-xl text-[10px] font-black shrink-0 ${
+                                                        dark ? 'bg-emerald-500/20 text-emerald-200' : 'bg-emerald-100 text-emerald-700'
+                                                    }`}>
+                                                        Free
+                                                    </span>
+                                                </div>
+                                                <div className="grid grid-cols-5 gap-1.5">
+                                                    {[15, 20, 30, 45, 60].map(mins => (
+                                                        <button
+                                                            key={mins}
+                                                            type="button"
+                                                            onClick={() => onPickupMinutesChange && onPickupMinutesChange(mins)}
+                                                            className={`min-h-[36px] py-1.5 rounded-xl text-[11px] font-extrabold border transition ${
+                                                                safePickupMinutes === mins
+                                                                    ? 'bg-emerald-600 border-emerald-600 text-white shadow-sm'
+                                                                    : dark
+                                                                        ? 'bg-slate-900 border-slate-800 text-slate-300 hover:border-emerald-500/50'
+                                                                        : 'bg-white border-slate-200 text-slate-700 hover:border-emerald-400'
+                                                            }`}
+                                                        >
+                                                            {mins}m
+                                                        </button>
+                                                    ))}
                                                 </div>
                                             </div>
                                         )}
 
-                                        <div className="flex justify-between items-center text-xs text-slate-400">
-                                            <span>Exchange Rate (1 USD):</span>
-                                            <div className="flex items-center">
-                                                <span className="mr-1">៛</span>
-                                                <input
-                                                    type="number"
-                                                    value={exchangeRate}
-                                                    onChange={e => setExchangeRate(parseFloat(e.target.value) || 0)}
-                                                    className="w-20 bg-slate-800 border border-slate-600 rounded px-2 py-0.5 text-right text-white font-bold focus:border-blue-500 outline-none"
-                                                />
-                                            </div>
+                                        <div>
+                                            <label className={`block text-[11px] font-bold mb-1 ${dark ? 'text-slate-300' : 'text-slate-700'}`}>
+                                                <i className="fas fa-comment-dots text-blue-500 mr-1"></i>
+                                                Customer Note <span className="opacity-60 font-normal">(Optional)</span>
+                                            </label>
+                                            <textarea
+                                                rows={2}
+                                                value={deliveryNote}
+                                                onChange={e => onDeliveryNoteChange && onDeliveryNoteChange(e.target.value)}
+                                                placeholder={isDeliveryOrder ? 'Gate code, call on arrival, leave at lobby...' : 'Special request, packing note, pickup person...'}
+                                                className={`w-full px-3 py-2 rounded-xl border text-xs outline-none focus:ring-2 focus:ring-blue-500 resize-none transition ${
+                                                    dark
+                                                        ? 'bg-slate-900 border-slate-700 text-slate-100 placeholder:text-slate-500'
+                                                        : 'bg-white border-slate-200 text-slate-900 placeholder:text-slate-400'
+                                                }`}
+                                            />
                                         </div>
+                                    </div>
+                                )}
 
-                                        <div className="grid grid-cols-2 gap-3">
+                                {b2cMode && collisionCandidateAba && (
+                                    <div className={`border-2 rounded-2xl p-3 text-xs space-y-2 animate-fade-in-up ${
+                                        dark
+                                            ? 'bg-amber-950/40 border-amber-500/60 text-amber-100'
+                                            : 'bg-amber-50 border-amber-300 text-amber-950'
+                                    }`}>
+                                        <div className="font-black text-amber-700 dark:text-amber-300 flex items-center gap-1.5">
+                                            <i className="fas fa-exclamation-triangle"></i>
+                                            <span>Payment Detected — Confirm Payer</span>
+                                        </div>
+                                        <div className="text-[11px] opacity-90">
+                                            Received <strong>{collisionCandidateAba.currency === 'KHR' ? `៛${Number(collisionCandidateAba.amount).toLocaleString()}` : `$${Number(collisionCandidateAba.amount).toFixed(2)}`}</strong> from <strong>{collisionCandidateAba.payerName} ({collisionCandidateAba.maskedAccount})</strong> via <strong>{collisionCandidateAba.paymentChannel || 'ABA PAY'}</strong> • APV: <code className="font-mono">{collisionCandidateAba.apv}</code>
+                                        </div>
+                                        <div className="flex gap-2">
+                                            <button type="button" onClick={() => handleDismissCollisionCandidate(collisionCandidateAba)} className={`flex-1 py-2 rounded-xl font-bold text-[11px] ${dark ? 'bg-slate-800 text-slate-300' : 'bg-slate-200 text-slate-700'}`}>Not Mine</button>
+                                            <button type="button" onClick={() => handleAutoVerifiedMatch(collisionCandidateAba, true)} className="flex-1 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-black text-[11px]">Confirm &amp; Complete</button>
+                                        </div>
+                                    </div>
+                                )}
+
+                                {b2cMode && collisionCandidateAba && (
+                                    <div className="bg-amber-500/20 border-2 border-amber-400 rounded-xl p-3 text-xs space-y-2 animate-fade-in-up">
+                                        <div className="font-black text-amber-300 flex items-center gap-1.5">
+                                            <i className="fas fa-exclamation-triangle"></i>
+                                            <span>Payment Detected — Confirm Payer</span>
+                                        </div>
+                                        <div className="text-slate-200 text-[11px]">
+                                            Received <strong>{collisionCandidateAba.currency === 'KHR' ? `៛${Number(collisionCandidateAba.amount).toLocaleString()}` : `$${Number(collisionCandidateAba.amount).toFixed(2)}`}</strong> from <strong>{collisionCandidateAba.payerName} ({collisionCandidateAba.maskedAccount})</strong> via <strong>{collisionCandidateAba.paymentChannel || 'ABA PAY'}</strong> • APV: <code className="font-mono">{collisionCandidateAba.apv}</code>
+                                        </div>
+                                        <div className="flex gap-2">
+                                            <button type="button" onClick={() => handleDismissCollisionCandidate(collisionCandidateAba)} className="flex-1 py-1.5 rounded-lg bg-slate-700 text-slate-300 font-bold text-[11px]">Not Mine</button>
+                                            <button type="button" onClick={() => handleAutoVerifiedMatch(collisionCandidateAba, true)} className="flex-1 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-black text-[11px]">Confirm &amp; Complete</button>
+                                        </div>
+                                    </div>
+                                )}
+
+                                {!b2cMode && ((method === 'Cash' || isSplitMethod) ? (
+                                    <div className="bg-slate-900/50 border border-slate-700 rounded-xl p-3.5 space-y-3">
+                                        <div className="flex items-center justify-between pb-2 border-b border-slate-700/80">
+                                            <span className="text-xs font-black text-blue-400 uppercase tracking-wider flex items-center gap-1.5">
+                                                <i className="fas fa-money-bill-wave"></i>
+                                                <span>{isSplitMethod ? '1. Cash Portion' : 'Cash Tendered'}</span>
+                                            </span>
+                                            <span className="text-[10px] font-mono text-slate-400">Rate: ៛{khrFormatter.format(validRate)}</span>
+                                        </div>
+                                        <div className="grid grid-cols-2 gap-2.5">
                                             <div>
-                                                <label className="block text-xs font-medium text-emerald-400 mb-1">
-                                                    {isSplitMethod ? 'Cash Part USD ($)' : 'Recieved USD ($)'}
-                                                </label>
-                                                <input
-                                                    type="text"
-                                                    inputMode="decimal"
-                                                    value={formatNumber(tenderedUSD)}
-                                                    onChange={handleTenderedUSDChange}
-                                                    className="w-full bg-slate-800 text-white text-lg font-bold p-2.5 rounded border border-slate-600 focus:border-green-500 outline-none text-right"
-                                                    placeholder="0.00"
-                                                />
-                                            </div>
-                                            <div>
-                                                <label className="block text-xs font-medium text-blue-400 mb-1">
-                                                    {isSplitMethod ? 'Cash Part KHR (៛)' : 'Recieved KHR (៛)'}
-                                                </label>
+                                                <label className="block text-[11px] font-bold text-slate-300 mb-1">KHR (៛)</label>
                                                 <input
                                                     type="text"
                                                     inputMode="numeric"
                                                     value={formatNumber(tenderedKHR)}
                                                     onChange={handleTenderedKHRChange}
-                                                    className="w-full bg-slate-800 text-white text-lg font-bold p-2.5 rounded border border-slate-600 focus:border-blue-500 outline-none text-right"
                                                     placeholder="0"
+                                                    className="w-full bg-slate-800 text-white font-mono font-bold px-3 py-2 rounded-xl border border-slate-600 focus:border-blue-500 outline-none text-sm"
+                                                />
+                                            </div>
+                                            <div>
+                                                <label className="block text-[11px] font-bold text-slate-300 mb-1">USD ($)</label>
+                                                <input
+                                                    type="text"
+                                                    inputMode="decimal"
+                                                    value={tenderedUSD}
+                                                    onChange={handleTenderedUSDChange}
+                                                    placeholder="0.00"
+                                                    className="w-full bg-slate-800 text-white font-mono font-bold px-3 py-2 rounded-xl border border-slate-600 focus:border-blue-500 outline-none text-sm"
                                                 />
                                             </div>
                                         </div>
-
-                                        {/* Quick Money 2-Row × 7-Column Grid */}
-                                        <div className="space-y-1.5 pt-1">
-                                            <div className="grid grid-cols-7 gap-1 sm:gap-1.5">
-                                                {[1, 5, 10, 20, 50, 100].map(amt => (
-                                                    <button
-                                                        key={`usd-${amt}`}
-                                                        type="button"
-                                                        onClick={() => { setTenderedUSD(amt.toString()); setTenderedKHR(''); setAutoExact(false); }}
-                                                        className="py-2 text-[11px] sm:text-xs font-black bg-emerald-900/35 text-emerald-400 border border-emerald-700/50 rounded-lg hover:bg-emerald-800/60 active:scale-95 transition text-center"
-                                                    >
-                                                        {amt}$
-                                                    </button>
-                                                ))}
-                                                {isSplitMethod ? (
-                                                    <button
-                                                        type="button"
-                                                        onClick={() => {
-                                                            const half = Math.round((netTotal / 2) / 100) * 100;
-                                                            setTenderedKHR(String(half));
-                                                            setTenderedUSD('');
-                                                            setAutoExact(false);
-                                                        }}
-                                                        className="py-2 text-[11px] sm:text-xs font-black bg-purple-600 text-white border border-purple-500 rounded-lg hover:bg-purple-500 active:scale-95 transition text-center"
-                                                    >
-                                                        50%
-                                                    </button>
-                                                ) : (
-                                                    <button
-                                                        type="button"
-                                                        onClick={() => { setTenderedKHR(netTotal.toString()); setTenderedUSD(''); setAutoExact(true); }}
-                                                        className="py-2 text-[11px] sm:text-xs font-black bg-slate-600 text-white border border-slate-500 rounded-lg hover:bg-slate-500 active:scale-95 transition text-center"
-                                                    >
-                                                        Exact
-                                                    </button>
-                                                )}
-                                            </div>
-
-                                            <div className="grid grid-cols-7 gap-1 sm:gap-1.5">
-                                                {[
-                                                    { label: '1K', val: 1000 },
-                                                    { label: '5K', val: 5000 },
-                                                    { label: '10K', val: 10000 },
-                                                    { label: '20K', val: 20000 },
-                                                    { label: '50K', val: 50000 },
-                                                    { label: '100K', val: 100000 }
-                                                ].map(item => (
-                                                    <button
-                                                        key={`khr-${item.val}`}
-                                                        type="button"
-                                                        onClick={() => { setTenderedKHR(item.val.toString()); setTenderedUSD(''); setAutoExact(false); }}
-                                                        className="py-2 text-[11px] sm:text-xs font-black bg-blue-900/35 text-blue-400 border border-blue-700/50 rounded-lg hover:bg-blue-800/60 active:scale-95 transition text-center"
-                                                    >
-                                                        {item.label}
-                                                    </button>
-                                                ))}
-                                                <button
-                                                    type="button"
-                                                    onClick={() => { setTenderedKHR(''); setTenderedUSD(''); setAutoExact(false); }}
-                                                    disabled={!tenderedKHR && !tenderedUSD}
-                                                    className="py-2 text-[11px] sm:text-xs font-black bg-red-900/35 text-red-400 border border-red-800/50 rounded-lg hover:bg-red-800/60 active:scale-95 transition text-center disabled:opacity-40 disabled:cursor-not-allowed"
-                                                >
-                                                    Clear
-                                                </button>
-                                            </div>
-                                        </div>
-
-                                        {isSplitMethod && !isSplitReady && (
-                                            <div className={`text-xs font-semibold px-3 py-2 rounded-lg border flex items-center gap-2 ${
-                                                splitCashAmount <= 0
-                                                    ? 'bg-amber-500/15 border-amber-500/40 text-amber-200'
-                                                    : 'bg-rose-500/15 border-rose-500/40 text-rose-200'
-                                            }`}>
-                                                <i className="fas fa-info-circle shrink-0"></i>
-                                                <span>
-                                                    {splitCashAmount <= 0
-                                                        ? 'Enter the Cash amount received to generate the Dynamic KHQR on the right.'
-                                                        : 'Cash covers the full total. Lower the Cash amount or switch to Cash payment.'}
+                                        {method === 'Cash' && (
+                                            <div className="p-2.5 rounded-xl bg-slate-950/70 border border-slate-700 flex items-center justify-between text-xs">
+                                                <span className="text-slate-400 font-bold">{shortage > 0 ? 'Shortage' : 'Change Due'}</span>
+                                                <span className={`font-mono font-black ${shortage > 0 ? 'text-rose-400' : 'text-emerald-400'}`}>
+                                                    {shortage > 0 ? `-៛${khrFormatter.format(shortage)}` : `៛${khrFormatter.format(change)}`}
                                                 </span>
                                             </div>
                                         )}
@@ -5625,7 +5951,7 @@
                                             />
                                         </div>
                                     </div>
-                                )}
+                                ))}
                             </div>
 
                             {isSplitMethod && !isSplitReady && (
@@ -5663,49 +5989,32 @@
                             )}
 
                             {isKhqrLiveActive && (
-                                <div className="flex flex-col items-center justify-center space-y-2.5 animate-fade-in-up bg-slate-900/50 border border-sky-500/30 rounded-xl p-3">
-                                    {/* PayWay Secrets Sync Status Bar */}
-                                    <div className="w-full max-w-[330px] flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-slate-950/75 border border-slate-700/80 text-[10px]">
-                                        <span className="inline-flex items-center gap-1.5 font-bold truncate">
-                                            {loadingPaywaySecrets ? (
-                                                <>
-                                                    <i className="fas fa-spinner fa-spin text-sky-400"></i>
-                                                    <span className="text-sky-300">Syncing /payway_secrets/...</span>
-                                                </>
-                                            ) : dynamicKhqrPayload ? (
-                                                <>
-                                                    <span className="w-2 h-2 rounded-full bg-emerald-400 shrink-0"></span>
-                                                    <span className="text-emerald-300 truncate">
-                                                        PayWay Synced{paywaySecretDoc?.id ? ` (${paywaySecretDoc.id.slice(0, 8)}…)` : ''}
-                                                    </span>
-                                                </>
-                                            ) : (
-                                                <>
-                                                    <i className="fas fa-exclamation-triangle text-amber-400"></i>
-                                                    <span className="text-amber-300 truncate">Missing KHQR in /payway_secrets/</span>
-                                                </>
-                                            )}
-                                        </span>
-                                        {extractedEmvMeta.acquiringBank && (
-                                            <span className="px-1.5 py-0.5 rounded bg-sky-500/15 text-sky-300 font-black uppercase text-[9px] shrink-0">
-                                                {extractedEmvMeta.acquiringBank}
-                                            </span>
-                                        )}
-                                    </div>
-
+                                <div className={`flex flex-col items-center justify-center space-y-2.5 animate-fade-in-up border rounded-2xl p-3 sm:p-3.5 ${
+                                    dark ? 'bg-slate-950/70 border-slate-800' : 'bg-slate-50 border-slate-200'
+                                }`}>
                                     <div className="w-full max-w-[330px] flex items-center justify-between gap-1.5">
-                                        <div className="bg-slate-800 p-0.5 rounded-lg border border-slate-700 flex items-center gap-1">
+                                        <div className={`p-0.5 rounded-xl border flex items-center gap-1 ${
+                                            dark ? 'bg-slate-900 border-slate-800' : 'bg-white border-slate-200'
+                                        }`}>
                                             <button
                                                 type="button"
                                                 onClick={() => setKhqrCurrency('KHR')}
-                                                className={`px-2 py-1 rounded-md text-[10px] font-black transition ${khqrCurrency === 'KHR' ? 'bg-[#004459] text-white shadow' : 'text-slate-400 hover:text-white'}`}
+                                                className={`px-2.5 py-1 rounded-lg text-[10px] font-black transition ${
+                                                    khqrCurrency === 'KHR'
+                                                        ? 'bg-[#004459] text-white shadow-sm'
+                                                        : dark ? 'text-slate-400 hover:text-white' : 'text-slate-600 hover:text-slate-900'
+                                                }`}
                                             >
                                                 KHR (៛)
                                             </button>
                                             <button
                                                 type="button"
                                                 onClick={() => setKhqrCurrency('USD')}
-                                                className={`px-2 py-1 rounded-md text-[10px] font-black transition ${khqrCurrency === 'USD' ? 'bg-[#26A9C8] text-white shadow' : 'text-slate-400 hover:text-white'}`}
+                                                className={`px-2.5 py-1 rounded-lg text-[10px] font-black transition ${
+                                                    khqrCurrency === 'USD'
+                                                        ? 'bg-[#26A9C8] text-white shadow-sm'
+                                                        : dark ? 'text-slate-400 hover:text-white' : 'text-slate-600 hover:text-slate-900'
+                                                }`}
                                             >
                                                 USD ($)
                                             </button>
@@ -5715,10 +6024,14 @@
                                                 <button
                                                     type="button"
                                                     onClick={toggleBakongIcon}
-                                                    className={`px-2 py-1 rounded-md text-[10px] font-black border transition flex items-center gap-1 ${
+                                                    className={`px-2 py-1 rounded-lg text-[10px] font-black border transition flex items-center gap-1 ${
                                                         showBakongIcon
-                                                            ? 'bg-rose-600/25 text-rose-300 border-rose-500/40 hover:bg-rose-600 hover:text-white'
-                                                            : 'bg-emerald-600/25 text-emerald-300 border-emerald-500/40 hover:bg-emerald-600 hover:text-white'
+                                                            ? dark
+                                                                ? 'bg-rose-500/15 text-rose-300 border-rose-500/35 hover:bg-rose-600 hover:text-white'
+                                                                : 'bg-rose-50 text-rose-600 border-rose-200 hover:bg-rose-600 hover:text-white'
+                                                            : dark
+                                                                ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35 hover:bg-emerald-600 hover:text-white'
+                                                                : 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-600 hover:text-white'
                                                     }`}
                                                     title={showBakongIcon ? 'Bakong Red Icon ON (EC-Q 25% recovery) — Tap for Pure Fast QR (EC-L)' : 'Pure Fast QR (EC-L) — Tap to restore Bakong Red Icon (EC-Q)'}
                                                 >
@@ -5730,19 +6043,23 @@
                                                 <button
                                                     type="button"
                                                     onClick={() => setShowEnlargedQrModal(true)}
-                                                    className="px-2.5 py-1 rounded-md bg-sky-600/25 hover:bg-sky-600 text-sky-300 hover:text-white border border-sky-500/40 text-[10px] font-black transition flex items-center gap-1"
+                                                    className={`px-2.5 py-1 rounded-lg border text-[10px] font-black transition flex items-center gap-1 ${
+                                                        dark
+                                                            ? 'bg-blue-500/15 hover:bg-blue-600 text-blue-300 hover:text-white border-blue-500/35'
+                                                            : 'bg-blue-50 hover:bg-blue-600 text-blue-600 hover:text-white border-blue-200'
+                                                    }`}
                                                     title="Open 340px full-contrast KHQR scan view"
                                                 >
                                                     <i className="fas fa-expand-alt"></i>
                                                     <span>Zoom</span>
                                                 </button>
                                             )}
-                                            <span className={`px-2 py-1 rounded-md text-[10px] font-mono font-bold border ${
+                                            <span className={`px-2 py-1 rounded-lg text-[10px] font-mono font-bold border ${
                                                 isKhqrTimerExpired
-                                                    ? 'bg-rose-600/25 text-rose-300 border-rose-500/50'
+                                                    ? dark ? 'bg-rose-600/25 text-rose-300 border-rose-500/50' : 'bg-rose-50 text-rose-600 border-rose-200'
                                                     : remainingValidSec <= 20
-                                                        ? 'bg-rose-500/20 text-rose-300 border-rose-500/40 animate-pulse'
-                                                        : 'bg-slate-800 text-emerald-300 border-slate-700'
+                                                        ? dark ? 'bg-rose-500/20 text-rose-300 border-rose-500/40 animate-pulse' : 'bg-rose-50 text-rose-600 border-rose-200 animate-pulse'
+                                                        : dark ? 'bg-slate-900 text-emerald-300 border-slate-700' : 'bg-white text-emerald-700 border-slate-200'
                                             }`}>
                                                 <i className={`fas ${isKhqrTimerExpired ? 'fa-hourglass-end' : 'fa-clock'} mr-1`}></i>
                                                 {isKhqrTimerExpired
@@ -5753,10 +6070,10 @@
                                                 <button
                                                     type="button"
                                                     onClick={handleExtendValidTimer}
-                                                    className={`px-2 py-1 rounded-md text-white text-[10px] font-bold transition ${
+                                                    className={`px-2 py-1 rounded-lg text-white text-[10px] font-bold transition ${
                                                         isKhqrTimerExpired
-                                                            ? 'bg-rose-600 hover:bg-rose-500'
-                                                            : 'bg-blue-600 hover:bg-blue-500'
+                                                            ? 'bg-rose-600 hover:bg-rose-700'
+                                                            : 'bg-blue-600 hover:bg-blue-700'
                                                     }`}
                                                     title={isKhqrTimerExpired ? 'Restart a fresh KHQR verification timer window' : 'Extend QR valid timer by 2 minutes'}
                                                 >
@@ -5925,30 +6242,6 @@
                                         </div>
                                         <div className="h-[11px] w-full bg-[#004D64]"></div>
                                     </div>
-
-                                    {khqrTelemetry && (
-                                        <div
-                                            className="w-full max-w-[330px] px-2.5 py-1.5 rounded-xl bg-slate-950/75 border border-slate-700/80 flex items-center justify-between gap-2 text-[10px] font-mono"
-                                            title={`EMVCo CRC-16: ${khqrTelemetry.crcHex || 'N/A'} • Merchant: ${khqrTelemetry.merchantAccount || 'Missing'} • Payload: ${khqrTelemetry.length} bytes`}
-                                        >
-                                            <span className={`inline-flex items-center gap-1 font-black shrink-0 ${khqrTelemetry.valid ? 'text-emerald-400' : 'text-rose-400'}`}>
-                                                <i className={`fas ${khqrTelemetry.valid ? 'fa-check-circle' : 'fa-exclamation-triangle'} text-[10px]`}></i>
-                                                <span>{khqrTelemetry.valid ? 'EMV + MERCHANT OK' : (khqrTelemetry.crcOk ? 'INVALID MERCHANT' : 'CRC ERR')}</span>
-                                            </span>
-                                            <span className="text-slate-300 truncate">
-                                                {khqrTelemetry.version ? `V${khqrTelemetry.version} • ${khqrTelemetry.modules}×${khqrTelemetry.modules}` : `${khqrTelemetry.length}B`} • EC-{khqrTelemetry.ec}
-                                            </span>
-                                            <button
-                                                type="button"
-                                                onClick={handleCopyKhqrPayload}
-                                                className="px-2 py-0.5 rounded-md bg-sky-600/25 hover:bg-sky-600 text-sky-300 hover:text-white border border-sky-500/40 font-sans font-bold text-[10px] flex items-center gap-1 shrink-0 transition"
-                                                title="Copy raw EMVCo KHQR string for Live Dynamic Simulator"
-                                            >
-                                                <i className="fas fa-copy text-[9px]"></i>
-                                                <span>Copy</span>
-                                            </button>
-                                        </div>
-                                    )}
 
                                     {showEnlargedQrModal && enlargedQrImageDataUrl && (
                                         <div
@@ -6193,9 +6486,11 @@
                             )}
                         </div>
                     </div>
-
-                    <div className="p-4 bg-slate-900/60 border-t border-slate-700 space-y-3 shrink-0">
-                        {/* Manual Dis (% or ៛ Amount), Inline PIN Code Field & Payment Method Selector in Footer */}
+                    <div className={`p-3.5 sm:p-4 border-t space-y-3 shrink-0 ${
+                        dark ? 'bg-slate-950/60 border-slate-800' : 'bg-slate-50/80 border-slate-200'
+                    }`}>
+                        {/* POS Manual Discount & Method Selector (Hidden in B2C Mode) */}
+                        {!b2cMode && (
                         <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
                             <div className="sm:col-span-7">
                                 <div className="flex items-center justify-between gap-1.5 mb-1.5">
@@ -6307,19 +6602,28 @@
                                 </div>
                             </div>
                         </div>
+                        )}
 
                         {!isBranchKhqrEnabled && (method === 'KHQR' || method === 'Split') && (
-                            <div className="text-[10px] text-amber-300 text-center bg-amber-500/10 py-1 px-2.5 rounded-lg border border-amber-500/30">
+                            <div className={`text-[10px] text-center py-1.5 px-2.5 rounded-xl border ${
+                                dark
+                                    ? 'text-amber-300 bg-amber-500/10 border-amber-500/30'
+                                    : 'text-amber-800 bg-amber-50 border-amber-200'
+                            }`}>
                                 <i className="fas fa-info-circle mr-1"></i>
                                 Tip: Upload your branch's static ABA KHQR in <strong>Settings &rarr; KHQR &amp; Payment (ABA)</strong> to lock dynamic amounts to your exact merchant account.
                             </div>
                         )}
 
-                        <div className="flex gap-3 pt-1">
+                        <div className="flex gap-2.5 pt-0.5">
                             <button
                                 onClick={onCancel}
                                 disabled={isProcessing || autoSubmitStatus === 'verified' || autoSubmitStatus === 'submitting'}
-                                className="flex-1 py-3 font-bold text-slate-300 bg-slate-700 rounded-lg hover:bg-slate-600 disabled:opacity-40 disabled:cursor-not-allowed transition"
+                                className={`flex-1 min-h-[46px] py-3 font-bold text-xs sm:text-sm rounded-2xl disabled:opacity-40 disabled:cursor-not-allowed transition ${
+                                    dark
+                                        ? 'bg-slate-800 hover:bg-slate-700 text-slate-200'
+                                        : 'bg-slate-200/80 hover:bg-slate-200 text-slate-700'
+                                }`}
                             >
                                 Cancel
                             </button>
@@ -6354,11 +6658,15 @@
                                     verifiedAba: verifiedAbaPayload,
                                     autoVerified: Boolean(verifiedAbaPayload),
                                     khqrCurrency,
+                                    fulfilmentType,
+                                    pickupMinutes: isDeliveryOrder ? null : safePickupMinutes,
+                                    expectedReadyAtMs: etaScheduleMeta.expectedReadyAtMs,
+                                    deliveryZoneEta: isDeliveryOrder ? etaScheduleMeta.badgeText : '',
                                     deliveryAddress: trimmedDeliveryAddress,
                                     deliveryNote: String(deliveryNote || '').trim()
                                 })}
                                 disabled={!canPay || isProcessing}
-                                className="flex-[2] py-3 font-bold text-white bg-green-600 rounded-lg hover:bg-green-700 disabled:bg-slate-600 disabled:cursor-not-allowed flex items-center justify-center gap-2 transition"
+                                className="flex-[2] min-h-[46px] py-3 font-extrabold text-xs sm:text-sm text-white bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-500 hover:to-teal-500 disabled:from-slate-300 disabled:to-slate-300 dark:disabled:from-slate-800 dark:disabled:to-slate-800 disabled:text-slate-500 disabled:cursor-not-allowed rounded-2xl shadow-md shadow-emerald-600/20 flex items-center justify-center gap-2 transition active:scale-[0.99]"
                             >
                                 {isProcessing ? <div className="loader w-4 h-4"></div> : <i className="fas fa-check"></i>}
                                 {isBelowVoidCredit
@@ -6367,9 +6675,11 @@
                                         ? 'Enter Delivery Address'
                                         : verifiedAbaPayload
                                             ? 'Complete Verified Order'
-                                            : linkedVoidCredit
-                                                ? (isSplitMethod ? 'Complete Split Exchange' : 'Complete Exchange Sale')
-                                                : (isSplitMethod ? 'Complete Split Sale' : 'Complete Sale')}
+                                            : b2cMode
+                                                ? (isDeliveryOrder ? 'Submit Delivery Order' : 'Submit Pickup Order')
+                                                : linkedVoidCredit
+                                                    ? (isSplitMethod ? 'Complete Split Exchange' : 'Complete Exchange Sale')
+                                                    : (isSplitMethod ? 'Complete Split Sale' : 'Complete Sale')}
                             </button>
                         </div>
                     </div>
@@ -6451,7 +6761,8 @@
         const [submittingOrder, setSubmittingOrder] = useState(false);
         const [checkoutForm, setCheckoutForm] = useState({
             fulfilmentType: 'pickup',
-            paymentMethod: 'PAY_AT_STORE',
+            paymentMethod: 'KHQR',
+            pickupMinutes: 20,
             customerName: '',
             customerPhone: '',
             deliveryAddress: '',
@@ -6468,6 +6779,7 @@
         const [custLoginForm, setCustLoginForm] = useState({ phone: '', pin: '' });
         const [custRegisterForm, setCustRegisterForm] = useState({ name: '', phone: '', pin: '', note: '' });
         const [customerAuthBusy, setCustomerAuthBusy] = useState(false);
+        const [customerAuthStep, setCustomerAuthStep] = useState('');
         const [customerAuthError, setCustomerAuthError] = useState('');
         const [showPinText, setShowPinText] = useState(false);
 
@@ -7559,12 +7871,84 @@
         const closeCustomerAuth = useCallback(() => {
             setShowCustomerAuthModal(false);
             setCustomerAuthError('');
+            setCustomerAuthStep('');
+            setShowPinText(false);
+        }, []);
+
+        const readCustomerQuickCache = useCallback((phoneKey) => {
+            try {
+                const map = JSON.parse(localStorage.getItem('solaris_b2c_customer_quick_cache_v1') || '{}');
+                const entry = map?.[phoneKey];
+                if (!entry || (Date.now() - (Number(entry.cachedAtMs) || 0)) > 7 * 24 * 60 * 60 * 1000) return null;
+                return entry;
+            } catch (e) { return null; }
+        }, []);
+
+        const writeCustomerQuickCache = useCallback((phoneKey, record) => {
+            if (!phoneKey || !record) return;
+            try {
+                const map = JSON.parse(localStorage.getItem('solaris_b2c_customer_quick_cache_v1') || '{}');
+                map[phoneKey] = {
+                    id: record.id,
+                    name: record.name || 'Customer',
+                    phone: record.phone || '',
+                    phoneKey,
+                    pinHash: record.pinHash || '',
+                    note: record.note || '',
+                    points: Number(record.points) || 0,
+                    registeredShopId: record.registeredShopId || record.shopId || '',
+                    registeredShopName: record.registeredShopName || record.shopName || '',
+                    cachedAtMs: Date.now()
+                };
+                localStorage.setItem('solaris_b2c_customer_quick_cache_v1', JSON.stringify(map));
+            } catch (e) {}
+        }, []);
+
+        // Parallel Single-Round-Trip Customer Lookup in /customers/ (replaces 3-4 sequential awaits)
+        const lookupCustomerInFirestore = useCallback(async (phoneKey, rawPhone, includeLegacy = false) => {
+            const docId = `cust_${phoneKey}`;
+            const tasks = [
+                withTimeout(b2cDb.collection('customers').doc(docId).get(), 6500, 'Customer Direct Lookup'),
+                withTimeout(b2cDb.collection('customers').where('phoneKey', '==', phoneKey).limit(1).get(), 6500, 'Customer PhoneKey Lookup')
+            ];
+            if (rawPhone && rawPhone !== phoneKey) {
+                tasks.push(withTimeout(b2cDb.collection('customers').where('phone', '==', rawPhone).limit(1).get(), 6500, 'Customer Phone Lookup'));
+            }
+            if (includeLegacy) {
+                tasks.push(withTimeout(b2cDb.collection('b2c_customers').doc(docId).get(), 5000, 'Legacy Customer Lookup'));
+            }
+
+            const results = await Promise.allSettled(tasks);
+            let allFailed = true;
+            let firstErr = null;
+
+            for (let i = 0; i < results.length; i++) {
+                const res = results[i];
+                if (res.status === 'rejected') {
+                    if (!firstErr) firstErr = res.reason;
+                    continue;
+                }
+                allFailed = false;
+                const snap = res.value;
+                if (snap && typeof snap.exists === 'boolean' && snap.exists) {
+                    return { id: snap.id, ...(snap.data() || {}) };
+                }
+                if (snap && Array.isArray(snap.docs) && snap.docs.length > 0) {
+                    const d = snap.docs[0];
+                    return { id: d.id, ...(d.data() || {}) };
+                }
+            }
+
+            if (allFailed && firstErr) throw firstErr;
+            return null;
         }, []);
 
         const finishCustomerAuth = useCallback((accountObj, welcomeMsg) => {
             setCustomerAccount(accountObj);
             setShowCustomerAuthModal(false);
             setCustomerAuthError('');
+            setCustomerAuthStep('');
+            setShowPinText(false);
             showToast(welcomeMsg, 'success');
             if (pendingAddProductRef.current) {
                 const queuedProd = pendingAddProductRef.current;
@@ -7579,35 +7963,111 @@
 
         const handleCustomerLogin = useCallback(async (e) => {
             e.preventDefault();
-            const phoneKey = normalizePhoneKey(custLoginForm.phone);
+            const rawPhone = custLoginForm.phone.trim();
+            const phoneKey = normalizePhoneKey(rawPhone);
             const pin = sanitizeSixDigitPin(custLoginForm.pin);
-            if (phoneKey.length < 7) return setCustomerAuthError('Please enter a valid phone number.');
+            if (phoneKey.length < 7 || phoneKey.length > 15) return setCustomerAuthError('Please enter a valid phone number.');
             if (pin.length !== 6) return setCustomerAuthError('PIN code must be exactly 6 digits.');
             setCustomerAuthBusy(true);
+            setCustomerAuthStep('Verifying credentials...');
             setCustomerAuthError('');
             try {
-                const pinHash = await hashCustomerPin(phoneKey, pin);
+                // Fast-path: check local quick-cache first for near-instant (<20ms) returning login
+                const cached = readCustomerQuickCache(phoneKey);
+                if (cached && cached.pinHash) {
+                    const pinHashFast = await hashCustomerPin(phoneKey, pin);
+                    if (cached.pinHash === pinHashFast) {
+                        const fastAccount = {
+                            id: cached.id,
+                            name: cached.name || 'Customer',
+                            phone: cached.phone || rawPhone,
+                            phoneKey,
+                            note: cached.note || '',
+                            points: Number(cached.points) || 0,
+                            registeredShopId: cached.registeredShopId || '',
+                            registeredShopName: cached.registeredShopName || ''
+                        };
+                        setCustLoginForm(f => ({ ...f, pin: '' }));
+                        finishCustomerAuth(fastAccount, `Welcome back, ${fastAccount.name}!`);
+
+                        // Silent background refresh to keep points/note up to date with /customers/
+                        if (isDbReady) {
+                            b2cDb.collection('customers').doc(cached.id).get().then(snap => {
+                                if (!snap.exists) return;
+                                const d = snap.data() || {};
+                                const refreshed = {
+                                    ...fastAccount,
+                                    name: d.name || fastAccount.name,
+                                    phone: d.phone || fastAccount.phone,
+                                    note: d.note ?? fastAccount.note,
+                                    points: Number(d.points) || 0,
+                                    registeredShopId: d.registeredShopId || d.shopId || fastAccount.registeredShopId,
+                                    registeredShopName: d.registeredShopName || d.shopName || fastAccount.registeredShopName
+                                };
+                                writeCustomerQuickCache(phoneKey, { ...refreshed, pinHash: d.pinHash || pinHashFast });
+                                setCustomerAccount(prev => (prev && prev.id === refreshed.id ? refreshed : prev));
+                            }).catch(() => {});
+                        }
+                        return;
+                    }
+                }
+
                 let accountObj = null;
                 if (isDbReady) {
-                    const doc = await b2cDb.collection('b2c_customers').doc(`cust_${phoneKey}`).get();
-                    if (!doc.exists) {
+                    // Run PIN hashing and single-round-trip parallel Firestore lookup concurrently
+                    const [pinHash, matchedDoc] = await Promise.all([
+                        hashCustomerPin(phoneKey, pin),
+                        lookupCustomerInFirestore(phoneKey, rawPhone, true)
+                    ]);
+
+                    if (!matchedDoc) {
+                        setCustRegisterForm(f => ({ ...f, phone: f.phone || rawPhone }));
                         setCustomerAuthError('Account not found for this phone number. Please register first.');
                         return;
                     }
-                    const data = doc.data() || {};
-                    if (data.pinHash !== pinHash) {
+                    if (!matchedDoc.pinHash) {
+                        setCustRegisterForm(f => ({
+                            ...f,
+                            name: f.name || matchedDoc.name || '',
+                            phone: rawPhone
+                        }));
+                        setCustomerAuthError('This phone number exists at POS without a B2C PIN. Switch to Register to set your 6-digit PIN.');
+                        return;
+                    }
+                    if (matchedDoc.pinHash !== pinHash) {
                         setCustomerAuthError('Incorrect 6-digit PIN code. Please try again.');
                         return;
                     }
-                    accountObj = { id: doc.id, name: data.name || 'Customer', phone: data.phone || custLoginForm.phone.trim(), phoneKey, note: data.note || '', points: Number(data.points) || 0 };
+                    accountObj = {
+                        id: matchedDoc.id,
+                        name: matchedDoc.name || 'Customer',
+                        phone: matchedDoc.phone || rawPhone,
+                        phoneKey,
+                        note: matchedDoc.note || '',
+                        points: Number(matchedDoc.points) || 0,
+                        registeredShopId: matchedDoc.registeredShopId || matchedDoc.shopId || '',
+                        registeredShopName: matchedDoc.registeredShopName || matchedDoc.shopName || ''
+                    };
+                    writeCustomerQuickCache(phoneKey, { ...accountObj, pinHash });
                 } else {
+                    const pinHash = await hashCustomerPin(phoneKey, pin);
                     const localMap = JSON.parse(localStorage.getItem('solaris_b2c_local_customers_v1') || '{}');
                     const found = localMap[phoneKey];
                     if (!found || found.pinHash !== pinHash) {
                         setCustomerAuthError('Invalid phone number or 6-digit PIN.');
                         return;
                     }
-                    accountObj = { id: found.id, name: found.name, phone: found.phone, phoneKey, note: found.note || '', points: Number(found.points) || 0 };
+                    accountObj = {
+                        id: found.id,
+                        name: found.name,
+                        phone: found.phone,
+                        phoneKey,
+                        note: found.note || '',
+                        points: Number(found.points) || 0,
+                        registeredShopId: found.registeredShopId || found.shopId || '',
+                        registeredShopName: found.registeredShopName || found.shopName || ''
+                    };
+                    writeCustomerQuickCache(phoneKey, { ...accountObj, pinHash });
                 }
                 setCustLoginForm(f => ({ ...f, pin: '' }));
                 finishCustomerAuth(accountObj, `Welcome back, ${accountObj.name}!`);
@@ -7615,150 +8075,273 @@
                 setCustomerAuthError(formatFirestoreErr(err, 'Login failed. Please try again.'));
             } finally {
                 setCustomerAuthBusy(false);
+                setCustomerAuthStep('');
             }
-        }, [custLoginForm, isDbReady, finishCustomerAuth]);
+        }, [custLoginForm, isDbReady, readCustomerQuickCache, writeCustomerQuickCache, lookupCustomerInFirestore, finishCustomerAuth]);
 
         const handleCustomerRegister = useCallback(async (e) => {
             e.preventDefault();
             const name = custRegisterForm.name.trim();
-            const phoneKey = normalizePhoneKey(custRegisterForm.phone);
+            const rawPhone = custRegisterForm.phone.trim();
+            const phoneKey = normalizePhoneKey(rawPhone);
             const pin = sanitizeSixDigitPin(custRegisterForm.pin);
             if (!name) return setCustomerAuthError('Please enter your name.');
-            if (phoneKey.length < 7) return setCustomerAuthError('Please enter a valid phone number.');
+            if (phoneKey.length < 7 || phoneKey.length > 15) return setCustomerAuthError('Please enter a valid phone number.');
             if (pin.length !== 6) return setCustomerAuthError('PIN code must be exactly 6 digits.');
             setCustomerAuthBusy(true);
+            setCustomerAuthStep('Checking phone availability...');
             setCustomerAuthError('');
             try {
-                const pinHash = await hashCustomerPin(phoneKey, pin);
-                const docId = `cust_${phoneKey}`;
+                const shopId = String(activeShop?.id || '').trim();
+                const shopLabel = String(activeShop?.name || appName || 'Solaris Store').trim();
+                const autoNoteLabel = `B2C+${shopLabel}`;
+                const customNote = custRegisterForm.note.trim();
+                const combinedNote = customNote
+                    ? (customNote.toLowerCase().includes(autoNoteLabel.toLowerCase()) ? customNote : `${autoNoteLabel} | ${customNote}`)
+                    : autoNoteLabel;
+
+                const defaultDocId = `cust_${phoneKey}`;
                 const nowMs = Date.now();
-                const record = {
-                    id: docId,
-                    name,
-                    phone: custRegisterForm.phone.trim(),
-                    phoneKey,
-                    pinHash,
-                    note: custRegisterForm.note.trim(),
-                    points: 0,
-                    createdAtMs: nowMs,
-                    updatedAtMs: nowMs
-                };
+                let targetDocId = defaultDocId;
+                let existingPoints = 0;
+
                 if (isDbReady) {
-                    const existing = await b2cDb.collection('b2c_customers').doc(docId).get();
-                    if (existing.exists) {
+                    // Run PIN hashing and single-round-trip parallel duplicate lookup concurrently
+                    const [pinHash, existingDoc] = await Promise.all([
+                        hashCustomerPin(phoneKey, pin),
+                        lookupCustomerInFirestore(phoneKey, rawPhone, false)
+                    ]);
+
+                    // If already registered with a B2C PIN, prevent duplicate account creation
+                    if (existingDoc && existingDoc.pinHash) {
+                        setCustLoginForm(f => ({ ...f, phone: rawPhone }));
                         setCustomerAuthError('An account with this phone number already exists. Please sign in.');
                         return;
                     }
-                    await b2cDb.collection('b2c_customers').doc(docId).set({
-                        ...record,
-                        createdAt: firebase.firestore.FieldValue.serverTimestamp()
-                    });
+
+                    // If an existing POS-created customer has no PIN yet, upgrade & link it in /customers/
+                    if (existingDoc) {
+                        targetDocId = existingDoc.id;
+                        existingPoints = Math.max(0, Number(existingDoc.points) || 0);
+                    }
+
+                    const mergedNote = existingDoc?.note && !String(existingDoc.note).toLowerCase().includes(autoNoteLabel.toLowerCase())
+                        ? `${combinedNote} | ${String(existingDoc.note).trim()}`
+                        : combinedNote;
+
+                    const customerPayload = {
+                        id: targetDocId,
+                        name,
+                        phone: rawPhone,
+                        phoneKey,
+                        pinHash,
+                        note: mergedNote,
+                        b2cNoteLabel: autoNoteLabel,
+                        points: existingPoints,
+                        shopId: existingDoc?.shopId || shopId,
+                        shopName: existingDoc?.shopName || shopLabel,
+                        registeredShopId: shopId,
+                        registeredShopName: shopLabel,
+                        source: 'B2C',
+                        status: 'active',
+                        updatedAtMs: nowMs,
+                        updatedAt: firebase.firestore.FieldValue.serverTimestamp(),
+                        ...(existingDoc ? {} : {
+                            createdAtMs: nowMs,
+                            createdAt: firebase.firestore.FieldValue.serverTimestamp()
+                        })
+                    };
+
+                    setCustomerAuthStep(existingDoc ? 'Linking POS profile...' : 'Creating account...');
+                    await withTimeout(
+                        b2cDb.collection('customers').doc(targetDocId).set(customerPayload, { merge: true }),
+                        8000,
+                        'Save Customer Registration'
+                    );
+
+                    const accountObj = {
+                        id: targetDocId,
+                        name,
+                        phone: rawPhone,
+                        phoneKey,
+                        note: mergedNote,
+                        points: existingPoints,
+                        registeredShopId: shopId,
+                        registeredShopName: shopLabel
+                    };
+                    writeCustomerQuickCache(phoneKey, { ...accountObj, pinHash });
+                    setCustRegisterForm({ name: '', phone: '', pin: '', note: '' });
+                    finishCustomerAuth(accountObj, existingDoc ? `Account linked! Welcome, ${name}.` : `Account created! Welcome, ${name}.`);
                 } else {
+                    const pinHash = await hashCustomerPin(phoneKey, pin);
                     const localMap = JSON.parse(localStorage.getItem('solaris_b2c_local_customers_v1') || '{}');
-                    localMap[phoneKey] = record;
+                    if (localMap[phoneKey]) {
+                        setCustLoginForm(f => ({ ...f, phone: rawPhone }));
+                        setCustomerAuthError('An account with this phone number already exists. Please sign in.');
+                        return;
+                    }
+                    const localRecord = {
+                        id: defaultDocId,
+                        name,
+                        phone: rawPhone,
+                        phoneKey,
+                        pinHash,
+                        note: combinedNote,
+                        b2cNoteLabel: autoNoteLabel,
+                        points: 0,
+                        shopId,
+                        shopName: shopLabel,
+                        registeredShopId: shopId,
+                        registeredShopName: shopLabel,
+                        source: 'B2C',
+                        status: 'active',
+                        createdAtMs: nowMs,
+                        updatedAtMs: nowMs
+                    };
+                    localMap[phoneKey] = localRecord;
                     localStorage.setItem('solaris_b2c_local_customers_v1', JSON.stringify(localMap));
+                    const accountObj = {
+                        id: defaultDocId,
+                        name,
+                        phone: rawPhone,
+                        phoneKey,
+                        note: combinedNote,
+                        points: 0,
+                        registeredShopId: shopId,
+                        registeredShopName: shopLabel
+                    };
+                    writeCustomerQuickCache(phoneKey, { ...accountObj, pinHash });
+                    setCustRegisterForm({ name: '', phone: '', pin: '', note: '' });
+                    finishCustomerAuth(accountObj, `Account created! Welcome, ${name}.`);
                 }
-                const accountObj = { id: docId, name, phone: record.phone, phoneKey, note: record.note, points: 0 };
-                setCustRegisterForm({ name: '', phone: '', pin: '', note: '' });
-                finishCustomerAuth(accountObj, `Account created! Welcome, ${name}.`);
             } catch (err) {
                 setCustomerAuthError(formatFirestoreErr(err, 'Registration failed. Please try again.'));
             } finally {
                 setCustomerAuthBusy(false);
+                setCustomerAuthStep('');
             }
-        }, [custRegisterForm, isDbReady, finishCustomerAuth]);
+        }, [custRegisterForm, activeShop, appName, isDbReady, lookupCustomerInFirestore, writeCustomerQuickCache, finishCustomerAuth]);
 
         const handleCustomerLogout = useCallback(() => {
             setCustomerAccount(null);
             setShowCustomerAuthModal(false);
+            setCustomerAuthError('');
+            setCustomerAuthStep('');
+            setShowPinText(false);
             showToast('Signed out of customer account.', 'info');
         }, [showToast]);
 
         const handleDynamicCheckoutAction = useCallback(() => {
             if (!customerAccount) {
-                pendingCheckoutRef.current = cart.length > 0;
+                if (cart.length > 0) pendingCheckoutRef.current = true;
                 openCustomerAuth('login');
                 return;
             }
             if (cart.length === 0) {
-                showToast('Add at least one item to your cart before checking out.', 'info');
+                showToast('Your ticket cart is empty.', 'info');
                 return;
             }
             setShowCheckoutModal(true);
         }, [customerAccount, cart.length, openCustomerAuth, showToast]);
 
-        const handlePaymentModalConfirm = async (paymentPayload) => {
-            if (!activeShop || cart.length === 0) return { ok: false, error: 'Cart is empty.' };
+        const handlePaymentModalConfirm = useCallback(async (paymentData) => {
+            if (!activeShop || cart.length === 0) {
+                showToast('Your ticket cart is empty.', 'error');
+                return { ok: false, error: 'Cart is empty.' };
+            }
             setSubmittingOrder(true);
             try {
                 const nowMs = Date.now();
                 const orderId = `ord_${nowMs}_${Math.random().toString(36).slice(2, 6)}`;
-                const orderNo = paymentPayload?.invoiceNo || `ONL-${String(nowMs).slice(-6)}`;
-                const items = cart.map(item => {
+                const orderNo = String(paymentData?.invoiceNo || `ONL-${String(nowMs).slice(-6)}`).trim();
+                const rate = Math.max(100, Number(paymentData?.exchangeRate || exchangeRate) || 4000);
+                const fulfilmentType = (paymentData?.fulfilmentType || checkoutForm.fulfilmentType) === 'delivery' ? 'delivery' : 'pickup';
+
+                const orderItems = cart.map(item => {
                     const prod = productsById.get(item.productId);
                     const unitPrice = prod ? getShopPrice(prod, activeShop.id) : (Number(item.unitPrice) || 0);
+                    const qty = Math.max(1, parseInt(item.quantity, 10) || 1);
                     return {
                         productId: item.productId,
                         name: item.name,
                         code: item.code || '',
                         unitPrice,
-                        quantity: Number(item.quantity) || 1,
-                        lineTotal: unitPrice * (Number(item.quantity) || 1)
+                        quantity: qty,
+                        lineTotal: unitPrice * qty
                     };
                 });
-                const isPaidNow = Boolean(paymentPayload?.verifiedAba || paymentPayload?.autoVerified);
-                const resolvedMethod = paymentPayload?.isSplitPayment
-                    ? 'Split (Cash + KHQR)'
-                    : (paymentPayload?.method === 'KHQR' ? 'KHQR' : 'PAY_AT_STORE');
-                const discountKHR = Number(paymentPayload?.discount) || 0;
-                const voidCreditKHR = Number(paymentPayload?.voidCreditApplied) || 0;
-                const finalTotalKHR = Math.max(0, grandTotal - discountKHR - voidCreditKHR);
+
+                const subtotalKHR = orderItems.reduce((sum, line) => sum + line.lineTotal, 0);
+                const deliveryFeeKHR = fulfilmentType === 'delivery' ? deliveryFee : 0;
+                const discountKHR = Math.max(0, Number(paymentData?.discount) || 0);
+                const voidCreditKHR = Math.max(0, Number(paymentData?.voidCreditApplied) || 0);
+                const totalKHR = Math.max(0, subtotalKHR + deliveryFeeKHR - discountKHR - voidCreditKHR);
+                const isVerifiedPaid = Boolean(paymentData?.verifiedAba || paymentData?.autoVerified);
+                const rawMethod = String(paymentData?.method || 'KHQR');
+                const normalizedMethod = rawMethod.toUpperCase().includes('KHQR') && !paymentData?.isSplitPayment
+                    ? 'KHQR'
+                    : paymentData?.isSplitPayment
+                        ? 'Split (Cash + KHQR)'
+                        : 'PAY_AT_STORE';
+                const pickupMinutesVal = fulfilmentType === 'pickup'
+                    ? Math.max(10, Number(paymentData?.pickupMinutes ?? checkoutForm.pickupMinutes) || 20)
+                    : null;
+                const deliveryEtaVal = fulfilmentType === 'delivery'
+                    ? String(paymentData?.deliveryZoneEta || activeShopEval?.matchedZone?.etaMinutes || '25–40 mins').trim()
+                    : '';
+                const expectedReadyAtMs = Number(paymentData?.expectedReadyAtMs) > nowMs
+                    ? Number(paymentData.expectedReadyAtMs)
+                    : (nowMs + (fulfilmentType === 'pickup' ? (pickupMinutesVal * 60 * 1000) : (35 * 60 * 1000)));
 
                 const orderDoc = {
                     id: orderId,
                     orderNo,
                     shopId: activeShop.id,
-                    shopName: activeShop.name,
+                    shopName: activeShop.name || appName,
                     customerAccountId: customerAccount?.id || null,
                     customerName: customerAccount?.name || checkoutForm.customerName || 'Guest Customer',
                     customerPhone: customerAccount?.phone || checkoutForm.customerPhone || '',
-                    fulfilmentType: checkoutForm.fulfilmentType || 'pickup',
-                    deliveryAddress: paymentPayload?.deliveryAddress || checkoutForm.deliveryAddress || '',
-                    notes: paymentPayload?.deliveryNote || checkoutForm.notes || '',
-                    items,
-                    subtotalKHR: cartSubtotal,
-                    deliveryFeeKHR: checkoutForm.fulfilmentType === 'delivery' ? deliveryFee : 0,
+                    fulfilmentType,
+                    pickupMinutes: pickupMinutesVal,
+                    deliveryZoneEta: deliveryEtaVal,
+                    expectedReadyAtMs,
+                    deliveryAddress: fulfilmentType === 'delivery' ? String(paymentData?.deliveryAddress || checkoutForm.deliveryAddress || '').trim() : '',
+                    notes: String(paymentData?.deliveryNote ?? checkoutForm.notes ?? '').trim(),
+                    items: orderItems,
+                    subtotalKHR,
+                    deliveryFeeKHR,
                     discountKHR,
+                    pointsRedeemed: Number(paymentData?.pointsRedeemed) || 0,
                     voidCreditKHR,
-                    linkedVoidReceiptNo: paymentPayload?.linkedVoidCredit?.receiptNo || null,
-                    pointsRedeemed: Number(paymentPayload?.pointsRedeemed) || 0,
-                    totalKHR: finalTotalKHR,
-                    exchangeRate: Number(paymentPayload?.exchangeRate) || exchangeRate,
-                    paymentMethod: resolvedMethod,
-                    isSplitPayment: Boolean(paymentPayload?.isSplitPayment),
-                    splitCashAmount: Number(paymentPayload?.splitCashAmount) || 0,
-                    splitKhqrAmount: Number(paymentPayload?.splitKhqrAmount) || 0,
-                    paymentStatus: isPaidNow ? 'paid' : 'unpaid',
+                    linkedVoidReceiptNo: paymentData?.linkedVoidCredit?.receiptNo || null,
+                    totalKHR,
+                    exchangeRate: rate,
+                    paymentMethod: normalizedMethod,
+                    isSplitPayment: Boolean(paymentData?.isSplitPayment),
+                    splitCashAmount: Number(paymentData?.splitCashAmount) || 0,
+                    splitKhqrAmount: Number(paymentData?.splitKhqrAmount) || 0,
+                    paymentStatus: isVerifiedPaid ? 'paid' : 'unpaid',
                     orderStatus: 'submitted',
                     fulfilmentStatus: 'pending',
                     posSyncStatus: 'pending',
-                    apvRef: paymentPayload?.apvRef || '',
-                    verifiedTrxId: paymentPayload?.verifiedAba?.trxId || '',
-                    verifiedAba: paymentPayload?.verifiedAba || null,
-                    autoVerified: Boolean(paymentPayload?.autoVerified),
+                    apvRef: String(paymentData?.apvRef || paymentData?.verifiedAba?.apv || '').trim(),
+                    verifiedAba: paymentData?.verifiedAba || null,
+                    verifiedTrxId: String(paymentData?.verifiedAba?.trxId || '').trim(),
+                    autoVerified: Boolean(paymentData?.autoVerified),
                     createdAtMs: nowMs,
                     updatedAtMs: nowMs,
-                    ...(isPaidNow ? { paidAtMs: nowMs } : {})
+                    ...(isVerifiedPaid ? { paidAtMs: nowMs } : {})
                 };
 
+                const expiresAtMs = nowMs + 15 * 60 * 1000;
                 if (isDbReady) {
                     const batch = b2cDb.batch();
                     batch.set(b2cDb.collection('b2c_orders').doc(orderId), {
                         ...orderDoc,
-                        createdAt: firebase.firestore.FieldValue.serverTimestamp()
+                        createdAt: firebase.firestore.FieldValue.serverTimestamp(),
+                        updatedAt: firebase.firestore.FieldValue.serverTimestamp()
                     });
-                    const expiresAtMs = nowMs + 30 * 60 * 1000;
-                    items.forEach((line, idx) => {
+                    orderItems.forEach((line, idx) => {
                         const resId = `res_${orderId}_${idx}`;
                         batch.set(b2cDb.collection('b2c_stock_reservations').doc(resId), {
                             id: resId,
@@ -7768,15 +8351,29 @@
                             productId: line.productId,
                             quantity: line.quantity,
                             state: 'active',
-                            createdAtMs: nowMs,
-                            expiresAtMs
+                            expiresAtMs,
+                            createdAtMs: nowMs
                         });
                     });
-                    await batch.commit();
+                    batch.set(b2cDb.collection('b2c_payments').doc(`pay_${orderId}`), {
+                        id: `pay_${orderId}`,
+                        orderId,
+                        orderNo,
+                        shopId: activeShop.id,
+                        amountKHR: totalKHR,
+                        method: normalizedMethod,
+                        status: isVerifiedPaid ? 'paid' : 'pending',
+                        apvRef: orderDoc.apvRef || null,
+                        trxId: orderDoc.verifiedTrxId || null,
+                        createdAtMs: nowMs,
+                        ...(isVerifiedPaid ? { paidAtMs: nowMs } : {})
+                    });
+                    await withTimeout(batch.commit(), 12000, 'Submit Order');
                 } else {
                     try {
                         const existingLocal = JSON.parse(localStorage.getItem('solaris_b2c_local_orders_v1') || '[]');
-                        localStorage.setItem('solaris_b2c_local_orders_v1', JSON.stringify([orderDoc, ...existingLocal.slice(0, 49)]));
+                        const nextLocal = [orderDoc, ...(Array.isArray(existingLocal) ? existingLocal : [])].slice(0, 50);
+                        localStorage.setItem('solaris_b2c_local_orders_v1', JSON.stringify(nextLocal));
                     } catch (e) {}
                     setOrders(prev => [orderDoc, ...prev]);
                 }
@@ -7784,83 +8381,111 @@
                 setCart([]);
                 setShowCheckoutModal(false);
                 setCompletedOrderTicket(orderDoc);
-                showToast(`Order ${orderNo} submitted successfully!`, 'success');
+                showToast(`Order ${orderNo} submitted!`, 'success');
                 return { ok: true, order: orderDoc };
             } catch (err) {
-                const errMsg = formatFirestoreErr(err, 'Order submission failed');
-                showToast(`Order submission failed: ${errMsg}`, 'error');
-                return { ok: false, error: errMsg };
+                const msg = formatFirestoreErr(err, 'Failed to submit order.');
+                showToast(msg, 'error');
+                return { ok: false, error: msg };
             } finally {
                 setSubmittingOrder(false);
             }
-        };
+        }, [activeShop, appName, cart, checkoutForm, customerAccount, deliveryFee, exchangeRate, isDbReady, productsById, showToast]);
 
-        const handleConfirmKhqrPayment = async (order) => {
+        const handleConfirmKhqrPayment = useCallback(async (order) => {
             if (!order) return;
+            const nowMs = Date.now();
             try {
-                const nowMs = Date.now();
-                const updates = { paymentStatus: 'paid', paidAtMs: nowMs, updatedAtMs: nowMs };
                 if (isDbReady) {
                     const batch = b2cDb.batch();
-                    batch.update(b2cDb.collection('b2c_orders').doc(order.id), updates);
-                    batch.set(b2cDb.collection('b2c_payments').doc(`pay_${order.id}`), { status: 'paid', paidAtMs: nowMs }, { merge: true });
+                    batch.update(b2cDb.collection('b2c_orders').doc(order.id), {
+                        paymentStatus: 'paid',
+                        paidAtMs: nowMs,
+                        updatedAtMs: nowMs
+                    });
+                    batch.set(b2cDb.collection('b2c_payments').doc(`pay_${order.id}`), {
+                        status: 'paid',
+                        paidAtMs: nowMs
+                    }, { merge: true });
                     await batch.commit();
                 } else {
-                    setOrders(prev => prev.map(o => o.id === order.id ? { ...o, ...updates } : o));
+                    setOrders(prev => prev.map(o => o.id === order.id ? { ...o, paymentStatus: 'paid', paidAtMs: nowMs, updatedAtMs: nowMs } : o));
                 }
-                await appendAuditLog('KHQR_PAYMENT_CONFIRMED', { orderNo: order.orderNo, totalKHR: order.totalKHR });
                 setActiveKhqrOrder(null);
-                setActiveView('orders');
-                showToast(`Payment verified for ${order.orderNo}!`, 'success');
+                showToast(`KHQR payment confirmed for ${order.orderNo}.`, 'success');
             } catch (err) {
                 showToast(formatFirestoreErr(err, 'Failed to confirm KHQR payment'), 'error');
             }
-        };
+        }, [isDbReady, showToast]);
 
-        const handleCancelOrRejectOrder = async (order, reason = 'Cancelled by customer', isStaffReject = false) => {
+        const handleCancelOrRejectOrder = useCallback(async (order, reason = '', isStaffReject = false) => {
             if (!order) return;
+            const nowMs = Date.now();
+            const nextStatus = isStaffReject ? 'rejected' : 'cancelled';
+            const patch = {
+                orderStatus: nextStatus,
+                fulfilmentStatus: nextStatus,
+                cancelReason: reason || (isStaffReject ? 'Rejected by staff' : 'Cancelled by customer'),
+                updatedAtMs: nowMs
+            };
             try {
-                const nowMs = Date.now();
-                const updates = { orderStatus: isStaffReject ? 'rejected' : 'cancelled', fulfilmentStatus: 'cancelled', cancelReason: reason, updatedAtMs: nowMs };
                 if (isDbReady) {
                     const batch = b2cDb.batch();
-                    batch.update(b2cDb.collection('b2c_orders').doc(order.id), updates);
+                    batch.update(b2cDb.collection('b2c_orders').doc(order.id), patch);
                     reservations.filter(r => r.orderId === order.id && r.state === 'active').forEach(r => {
-                        batch.update(b2cDb.collection('b2c_stock_reservations').doc(r.id), { state: 'released', releasedAtMs: nowMs });
+                        batch.update(b2cDb.collection('b2c_stock_reservations').doc(r.id), {
+                            state: 'released',
+                            releasedAtMs: nowMs,
+                            releaseReason: nextStatus
+                        });
                     });
                     await batch.commit();
                 } else {
-                    setOrders(prev => prev.map(o => o.id === order.id ? { ...o, ...updates } : o));
+                    setOrders(prev => prev.map(o => o.id === order.id ? { ...o, ...patch } : o));
+                    setReservations(prev => prev.map(r => (r.orderId === order.id && r.state === 'active') ? { ...r, state: 'released', releasedAtMs: nowMs } : r));
                 }
-                await appendAuditLog(isStaffReject ? 'ORDER_REJECTED' : 'ORDER_CANCELLED', { orderNo: order.orderNo, reason });
-                showToast(`Order ${order.orderNo} ${isStaffReject ? 'rejected' : 'cancelled'} and stock released.`, 'info');
+                if (isStaffReject) {
+                    await appendAuditLog('ORDER_REJECTED', { orderNo: order.orderNo, reason: patch.cancelReason });
+                }
+                showToast(`Order ${order.orderNo} ${nextStatus}.`, 'info');
             } catch (err) {
-                showToast(formatFirestoreErr(err, 'Failed to cancel order'), 'error');
+                showToast(formatFirestoreErr(err, `Failed to ${isStaffReject ? 'reject' : 'cancel'} order`), 'error');
             }
-        };
+        }, [isDbReady, reservations, appendAuditLog, showToast]);
 
         const handleStaffLogin = useCallback(async (e) => {
             e.preventDefault();
-            if (!b2cAuth) return;
+            const email = loginEmail.trim();
+            if (!email || !loginPassword) {
+                setLoginError('Please enter both staff email and password.');
+                return;
+            }
+            if (!b2cAuth) {
+                setLoginError('Firebase Auth is unavailable.');
+                return;
+            }
             setLoginBusy(true);
             setLoginError('');
             try {
-                await b2cAuth.signInWithEmailAndPassword(loginEmail.trim(), loginPassword);
+                await withTimeout(
+                    b2cAuth.signInWithEmailAndPassword(email, loginPassword),
+                    12000,
+                    'Staff Sign-In'
+                );
                 setLoginPassword('');
                 setShowStaffLoginModal(false);
                 setActiveView('pos_queue');
-                showToast('Signed in to Solaris POS Queue.', 'success');
+                showToast('Signed in to POS Back Office.', 'success');
             } catch (err) {
-                setLoginError(err?.message || 'Sign-in failed. Check email and password.');
+                setLoginError(formatFirestoreErr(err, 'Invalid email or password.'));
             } finally {
                 setLoginBusy(false);
             }
         }, [loginEmail, loginPassword, showToast]);
 
         const handleStaffLogout = async () => {
-            if (!b2cAuth) return;
             try {
-                await b2cAuth.signOut();
+                if (b2cAuth) await b2cAuth.signOut();
                 setEmployeeProfile(null);
                 setActiveView('store');
                 showToast('Signed out of POS Staff session.', 'info');
@@ -8137,31 +8762,42 @@
                                 ? 'lg:flex-row lg:items-center lg:justify-between lg:gap-5'
                                 : 'lg:grid lg:grid-cols-[minmax(0,1fr)_minmax(0,2fr)_minmax(0,1fr)] lg:items-center lg:gap-4'
                         }`}>
-                            {/* Top Row (Mobile/Tablet) / Left Brand & Status (Desktop) */}
-                            <div className={`flex items-center justify-between lg:justify-start gap-2.5 w-full min-w-0 ${isPosLoggedIn ? 'lg:w-auto lg:shrink-0' : ''}`}>
-                                <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
-                                    <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl sm:rounded-2xl bg-white/15 backdrop-blur border border-white/20 flex items-center justify-center shrink-0 shadow-sm" title={greetingMeta.label}>
+                            {/* Top Row (Mobile/Tablet) / Left Brand with Integrated Live Connection Status (Desktop) */}
+                            <div className={`flex items-center justify-start gap-2.5 w-full min-w-0 ${isPosLoggedIn ? 'lg:w-auto lg:shrink-0' : ''}`}>
+                                <div
+                                    className="flex items-center gap-2.5 sm:gap-3 min-w-0"
+                                    title={`${appName} • ${statusBadgeMeta.text}`}
+                                >
+                                    <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl sm:rounded-2xl bg-white/15 backdrop-blur border border-white/20 flex items-center justify-center shrink-0 shadow-sm">
                                         <i className={`fas ${greetingMeta.icon} ${greetingMeta.iconColor} text-sm sm:text-base`}></i>
                                     </div>
                                     <div className="min-w-0">
                                         <div className="text-[11px] sm:text-xs font-bold text-white/80 leading-tight truncate">
                                             {greetingMeta.label}
                                         </div>
-                                        <div className="text-xs sm:text-sm font-black tracking-tight text-white leading-tight truncate">
-                                            {appName}
+                                        <div className="flex items-center gap-1.5 min-w-0">
+                                            <span className="text-xs sm:text-sm font-black tracking-tight text-white leading-tight truncate">
+                                                {appName}
+                                            </span>
+                                            <span
+                                                title={`Connection Status: ${statusBadgeMeta.text}`}
+                                                aria-label={`Connection Status: ${statusBadgeMeta.text}`}
+                                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full bg-white/15 backdrop-blur border border-white/20 text-[9px] font-extrabold text-white/95 shrink-0"
+                                            >
+                                                <i className={`fas ${syncWatchdogStatus === 'offline' || syncWatchdogStatus === 'permission' ? 'fa-wifi' : 'fa-tower-broadcast'} text-[8px] ${
+                                                    statusBadgeMeta.dot.includes('emerald')
+                                                        ? 'text-emerald-300'
+                                                        : statusBadgeMeta.dot.includes('sky')
+                                                            ? 'text-sky-300'
+                                                            : statusBadgeMeta.dot.includes('amber')
+                                                                ? 'text-amber-300'
+                                                                : 'text-rose-300'
+                                                }`}></i>
+                                                <span className={`w-1.5 h-1.5 rounded-full ${statusBadgeMeta.dot}`}></span>
+                                            </span>
                                         </div>
                                     </div>
                                 </div>
-
-                                <button
-                                    type="button"
-                                    onClick={() => (authMode === 'employee' && employeeProfile) ? setActiveView(v => v === 'pos_queue' ? 'store' : 'pos_queue') : (setLoginError(''), setShowStaffLoginModal(true))}
-                                    title={authMode === 'employee' ? 'Toggle POS Workspace' : 'Staff Sign In'}
-                                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white/15 hover:bg-white/25 backdrop-blur border border-white/20 text-[10px] font-extrabold text-white shrink-0 cursor-pointer transition"
-                                >
-                                    <span className={`w-1.5 h-1.5 shrink-0 rounded-full ${statusBadgeMeta.dot}`}></span>
-                                    <span>{statusBadgeMeta.text}</span>
-                                </button>
                             </div>
 
                             {/* Center Column: POS Tabs OR Centered Badge Text + Banner Headline + Subtitle */}
@@ -8562,7 +9198,7 @@
                                                     onClick={() => setCheckoutForm(f => ({
                                                         ...f,
                                                         fulfilmentType: opt.id,
-                                                        paymentMethod: opt.id === 'delivery' ? 'KHQR' : f.paymentMethod
+                                                        paymentMethod: 'KHQR'
                                                     }))}
                                                     className={`min-h-[36px] px-2.5 py-1.5 rounded-xl text-[11px] font-extrabold flex items-center justify-center gap-1.5 transition disabled:opacity-40 ${
                                                         selected
@@ -8791,7 +9427,13 @@
                                 </div>
                             ) : (
                                 <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-                                    {customerOrders.map(order => (
+                                    {customerOrders.map(order => {
+                                        const isOrderDone = ['completed', 'cancelled', 'rejected'].includes(order.orderStatus);
+                                        const orderShop = shopsById.get(order.shopId);
+                                        const pickupRouteUrl = order.fulfilmentType !== 'delivery'
+                                            ? buildGoogleMapsRouteUrl(orderShop || { name: order.shopName }, customerCoords)
+                                            : '';
+                                        return (
                                         <div key={order.id} className={`p-4 sm:p-5 rounded-3xl border space-y-3 ${dark ? 'bg-slate-900 border-slate-800' : 'bg-white border-slate-200'}`}>
                                             <div className="flex flex-wrap items-start justify-between gap-2">
                                                 <div>
@@ -8805,6 +9447,33 @@
                                                     <span className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold uppercase ${order.paymentStatus === 'paid' ? 'bg-emerald-500/15 text-emerald-600' : 'bg-amber-500/15 text-amber-600'}`}>{order.paymentStatus}</span>
                                                 </div>
                                             </div>
+
+                                            {/* Phase 3: Live Pickup Timer / Delivery-to-Door ETA, Address & Customer Note */}
+                                            <OrderEtaBadge order={order} dark={dark} />
+
+                                            {(order.deliveryAddress || order.riderName || order.notes) && (
+                                                <div className={`p-2.5 rounded-2xl border text-[11px] space-y-1.5 ${dark ? 'bg-slate-950/70 border-slate-800' : 'bg-slate-50 border-slate-200/80'}`}>
+                                                    {order.deliveryAddress && (
+                                                        <div className="flex items-start gap-2">
+                                                            <i className="fas fa-location-dot text-sky-500 mt-0.5 shrink-0"></i>
+                                                            <span className="font-semibold break-words">{order.deliveryAddress}</span>
+                                                        </div>
+                                                    )}
+                                                    {order.riderName && (
+                                                        <div className="flex items-center gap-2 text-indigo-600 dark:text-indigo-400 font-bold">
+                                                            <i className="fas fa-motorcycle shrink-0"></i>
+                                                            <span>Rider: {order.riderName}{order.riderPhone ? ` (${order.riderPhone})` : ''}</span>
+                                                        </div>
+                                                    )}
+                                                    {order.notes && (
+                                                        <div className="flex items-start gap-2">
+                                                            <i className="fas fa-comment-dots text-amber-500 mt-0.5 shrink-0"></i>
+                                                            <span className="opacity-85 break-words whitespace-pre-line">{order.notes}</span>
+                                                        </div>
+                                                    )}
+                                                </div>
+                                            )}
+
                                             <div className="text-xs space-y-1 border-t border-b py-2 border-slate-200/60 dark:border-slate-800">
                                                 {(order.items || []).map((it, idx) => (
                                                     <div key={idx} className="flex justify-between gap-2">
@@ -8846,6 +9515,18 @@
                                                 )}
                                             </div>
                                             <div className="flex flex-wrap items-center gap-2">
+                                                {!isOrderDone && (
+                                                    <button type="button" onClick={() => setCompletedOrderTicket(order)} className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-slate-500/15 hover:bg-slate-500/25 text-xs font-bold flex items-center gap-1.5 transition">
+                                                        <i className={`fas ${order.fulfilmentType === 'delivery' ? 'fa-truck-fast' : 'fa-stopwatch'} text-blue-500`}></i>
+                                                        <span>Live Tracker</span>
+                                                    </button>
+                                                )}
+                                                {pickupRouteUrl && !isOrderDone && (
+                                                    <a href={pickupRouteUrl} target="_blank" rel="noopener noreferrer" className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-emerald-600/15 hover:bg-emerald-600/25 text-emerald-600 dark:text-emerald-400 text-xs font-bold flex items-center gap-1.5 transition">
+                                                        <i className="fas fa-diamond-turn-right"></i>
+                                                        <span>Directions</span>
+                                                    </a>
+                                                )}
                                                 {(order.paymentMethod === 'KHQR' || order.isSplitPayment) && order.paymentStatus !== 'paid' && !['cancelled', 'rejected'].includes(order.orderStatus) && (
                                                     <button type="button" onClick={() => setActiveKhqrOrder(order)} className="min-h-[38px] px-4 py-1.5 rounded-xl bg-blue-600 text-white text-xs font-bold">
                                                         {order.isSplitPayment ? `Pay KHQR Portion (${formatKHR(order.splitKhqrAmount)})` : 'Pay via Dynamic KHQR'}
@@ -8858,7 +9539,8 @@
                                                 )}
                                             </div>
                                         </div>
-                                    ))}
+                                        );
+                                    })}
                                 </div>
                             )}
                         </div>
@@ -8941,6 +9623,39 @@
                                                                         <span className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold uppercase ${order.paymentStatus === 'paid' ? 'bg-emerald-500/15 text-emerald-600' : 'bg-amber-500/15 text-amber-600'}`}>{order.paymentStatus}</span>
                                                                     </div>
                                                                 </div>
+
+                                                                {/* Phase 3: Staff Live Pickup/Delivery ETA, Address, Rider & Customer Note */}
+                                                                <OrderEtaBadge order={order} dark={dark} isStaffView={true} />
+
+                                                                {(order.deliveryAddress || order.notes || order.riderName || order.apvRef) && (
+                                                                    <div className={`p-2.5 rounded-2xl border text-[11px] space-y-1.5 ${dark ? 'bg-slate-950/70 border-slate-800' : 'bg-slate-50 border-slate-200/80'}`}>
+                                                                        {order.deliveryAddress && (
+                                                                            <div className="flex items-start gap-2">
+                                                                                <i className="fas fa-location-dot text-sky-500 mt-0.5 shrink-0"></i>
+                                                                                <span className="font-semibold break-words">{order.deliveryAddress}</span>
+                                                                            </div>
+                                                                        )}
+                                                                        {order.riderName && (
+                                                                            <div className="flex items-center gap-2 text-indigo-600 dark:text-indigo-400 font-bold">
+                                                                                <i className="fas fa-motorcycle shrink-0"></i>
+                                                                                <span>Rider: {order.riderName}{order.riderPhone ? ` (${order.riderPhone})` : ''}</span>
+                                                                            </div>
+                                                                        )}
+                                                                        {order.notes && (
+                                                                            <div className="flex items-start gap-2">
+                                                                                <i className="fas fa-comment-dots text-amber-500 mt-0.5 shrink-0"></i>
+                                                                                <span className="font-medium break-words whitespace-pre-line">{order.notes}</span>
+                                                                            </div>
+                                                                        )}
+                                                                        {order.apvRef && (
+                                                                            <div className="flex items-center gap-2 font-mono text-emerald-600 dark:text-emerald-400 font-bold">
+                                                                                <i className="fas fa-shield-check shrink-0"></i>
+                                                                                <span>KHQR APV: {order.apvRef}{order.verifiedTrxId ? ` • Trx: ${order.verifiedTrxId}` : ''}</span>
+                                                                            </div>
+                                                                        )}
+                                                                    </div>
+                                                                )}
+
                                                                 <div className="text-xs space-y-1 border-y py-2 border-slate-200/60 dark:border-slate-800">
                                                                     {(order.items || []).map((it, idx) => (
                                                                         <div key={idx} className="flex justify-between gap-2">
@@ -9101,6 +9816,33 @@
                         </div>
                     )}
                 </main>
+
+                {/* STOREFRONT FOOTER — CLICK "2027" LABEL TO LOGIN / TOGGLE BACK OFFICE */}
+                {!isPosLoggedIn && (
+                    <footer className={`w-full max-w-[1440px] mx-auto px-3 sm:px-6 pb-24 md:pb-6 pt-2 text-center border-t ${
+                        dark ? 'border-slate-800/70 text-slate-400' : 'border-slate-200/80 text-slate-500'
+                    }`}>
+                        <div className="py-3 text-[11px] sm:text-xs font-medium flex items-center justify-center flex-wrap gap-1">
+                            <span>&copy;</span>
+                            <button
+                                type="button"
+                                onClick={() => (authMode === 'employee' && employeeProfile)
+                                    ? setActiveView(v => v === 'pos_queue' ? 'store' : 'pos_queue')
+                                    : (setLoginError(''), setShowStaffLoginModal(true))
+                                }
+                                title={authMode === 'employee' ? 'Open POS Back Office' : 'Back Office Staff Login'}
+                                className={`px-1 py-0.5 rounded font-bold transition cursor-pointer ${
+                                    dark
+                                        ? 'text-slate-300 hover:text-blue-400 focus:text-blue-400'
+                                        : 'text-slate-700 hover:text-blue-600 focus:text-blue-600'
+                                }`}
+                            >
+                                2027
+                            </button>
+                            <span>{appName}. All rights reserved.</span>
+                        </div>
+                    </footer>
+                )}
 
                 {/* MOBILE STICKY BOTTOM ACTION BAR: CATALOG • CART • DYNAMIC (SIGN IN / CHECKOUT) */}
                 {!isPosLoggedIn && (
@@ -9301,7 +10043,10 @@
                                             <button type="button" onClick={() => setShowPinText(s => !s)} className="absolute right-3 top-1/2 -translate-y-1/2 text-xs opacity-60 hover:opacity-100"><i className={`fas ${showPinText ? 'fa-eye-slash' : 'fa-eye'}`}></i></button>
                                         </div>
                                     </div>
-                                    <button type="submit" disabled={customerAuthBusy} className="w-full min-h-[46px] py-3 rounded-2xl bg-blue-600 hover:bg-blue-700 text-white text-xs sm:text-sm font-bold shadow disabled:opacity-50">{customerAuthBusy ? 'Signing In...' : 'Sign In'}</button>
+                                    <button type="submit" disabled={customerAuthBusy} className="w-full min-h-[46px] py-3 rounded-2xl bg-blue-600 hover:bg-blue-700 text-white text-xs sm:text-sm font-bold shadow disabled:opacity-60 flex items-center justify-center gap-2 transition">
+                                        {customerAuthBusy && <i className="fas fa-spinner fa-spin"></i>}
+                                        <span>{customerAuthBusy ? (customerAuthStep || 'Signing In...') : 'Sign In'}</span>
+                                    </button>
                                 </form>
                             ) : (
                                 <form onSubmit={handleCustomerRegister} className="space-y-3">
@@ -9321,10 +10066,18 @@
                                         </div>
                                     </div>
                                     <div>
-                                        <label className="block text-xs font-bold mb-1">Note <span className="opacity-50 font-normal">(Optional)</span></label>
+                                        <div className="flex items-center justify-between gap-2 mb-1">
+                                            <label className="text-xs font-bold">Note <span className="opacity-50 font-normal">(Optional)</span></label>
+                                            <span className="px-2 py-0.5 rounded-full bg-blue-600/15 text-blue-600 dark:text-blue-400 text-[10px] font-extrabold truncate max-w-[190px]" title={`Auto-added note label: B2C+${activeShop?.name || appName}`}>
+                                                Auto: B2C+{activeShop?.name || appName}
+                                            </span>
+                                        </div>
                                         <textarea rows={2} value={custRegisterForm.note} onChange={e => setCustRegisterForm(f => ({ ...f, note: e.target.value }))} placeholder="Delivery landmark, gate instructions, or preferences..." className={inputClass(dark, 'w-full !min-h-0 resize-none')} />
                                     </div>
-                                    <button type="submit" disabled={customerAuthBusy} className="w-full min-h-[46px] py-3 rounded-2xl bg-blue-600 hover:bg-blue-700 text-white text-xs sm:text-sm font-bold shadow disabled:opacity-50">{customerAuthBusy ? 'Creating Account...' : 'Create Customer Account'}</button>
+                                    <button type="submit" disabled={customerAuthBusy} className="w-full min-h-[46px] py-3 rounded-2xl bg-blue-600 hover:bg-blue-700 text-white text-xs sm:text-sm font-bold shadow disabled:opacity-60 flex items-center justify-center gap-2 transition">
+                                        {customerAuthBusy && <i className="fas fa-spinner fa-spin"></i>}
+                                        <span>{customerAuthBusy ? (customerAuthStep || 'Creating Account...') : 'Create Customer Account'}</span>
+                                    </button>
                                 </form>
                             )}
                         </>
@@ -9463,9 +10216,11 @@
                     </div>
                 </ModalShell>
 
-                {/* Checkout Modal (Phase 1–4: Integrated PaymentModal Component with Delivery Support) */}
+                {/* Checkout Modal (B2C Full-KHQR Checkout + Pickup/Delivery Timer + Customer Note) */}
                 {showCheckoutModal && (
                     <PaymentModal
+                        dark={dark}
+                        b2cMode={true}
                         total={grandTotal}
                         cart={cart.map(item => {
                             const prod = productsById.get(item.productId);
@@ -9485,8 +10240,14 @@
                         todaySales={[]}
                         activeShift={null}
                         userProfile={employeeProfile}
-                        defaultMethod={checkoutForm.fulfilmentType === 'delivery' || checkoutForm.paymentMethod === 'KHQR' ? 'KHQR' : 'Cash'}
+                        defaultMethod="KHQR"
                         fulfilmentType={checkoutForm.fulfilmentType}
+                        onFulfilmentTypeChange={(nextType) => setCheckoutForm(f => ({ ...f, fulfilmentType: nextType, paymentMethod: 'KHQR' }))}
+                        pickupMinutes={checkoutForm.pickupMinutes}
+                        onPickupMinutesChange={(mins) => setCheckoutForm(f => ({ ...f, pickupMinutes: mins }))}
+                        deliveryZoneEta={activeShopEval?.matchedZone?.etaMinutes || '25–40 mins'}
+                        deliveryFeeKHR={deliveryFee}
+                        customerAreaLabel={customerAreaLabel}
                         deliveryAddress={checkoutForm.deliveryAddress}
                         onDeliveryAddressChange={(val) => setCheckoutForm(f => ({ ...f, deliveryAddress: val }))}
                         deliveryNote={checkoutForm.notes}
@@ -9497,106 +10258,23 @@
                     />
                 )}
 
-                {/* Completed Order Ticket Success Modal (Auto-Submitted / Confirmed Workflow) */}
-                <ModalShell open={Boolean(completedOrderTicket)} onClose={() => setCompletedOrderTicket(null)} dark={dark} maxWidth="sm:max-w-md">
-                    {completedOrderTicket && (
-                        <div className="space-y-4">
-                            <div className="text-center space-y-2 pt-1">
-                                <div className="w-16 h-16 rounded-full bg-emerald-500/15 border-2 border-emerald-500 text-emerald-500 flex items-center justify-center mx-auto shadow-lg shadow-emerald-500/15">
-                                    <i className="fas fa-check text-2xl"></i>
-                                </div>
-                                <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-600 dark:text-emerald-400 text-[10px] font-black uppercase tracking-wider">
-                                    <i className={`fas ${completedOrderTicket.autoVerified ? 'fa-bolt' : 'fa-receipt'}`}></i>
-                                    <span>{completedOrderTicket.autoVerified ? 'Auto-Verified & Submitted' : 'Order Ticket Submitted'}</span>
-                                </div>
-                                <h3 className="text-xl font-black tracking-tight">
-                                    {completedOrderTicket.orderNo}
-                                </h3>
-                                <p className="text-xs opacity-70">
-                                    {completedOrderTicket.shopName} • {completedOrderTicket.fulfilmentType === 'delivery' ? 'Delivery' : 'Store Pickup'} • {formatDateTime(completedOrderTicket.createdAtMs)}
-                                </p>
-                            </div>
-
-                            {completedOrderTicket.verifiedAba && (
-                                <div className={`p-3 rounded-2xl border text-xs space-y-1 ${dark ? 'bg-emerald-950/30 border-emerald-500/30' : 'bg-emerald-50 border-emerald-200'}`}>
-                                    <div className="flex items-center justify-between font-black text-emerald-600 dark:text-emerald-400">
-                                        <span><i className="fas fa-shield-check mr-1.5"></i>ABA PayWay Verified</span>
-                                        <span className="font-mono">APV: {completedOrderTicket.apvRef || completedOrderTicket.verifiedAba.apv || 'OK'}</span>
-                                    </div>
-                                    <div className="text-[11px] opacity-80 flex items-center justify-between gap-2">
-                                        <span className="truncate">
-                                            {completedOrderTicket.verifiedAba.payerName || 'ABA Customer'} ({completedOrderTicket.verifiedAba.maskedAccount || '*ABA'})
-                                        </span>
-                                        {completedOrderTicket.verifiedTrxId && (
-                                            <span className="font-mono text-[10px] opacity-75 shrink-0">Trx: {completedOrderTicket.verifiedTrxId}</span>
-                                        )}
-                                    </div>
-                                </div>
-                            )}
-
-                            <div className={`p-3.5 rounded-2xl border space-y-2 text-xs ${dark ? 'bg-slate-950 border-slate-800' : 'bg-slate-50 border-slate-200'}`}>
-                                <div className="flex items-center justify-between text-[11px] font-bold opacity-65 pb-1.5 border-b border-slate-200/60 dark:border-slate-800">
-                                    <span>Order Items ({(completedOrderTicket.items || []).reduce((s, i) => s + (Number(i.quantity) || 1), 0)})</span>
-                                    <span className="uppercase">{completedOrderTicket.paymentMethod}</span>
-                                </div>
-                                <div className="space-y-1.5 max-h-36 overflow-y-auto pr-1">
-                                    {(completedOrderTicket.items || []).map((it, idx) => (
-                                        <div key={idx} className="flex items-center justify-between gap-2">
-                                            <span className="truncate font-semibold">{it.quantity} × {it.name}</span>
-                                            <span className="font-bold tabular-nums shrink-0">{formatKHR(it.lineTotal)}</span>
-                                        </div>
-                                    ))}
-                                </div>
-                                <div className="pt-2 border-t border-slate-200/60 dark:border-slate-800 space-y-1">
-                                    {Number(completedOrderTicket.deliveryFeeKHR) > 0 && (
-                                        <div className="flex justify-between text-[11px] opacity-75">
-                                            <span>Delivery Fee</span>
-                                            <span>+{formatKHR(completedOrderTicket.deliveryFeeKHR)}</span>
-                                        </div>
-                                    )}
-                                    {Number(completedOrderTicket.discountKHR) > 0 && (
-                                        <div className="flex justify-between text-[11px] text-emerald-600 font-semibold">
-                                            <span>Discount</span>
-                                            <span>-{formatKHR(completedOrderTicket.discountKHR)}</span>
-                                        </div>
-                                    )}
-                                    <div className="flex items-baseline justify-between pt-1">
-                                        <span className="font-black text-sm">Total Paid</span>
-                                        <div className="text-right">
-                                            <div className="font-black text-base text-blue-600 dark:text-blue-400 tabular-nums">{formatKHR(completedOrderTicket.totalKHR)}</div>
-                                            <div className="text-[10px] opacity-65 tabular-nums">≈ {formatUSD(completedOrderTicket.totalKHR, completedOrderTicket.exchangeRate)}</div>
-                                        </div>
-                                    </div>
-                                </div>
-                            </div>
-
-                            <div className="grid grid-cols-2 gap-2.5 pt-1">
-                                <button
-                                    type="button"
-                                    onClick={() => {
-                                        setCompletedOrderTicket(null);
-                                        setActiveView('store');
-                                        setMobileStoreTab('catalog');
-                                    }}
-                                    className="min-h-[44px] py-2.5 px-4 rounded-2xl bg-slate-500/15 hover:bg-slate-500/25 text-xs font-bold transition"
-                                >
-                                    Back to Store
-                                </button>
-                                <button
-                                    type="button"
-                                    onClick={() => {
-                                        setCompletedOrderTicket(null);
-                                        setActiveView('orders');
-                                    }}
-                                    className="min-h-[44px] py-2.5 px-4 rounded-2xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-extrabold shadow-md shadow-blue-600/20 flex items-center justify-center gap-1.5 transition"
-                                >
-                                    <i className="fas fa-receipt"></i>
-                                    <span>View My Orders</span>
-                                </button>
-                            </div>
-                        </div>
-                    )}
-                </ModalShell>
+                {/* Phase 2: Post-Payment Order Confirmation Modal with Live Pickup/Delivery Countdown */}
+                <OrderConfirmationModal
+                    order={completedOrderTicket}
+                    shop={completedOrderTicket ? (shopsById.get(completedOrderTicket.shopId) || activeShop) : null}
+                    customerCoords={customerCoords}
+                    dark={dark}
+                    onClose={() => setCompletedOrderTicket(null)}
+                    onBackToStore={() => {
+                        setCompletedOrderTicket(null);
+                        setActiveView('store');
+                        setMobileStoreTab('catalog');
+                    }}
+                    onViewOrders={() => {
+                        setCompletedOrderTicket(null);
+                        setActiveView('orders');
+                    }}
+                />
 
                 {/* Dynamic KHQR Modal */}
                 <ModalShell open={Boolean(activeKhqrOrder)} onClose={() => setActiveKhqrOrder(null)} dark={dark} maxWidth="sm:max-w-sm">
@@ -9754,9 +10432,49 @@
     }
 
     // =========================================================================
-    // 6. REACT ROOT MOUNT
+    // 6. RESILIENT ERROR BOUNDARY & REACT ROOT MOUNT
     // =========================================================================
-    ReactDOM.createRoot(document.getElementById('root')).render(<SolarisB2CApp />);
+    class AppErrorBoundary extends React.Component {
+        constructor(props) {
+            super(props);
+            this.state = { hasError: false, message: '' };
+        }
+        static getDerivedStateFromError(error) {
+            return { hasError: true, message: error?.message || 'Unexpected rendering error.' };
+        }
+        componentDidCatch(error) {
+            console.error('[Solaris B2C] UI ErrorBoundary caught:', error);
+        }
+        render() {
+            if (this.state.hasError) {
+                return (
+                    <div className="min-h-screen bg-slate-50 text-slate-900 flex items-center justify-center p-6">
+                        <div className="max-w-sm w-full bg-white border border-slate-200 rounded-3xl p-6 text-center space-y-3 shadow-xl">
+                            <div className="w-12 h-12 rounded-2xl bg-rose-500/15 text-rose-600 flex items-center justify-center mx-auto text-xl">
+                                <i className="fas fa-triangle-exclamation"></i>
+                            </div>
+                            <h2 className="font-black text-base">Something went wrong</h2>
+                            <p className="text-xs text-slate-600 break-words">{this.state.message}</p>
+                            <button
+                                type="button"
+                                onClick={() => window.location.reload()}
+                                className="w-full min-h-[42px] rounded-2xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-extrabold transition"
+                            >
+                                Reload Storefront
+                            </button>
+                        </div>
+                    </div>
+                );
+            }
+            return this.props.children;
+        }
+    }
+
+    ReactDOM.createRoot(document.getElementById('root')).render(
+        <AppErrorBoundary>
+            <SolarisB2CApp />
+        </AppErrorBoundary>
+    );
     </script>
 </body>
 </html>
