@@ -2034,6 +2034,8 @@
                         if (msg.type === 'STOCK_DELTA' && msg.payload) {
                             const { productId, shopId, qtyDelta } = msg.payload;
                             window.SolarisSmartProductEngine?.applyLocalStockDelta?.(productId, shopId, qtyDelta, false);
+                        } else if (msg.type === 'STOCK_DELTA_BATCH' && Array.isArray(msg.payload)) {
+                            window.SolarisSmartProductEngine?.applyLocalStockDeltasBatch?.(msg.payload, false);
                         } else if (msg.type === 'CATALOG_RECONCILED') {
                             window.SolarisSmartProductEngine?.reloadFromCache?.(true);
                         }
@@ -3149,16 +3151,22 @@
                 // SOURCE 2: Direct Render Listener Bridge (Strictly gated to active shift owner)
                 if (window.SolarisRenderBridge && window.SolarisRenderBridge.isShiftAuthorized) {
                     window.SolarisRenderBridge.ensureConnected();
-                    if (isActiveCheckout || forceCloudRead || !this._lastRenderPollMs || (nowMs - this._lastRenderPollMs > 1800)) {
+                    const sseLive = Boolean(window.SolarisRenderBridge.isConnected);
+                    const pollCooldownMs = sseLive ? 2400 : 1000;
+                    if (forceCloudRead || !this._lastRenderPollMs || (nowMs - this._lastRenderPollMs >= pollCooldownMs)) {
                         this._lastRenderPollMs = nowMs;
                         const pollStart = performance.now();
                         const renderRes = await window.SolarisRenderBridge.pollRecentFromRender(
-                            forceCloudRead || isActiveCheckout,
-                            cleanFilterId ? { chatId: cleanFilterId } : {}
+                            Boolean(forceCloudRead || !sseLive),
+                            {
+                                ...(cleanFilterId ? { chatId: cleanFilterId } : {}),
+                                deltaOnly: !forceCloudRead,
+                                limit: forceCloudRead ? 30 : 15
+                            }
                         ).catch(() => ({ count: 0 }));
                         if (window.SolarisPayWayVerifier) {
                             window.SolarisPayWayVerifier.lastPollTelemetry = {
-                                source: 'Render Live SSE',
+                                source: sseLive ? 'Render Live SSE' : 'Render Fast Poll',
                                 latencyMs: Math.round(performance.now() - pollStart),
                                 updatesCount: renderRes?.count || 0,
                                 polledAtMs: Date.now()
@@ -3301,7 +3309,7 @@
             };
             window.SolarisPayWayVerifier.inMemoryAbaPayments.set(trxId, entry);
             window.SolarisPayWayVerifier.notifySubscribers(entry);
-            setTimeout(() => window.SolarisPayWayVerifier.saveLocalAbaCache?.(), 0);
+            window.SolarisPayWayVerifier.scheduleSaveLocalAbaCache?.(1500);
         }
     };
 
@@ -3317,19 +3325,43 @@
         isConnected: false,
         isShiftAuthorized: false,
         authorizedMeta: null,
+        _connectedChatId: '',
         _pollInFlight: false,
         _reconnectTimer: null,
+        _reconnectAttempt: 0,
+        _lastSeenReceivedAtMs: 0,
+        _wakeBound: false,
+
+        _bindWakeListeners() {
+            if (this._wakeBound || typeof window === 'undefined') return;
+            this._wakeBound = true;
+            const handleWake = () => {
+                if (!this.isShiftAuthorized || !navigator.onLine) return;
+                if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+                if (!this.eventSource || !this.isConnected) {
+                    this._reconnectAttempt = 0;
+                    this.ensureConnected();
+                    this.pollRecentFromRender(true, { deltaOnly: true, limit: 15 }).catch(() => {});
+                }
+            };
+            window.addEventListener('online', handleWake);
+            window.addEventListener('focus', handleWake);
+            document.addEventListener('visibilitychange', handleWake);
+        },
 
         setShiftAuthorization(authorized, meta = null) {
             const nextAuth = Boolean(authorized);
             const prevMeta = this.authorizedMeta || {};
             const nextMeta = nextAuth ? (meta || null) : null;
+            const prevChatId = String(prevMeta.chatId || '').trim();
+            const nextChatId = String(nextMeta?.chatId || '').trim();
             const sameSession =
                 this.isShiftAuthorized === nextAuth &&
                 (!nextAuth || (
                     String(prevMeta.shopId || '') === String(nextMeta?.shopId || '') &&
                     String(prevMeta.shiftId || '') === String(nextMeta?.shiftId || '') &&
-                    String(prevMeta.cashierId || '') === String(nextMeta?.cashierId || '')
+                    String(prevMeta.cashierId || '') === String(nextMeta?.cashierId || '') &&
+                    prevChatId === nextChatId
                 ));
 
             this.isShiftAuthorized = nextAuth;
@@ -3339,9 +3371,14 @@
                 this.disconnect();
                 window.SolarisPayWayVerifier?.clearActiveIntents?.();
             } else {
+                this._bindWakeListeners();
+                // Reconnect SSE cleanly if the active shop's Telegram PayWay Chat ID changed
+                if (this.eventSource && this._connectedChatId !== nextChatId) {
+                    this.disconnect();
+                }
                 this.ensureConnected();
                 if (!sameSession) {
-                    this.pollRecentFromRender(false).catch(() => {});
+                    this.pollRecentFromRender(false, { deltaOnly: true, limit: 20 }).catch(() => {});
                 }
             }
         },
@@ -3355,6 +3392,7 @@
                 try { this.eventSource.close(); } catch (e) {}
                 this.eventSource = null;
             }
+            this._connectedChatId = '';
             this.isConnected = false;
         },
 
@@ -3364,7 +3402,10 @@
             const changed = clean !== this.baseUrl;
             this.baseUrl = clean;
             try { localStorage.setItem('solaris_render_listener_url', clean); } catch (e) {}
-            if (changed) this.disconnect();
+            if (changed) {
+                this._reconnectAttempt = 0;
+                this.disconnect();
+            }
             if (reconnect && this.isShiftAuthorized && (changed || !this.eventSource)) this.ensureConnected();
         },
 
@@ -3435,6 +3476,9 @@
                 const recMs = window.SolarisKHQREngine.normalizeEpochMs(
                     (typeof rawItem === 'object' && rawItem ? (rawItem.receivedAt || rawItem.date) : 0) || parsed.receivedAt
                 );
+                if (recMs > this._lastSeenReceivedAtMs) {
+                    this._lastSeenReceivedAtMs = recMs;
+                }
                 window.SolarisKHQREngine.broadcastDetectedAbaPayment(parsed, cid, sourceTag, recMs || null);
                 return true;
             }
@@ -3522,22 +3566,28 @@
 
         ensureConnected() {
             if (!this.baseUrl || !this.isShiftAuthorized || typeof EventSource === 'undefined' || this.eventSource) return;
+            this._bindWakeListeners();
             if (this._reconnectTimer) {
                 clearTimeout(this._reconnectTimer);
                 this._reconnectTimer = null;
             }
             try {
-                const es = new EventSource(`${this.baseUrl}/events`);
+                const scopedChatId = String(this.authorizedMeta?.chatId || '').trim();
+                const params = new URLSearchParams();
+                params.set('snapshotLimit', '30');
+                if (scopedChatId) params.set('chatId', scopedChatId);
+
+                const es = new EventSource(`${this.baseUrl}/events?${params.toString()}`);
                 this.eventSource = es;
+                this._connectedChatId = scopedChatId;
+
                 es.onopen = () => {
                     if (this._reconnectTimer) {
                         clearTimeout(this._reconnectTimer);
                         this._reconnectTimer = null;
                     }
+                    this._reconnectAttempt = 0;
                     this.isConnected = true;
-                    if (this.isShiftAuthorized) {
-                        this.pollRecentFromRender(false).catch(() => {});
-                    }
                 };
                 es.onmessage = (ev) => {
                     if (!ev.data || !this.isShiftAuthorized) return;
@@ -3557,10 +3607,14 @@
                     if (this.eventSource === es) this.eventSource = null;
                     if (this._reconnectTimer) clearTimeout(this._reconnectTimer);
                     if (!this.isShiftAuthorized) return;
+                    // Fast exponential reconnect backoff: 500ms -> 1s -> 2s -> 4s
+                    const delays = [500, 1000, 2000, 4000];
+                    const delayMs = delays[Math.min(this._reconnectAttempt, delays.length - 1)];
+                    this._reconnectAttempt += 1;
                     this._reconnectTimer = setTimeout(() => {
                         this._reconnectTimer = null;
                         if (this.isShiftAuthorized) this.ensureConnected();
-                    }, 8000);
+                    }, delayMs);
                 };
             } catch (e) {}
         },
@@ -3570,13 +3624,29 @@
             this._pollInFlight = true;
             try {
                 const ctrl = new AbortController();
-                const tid = setTimeout(() => ctrl.abort(), 4000);
+                const tid = setTimeout(() => ctrl.abort(), 3500);
                 const params = new URLSearchParams();
                 if (forceWake) params.set('scan', '1');
-                params.set('limit', forceWake ? '200' : '150');
-                if (filterOpts?.chatId) params.set('chatId', String(filterOpts.chatId).trim());
-                if (Number(filterOpts?.startMs) > 0) params.set('startMs', String(Math.floor(Number(filterOpts.startMs))));
+
+                const explicitLimit = Number(filterOpts?.limit) || 0;
+                const defaultLimit = explicitLimit > 0
+                    ? explicitLimit
+                    : (filterOpts?.deltaOnly || this.isConnected ? 15 : (forceWake ? 30 : 40));
+                params.set('limit', String(defaultLimit));
+
+                const targetChatId = String(filterOpts?.chatId || this.authorizedMeta?.chatId || '').trim();
+                if (targetChatId) params.set('chatId', targetChatId);
+
+                if (Number(filterOpts?.startMs) > 0) {
+                    params.set('startMs', String(Math.floor(Number(filterOpts.startMs))));
+                } else if (Number(filterOpts?.sinceMs) > 0) {
+                    params.set('sinceMs', String(Math.floor(Number(filterOpts.sinceMs))));
+                } else if (filterOpts?.deltaOnly && this._lastSeenReceivedAtMs > 0) {
+                    // Request only tiny delta payloads since last seen payment (with 15s overlap margin)
+                    params.set('sinceMs', String(Math.max(0, this._lastSeenReceivedAtMs - 15000)));
+                }
                 if (Number(filterOpts?.endMs) > 0) params.set('endMs', String(Math.floor(Number(filterOpts.endMs))));
+
                 const r = await fetch(`${this.baseUrl}/recent?${params.toString()}`, { signal: ctrl.signal, cache: 'no-store', mode: 'cors' });
                 clearTimeout(tid);
                 const dateHdr = r.headers?.get?.('date');
@@ -3587,6 +3657,9 @@
                 if (r.ok) {
                     this.isConnected = true;
                     const d = await r.json();
+                    if (d && Number(d.ts) > 1700000000000) {
+                        window.SolarisKHQREngine?.syncServerClock?.(Number(d.ts));
+                    }
                     const arr = d.payments || d.recentPayments || (Array.isArray(d) ? d : []);
                     let count = 0;
                     arr.forEach(item => { if (this.ingestRenderPayload(item, 'Render (/recent)')) count++; });
@@ -3605,6 +3678,7 @@
         subscribers: new Set(),
         isQuotaExceeded: false,
         _localCacheLoaded: false,
+        _saveCacheTimer: null,
         _displayWindows: new Set(),
         _windowMsgBound: false,
         _khqrDisplayBus: null,
@@ -3656,6 +3730,19 @@
                 const claimedArr = Array.from(this.processedTrxIdsMemory).slice(-1000);
                 localStorage.setItem('solaris_aba_claimed_trx_v1', JSON.stringify(claimedArr));
             } catch (e) {}
+        },
+
+        // Non-blocking coalesced background persistence (prevents 150-400ms localStorage freezes on tablets)
+        scheduleSaveLocalAbaCache(delayMs = 1500) {
+            if (this._saveCacheTimer) clearTimeout(this._saveCacheTimer);
+            this._saveCacheTimer = setTimeout(() => {
+                this._saveCacheTimer = null;
+                if (typeof window.requestIdleCallback === 'function') {
+                    window.requestIdleCallback(() => this.saveLocalAbaCache(), { timeout: 2500 });
+                } else {
+                    this.saveLocalAbaCache();
+                }
+            }, Math.max(50, Number(delayMs) || 1500));
         },
 
         registerKhqrIntent(intentId, data = {}) {
@@ -3865,19 +3952,20 @@
                 if (serverNowMs > windowEndMs) return false;
 
                 // Extract both independent timestamps: Server receivedAt AND ABA bank-printed paidAtStr
+                // O(1) Fast Path: reuse pre-parsed range timestamps instead of running regexes on every check
                 const receivedAtMs = khqrEngine.normalizeEpochMs(parsedAba.receivedAt);
                 const paidAtStr = String(parsedAba.paidAtStr || '').trim();
-                const reparsedPaidInfo = paidAtStr
-                    ? khqrEngine.parseAbaPaidAtInfo(paidAtStr, receivedAtMs || serverNowMs)
-                    : { parsed: false, timestampMs: 0, rangeStartMs: 0, rangeEndMs: 0, hasSeconds: false };
-
                 const preParsedTs = khqrEngine.normalizeEpochMs(parsedAba.paidTimestamp);
-                const paidRangeStartMs = reparsedPaidInfo.parsed
-                    ? reparsedPaidInfo.rangeStartMs
-                    : (khqrEngine.normalizeEpochMs(parsedAba.paidTimeRangeStart) || preParsedTs);
-                const paidRangeEndMs = reparsedPaidInfo.parsed
-                    ? reparsedPaidInfo.rangeEndMs
-                    : (khqrEngine.normalizeEpochMs(parsedAba.paidTimeRangeEnd) || preParsedTs);
+                let paidRangeStartMs = khqrEngine.normalizeEpochMs(parsedAba.paidTimeRangeStart) || preParsedTs;
+                let paidRangeEndMs = khqrEngine.normalizeEpochMs(parsedAba.paidTimeRangeEnd) || preParsedTs;
+
+                if (paidAtStr && (paidRangeStartMs <= 0 || paidRangeEndMs < paidRangeStartMs)) {
+                    const reparsedPaidInfo = khqrEngine.parseAbaPaidAtInfo(paidAtStr, receivedAtMs || serverNowMs);
+                    if (reparsedPaidInfo.parsed) {
+                        paidRangeStartMs = reparsedPaidInfo.rangeStartMs;
+                        paidRangeEndMs = reparsedPaidInfo.rangeEndMs;
+                    }
+                }
                 const hasBankPaidTime = paidRangeStartMs > 0 && paidRangeEndMs >= paidRangeStartMs;
 
                 // Fail-closed: reject if timestamps are missing OR if a bank date string exists but failed to parse
@@ -3948,7 +4036,7 @@
             this.processedTrxIdsMemory.add(clean);
             const mem = this.inMemoryAbaPayments.get(clean);
             if (mem) { mem.claimedByOrderId = String(saleId); mem.claimedByInvoiceNo = String(invoiceNo); }
-            this.saveLocalAbaCache();
+            this.scheduleSaveLocalAbaCache(300);
             if (window.SolarisRenderBridge.baseUrl) {
                 fetch(`${window.SolarisRenderBridge.baseUrl}/claim?trxId=${encodeURIComponent(clean)}&orderId=${encodeURIComponent(saleId)}&invoiceNo=${encodeURIComponent(invoiceNo)}`, { mode: 'cors', cache: 'no-store' }).catch(() => {});
             }
@@ -4674,6 +4762,48 @@
             this.notify(true);
             if (shouldBroadcast) {
                 window.SolarisSyncEngine?.broadcastLocalEvent?.('STOCK_DELTA', { productId, shopId, qtyDelta });
+            }
+        },
+
+        // Phase 4: Single-pass batched stock deduction (1 IndexedDB tx + 1 debounced React catalog update)
+        applyLocalStockDeltasBatch(adjustments = [], shouldBroadcast = true) {
+            if (!Array.isArray(adjustments) || adjustments.length === 0) return;
+            const aggregated = new Map();
+            for (let i = 0; i < adjustments.length; i++) {
+                const adj = adjustments[i];
+                const productId = String(adj?.productId || '').trim();
+                const shopId = String(adj?.shopId || '').trim();
+                const qtyDelta = Number(adj?.qtyDelta) || 0;
+                if (!productId || !shopId || qtyDelta === 0) continue;
+                const key = `${productId}__${shopId}`;
+                const prev = aggregated.get(key);
+                if (prev) prev.qtyDelta += qtyDelta;
+                else aggregated.set(key, { productId, shopId, qtyDelta });
+            }
+            if (aggregated.size === 0) return;
+
+            const nowIso = new Date().toISOString();
+            const updatedDocs = [];
+            const broadcastPayload = [];
+            aggregated.forEach(({ productId, shopId, qtyDelta }) => {
+                if (qtyDelta === 0) return;
+                const ex = this.productsMap.get(productId);
+                if (!ex) return;
+                const stockMap = { ...(ex.stockByShop || {}) };
+                stockMap[shopId] = (Number(stockMap[shopId]) || 0) + qtyDelta;
+                const merged = { ...ex, stockByShop: stockMap, updatedAt: nowIso };
+                this.productsMap.set(productId, merged);
+                this._fingerprints.set(productId, this.getProductFingerprint(merged));
+                updatedDocs.push(merged);
+                broadcastPayload.push({ productId, shopId, qtyDelta });
+            });
+
+            if (updatedDocs.length > 0) {
+                window.SolarisCatalogDB.putBatch('products', updatedDocs, false);
+                this.notify(false);
+                if (shouldBroadcast && broadcastPayload.length > 0) {
+                    window.SolarisSyncEngine?.broadcastLocalEvent?.('STOCK_DELTA_BATCH', broadcastPayload);
+                }
             }
         },
 
@@ -13841,28 +13971,48 @@
 
         const playVerifiedChime = () => {
             try {
+                // Phase 3: Reuse pre-warmed AudioContext from SolarisVoiceAnnouncer for 0ms chime playback
+                const announcer = window.SolarisVoiceAnnouncer;
                 const AudioCtx = window.AudioContext || window.webkitAudioContext;
                 if (!AudioCtx) return;
-                const ctx = new AudioCtx();
+
+                let ctx = announcer?._audioCtx;
+                let createdTempCtx = false;
+                if (!ctx || ctx.state === 'closed') {
+                    ctx = new AudioCtx();
+                    if (announcer) {
+                        announcer._audioCtx = ctx;
+                    } else {
+                        createdTempCtx = true;
+                    }
+                }
+                if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
+                    ctx.resume().catch(() => {});
+                }
+
+                const now = ctx.currentTime;
                 const playTone = (freq, start, dur) => {
                     const osc = ctx.createOscillator();
                     const gain = ctx.createGain();
                     osc.type = 'sine';
-                    osc.frequency.setValueAtTime(freq, ctx.currentTime + start);
-                    gain.gain.setValueAtTime(0.18, ctx.currentTime + start);
-                    gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + start + dur);
+                    osc.frequency.setValueAtTime(freq, now + start);
+                    gain.gain.setValueAtTime(0.18, now + start);
+                    gain.gain.exponentialRampToValueAtTime(0.001, now + start + dur);
                     osc.connect(gain);
                     gain.connect(ctx.destination);
-                    osc.start(ctx.currentTime + start);
-                    osc.stop(ctx.currentTime + start + dur);
+                    osc.start(now + start);
+                    osc.stop(now + start + dur);
                 };
                 playTone(880, 0, 0.18);
                 playTone(1174.66, 0.14, 0.35);
-                setTimeout(() => {
-                    try {
-                        if (ctx && ctx.state !== 'closed') ctx.close().catch(() => {});
-                    } catch (e) {}
-                }, 700);
+
+                if (createdTempCtx) {
+                    setTimeout(() => {
+                        try {
+                            if (ctx && ctx.state !== 'closed') ctx.close().catch(() => {});
+                        } catch (e) {}
+                    }, 700);
+                }
             } catch (e) {}
         };
 
@@ -14198,11 +14348,16 @@
             if (includeClipboard) setIsCheckingLiveAba(true);
             const checkStartMs = performance.now();
             try {
-                if (window.SolarisPayWayVerifier?.inMemoryAbaPayments?.size > 0) {
-                    const memEntries = Array.from(window.SolarisPayWayVerifier.inMemoryAbaPayments.values())
-                        .filter(e => !e.claimedByOrderId && e.parsedAba?.isValid && !window.SolarisPayWayVerifier.processedTrxIdsMemory.has(String(e.parsedAba.trxId).trim()))
-                        .sort((a, b) => (Number(b.date) || 0) - (Number(a.date) || 0));
-                    for (const entry of memEntries) {
+                // Phase 3: Zero-allocation scan over recent unclaimed in-memory payments (no full array sort on every tick)
+                const verifier = window.SolarisPayWayVerifier;
+                if (verifier?.inMemoryAbaPayments?.size > 0) {
+                    const minRelevantMs = khqrInitiatedAt > 0 ? (khqrInitiatedAt - 30000) : 0;
+                    for (const entry of verifier.inMemoryAbaPayments.values()) {
+                        if (!entry || entry.claimedByOrderId || !entry.parsedAba?.isValid) continue;
+                        const recMs = Number(entry.date || entry.parsedAba.receivedAt || 0);
+                        if (minRelevantMs > 0 && recMs > 0 && recMs < minRelevantMs) continue;
+                        const tid = String(entry.parsedAba.trxId || '').trim();
+                        if (!tid || verifier.processedTrxIdsMemory.has(tid) || preExistingTrxIdsRef.current?.has(tid)) continue;
                         if (checkCandidateAbaMatch(entry.parsedAba)) {
                             handleAutoVerifiedMatch(entry.parsedAba, false);
                             return;
@@ -14275,7 +14430,21 @@
                             return true;
                         })
                         .slice(0, 5);
-                    setUnmatchedLiveAbaList(recentUnclaimedAfterQr);
+
+                    // Phase 3: Only re-render unmatched list when the actual Trx IDs change
+                    setUnmatchedLiveAbaList(prev => {
+                        if (prev.length === recentUnclaimedAfterQr.length) {
+                            let same = true;
+                            for (let i = 0; i < prev.length; i++) {
+                                if (String(prev[i]?.parsedAba?.trxId || '') !== String(recentUnclaimedAfterQr[i]?.parsedAba?.trxId || '')) {
+                                    same = false;
+                                    break;
+                                }
+                            }
+                            if (same) return prev;
+                        }
+                        return recentUnclaimedAfterQr;
+                    });
 
                     const latestSeen = candidates[0]?.parsedAba || null;
                     const activeTransport = window.SolarisBrowserMTProto?.isConnected
@@ -14283,13 +14452,26 @@
                         : (window.SolarisRenderBridge?.isConnected
                             ? 'Render Live SSE'
                             : (window.SolarisPayWayVerifier?.lastPollTelemetry?.source || 'Bot+Cloud Stream'));
+                    const nextLastSeenTrx = latestSeen
+                        ? `${latestSeen.currency === 'KHR' ? '៛' : '$'}${latestSeen.amount} (APV:${latestSeen.apv})`
+                        : null;
+                    const nextLatencyMs = window.SolarisPayWayVerifier?.lastPollTelemetry?.latencyMs || elapsedMs;
 
-                    setLiveDiagTelemetry({
-                        pollCount: pollCounterRef.current,
-                        lastLatencyMs: window.SolarisPayWayVerifier?.lastPollTelemetry?.latencyMs || elapsedMs,
-                        source: activeTransport,
-                        lastCheckedTime: window.SolarisKHQREngine?.formatCambodiaTime?.(window.SolarisKHQREngine.getServerNowMs(), true) || '',
-                        lastSeenTrx: latestSeen ? `${latestSeen.currency === 'KHR' ? '៛' : '$'}${latestSeen.amount} (APV:${latestSeen.apv})` : null
+                    // Phase 3: Only update telemetry state when transport/payment changes, on manual Check Now, or first poll
+                    setLiveDiagTelemetry(prev => {
+                        const changed =
+                            includeClipboard ||
+                            prev.pollCount === 0 ||
+                            prev.source !== activeTransport ||
+                            prev.lastSeenTrx !== nextLastSeenTrx;
+                        if (!changed) return prev;
+                        return {
+                            pollCount: pollCounterRef.current,
+                            lastLatencyMs: nextLatencyMs,
+                            source: activeTransport,
+                            lastCheckedTime: window.SolarisKHQREngine?.formatCambodiaTime?.(window.SolarisKHQREngine.getServerNowMs(), true) || '',
+                            lastSeenTrx: nextLastSeenTrx
+                        };
                     });
                 }
 
@@ -14315,10 +14497,12 @@
         checkLiveNowRef.current = checkLivePaymentNow;
         useEffect(() => {
             if (!hasOwnOpenShift || !isKhqrTimerReady || isKhqrTimerExpired || !isPaywayAutoVerifyEnabled || hasAutoConfirmedRef.current || !window.SolarisPayWayVerifier) return;
-            const entries = Array.from(window.SolarisPayWayVerifier.inMemoryAbaPayments.values())
-                .filter(e => !e.claimedByOrderId && e.parsedAba?.isValid)
-                .sort((a, b) => (Number(b.date) || 0) - (Number(a.date) || 0));
-            for (const entry of entries) {
+            const verifier = window.SolarisPayWayVerifier;
+            const minRelevantMs = khqrInitiatedAt > 0 ? (khqrInitiatedAt - 30000) : 0;
+            for (const entry of verifier.inMemoryAbaPayments.values()) {
+                if (!entry || entry.claimedByOrderId || !entry.parsedAba?.isValid) continue;
+                const recMs = Number(entry.date || entry.parsedAba.receivedAt || 0);
+                if (minRelevantMs > 0 && recMs > 0 && recMs < minRelevantMs) continue;
                 if (checkMatchRef.current(entry.parsedAba)) {
                     handleMatchRef.current(entry.parsedAba);
                     return;
@@ -14330,33 +14514,35 @@
             if (!hasOwnOpenShift || !isKhqrTimerReady || isKhqrTimerExpired || !isPaywayAutoVerifyEnabled || !window.SolarisPayWayVerifier) return;
             checkLiveNowRef.current(false);
 
-            const pollInterval = setInterval(() => {
-                if (!hasAutoConfirmedRef.current) {
-                    checkLiveNowRef.current(false);
-                }
-            }, 650);
+            // Phase 3: Adaptive safety-net cadence (2,200ms while SSE is live; 1,000ms fallback if SSE drops)
+            let pollTimer = null;
+            let active = true;
+            const scheduleNextPoll = () => {
+                if (!active || hasAutoConfirmedRef.current) return;
+                const delayMs = window.SolarisRenderBridge?.isConnected ? 2200 : 1000;
+                pollTimer = setTimeout(() => {
+                    pollTimer = null;
+                    if (!active || hasAutoConfirmedRef.current) return;
+                    checkLiveNowRef.current(false).finally(() => {
+                        if (active && !hasAutoConfirmedRef.current) scheduleNextPoll();
+                    });
+                }, delayMs);
+            };
+            scheduleNextPoll();
 
+            // Phase 3: O(1) Direct SSE Arrival Match (zero full-map scan/sort on incoming payment!)
             const unsubShared = window.SolarisPayWayVerifier.subscribe((incomingEntry) => {
                 if (hasAutoConfirmedRef.current) return;
                 if (incomingEntry?.parsedAba?.isValid && !incomingEntry.claimedByOrderId) {
                     if (checkMatchRef.current(incomingEntry.parsedAba)) {
                         handleMatchRef.current(incomingEntry.parsedAba);
-                        return;
-                    }
-                }
-                const entries = Array.from(window.SolarisPayWayVerifier.inMemoryAbaPayments.values())
-                    .filter(e => !e.claimedByOrderId && e.parsedAba?.isValid)
-                    .sort((a, b) => (Number(b.date) || 0) - (Number(a.date) || 0));
-                for (const entry of entries) {
-                    if (checkMatchRef.current(entry.parsedAba)) {
-                        handleMatchRef.current(entry.parsedAba);
-                        return;
                     }
                 }
             });
 
             return () => {
-                clearInterval(pollInterval);
+                active = false;
+                if (pollTimer) clearTimeout(pollTimer);
                 unsubShared();
             };
         }, [hasOwnOpenShift, isKhqrTimerReady, isKhqrTimerExpired, isPaywayAutoVerifyEnabled, effectiveShop?.id, cfg?.paywayChatId]);
@@ -16998,28 +17184,20 @@
                     createdAt: nowIso
                 };
 
-                // 1. 0ms Local Ledger + Bidirectional Redemption Lock on Original Voided Receipt
-                window.SolarisLocalSalesStore.recordSale(saleObj);
-                if (linkedVoidCredit?.saleId) {
-                    const voidRedeemLocalPatch = {
-                        voidCreditRedeemed: true,
-                        voidCreditRedeemedAmount: voidCreditApplied,
-                        voidCreditRedeemedAt: nowIso,
-                        voidCreditRedeemedBy: userProfile.name || 'Cashier',
-                        linkedReplacementSaleId: saleRef.id,
-                        linkedReplacementReceiptNo: receiptNo
-                    };
-                    window.SolarisLocalSalesStore.updateSale(linkedVoidCredit.saleId, voidRedeemLocalPatch);
-                    setTodaySales(prev => {
-                        const updated = prev.map(s => s.id === linkedVoidCredit.saleId ? { ...s, ...voidRedeemLocalPatch } : s);
-                        return updated.some(s => s.id === saleObj.id) ? updated : [saleObj, ...updated];
-                    });
-                } else {
-                    setTodaySales(prev => prev.some(s => s.id === saleObj.id) ? prev : [saleObj, ...prev]);
-                }
+                // Phase 4 — Step 1: 0ms In-Memory Claim, Customer Display Push & Instant UI Paint
+                const voidRedeemLocalPatch = linkedVoidCredit?.saleId ? {
+                    voidCreditRedeemed: true,
+                    voidCreditRedeemedAmount: voidCreditApplied,
+                    voidCreditRedeemedAt: nowIso,
+                    voidCreditRedeemedBy: userProfile.name || 'Cashier',
+                    linkedReplacementSaleId: saleRef.id,
+                    linkedReplacementReceiptNo: receiptNo
+                } : null;
+
                 if (isAbaVerified && verifiedAba.trxId) {
                     window.SolarisPayWayVerifier.claimAbaPaymentForSale(verifiedAba.trxId, saleRef.id, receiptNo);
                 }
+
                 window.SolarisPayWayVerifier.broadcastCustomerDisplaySession(activeShop.id, {
                     status: 'PAID',
                     cashierId: userProfile.uid,
@@ -17039,22 +17217,27 @@
                     paidAt: Date.now()
                 });
 
-                // 2. Update Local Shift Totals immediately (Accurately splits Cash vs. Bank KHQR)
-                if (activeShift && isShiftOwnedByUser(activeShift, userProfile)) {
-                    const nextShift = {
+                const nextShiftForCache = (activeShift && isShiftOwnedByUser(activeShift, userProfile))
+                    ? {
                         ...activeShift,
                         totalSales: (Number(activeShift.totalSales) || 0) + finalGrandTotal,
                         totalCashSales: (Number(activeShift.totalCashSales) || 0) + splitCashAmount,
                         totalKHQRSales: (Number(activeShift.totalKHQRSales) || 0) + splitKhqrAmount,
                         transactionCount: (Number(activeShift.transactionCount) || 0) + 1
-                    };
-                    setActiveShift(nextShift);
-                    const shiftCacheKey = getUserScopedShiftCacheKey(activeShop.id, userProfile?.uid);
-                    if (shiftCacheKey) {
-                        try {
-                            localStorage.setItem(shiftCacheKey, JSON.stringify(nextShift));
-                        } catch (e) {}
                     }
+                    : null;
+
+                if (voidRedeemLocalPatch && linkedVoidCredit?.saleId) {
+                    setTodaySales(prev => {
+                        const updated = prev.map(s => s.id === linkedVoidCredit.saleId ? { ...s, ...voidRedeemLocalPatch } : s);
+                        return updated.some(s => s.id === saleObj.id) ? updated : [saleObj, ...updated];
+                    });
+                } else {
+                    setTodaySales(prev => prev.some(s => s.id === saleObj.id) ? prev : [saleObj, ...prev]);
+                }
+
+                if (nextShiftForCache) {
+                    setActiveShift(nextShiftForCache);
                 }
 
                 setShowPaymentModal(false);
@@ -17088,90 +17271,114 @@
                     });
                 }
 
-                // 3. Background Atomic Firestore Sync (Sale, Stock Deduction, Movement Log, Customer Loyalty, Shift Totals & Void Credit Lock)
-                const batch = db.batch();
-                batch.set(saleRef, {
-                    ...saleObj,
-                    timestamp: firebase.firestore.FieldValue.serverTimestamp()
-                }, { merge: true });
-
-                const saleStockAdjustments = [];
-                workingCart.forEach(item => {
-                    const soldQty = Math.max(1, parseInt(item.quantity, 10) || 1);
-                    if (item.productId && activeShop.id) {
-                        if (activeShop.manageStock !== false) {
-                            saleStockAdjustments.push({
-                                productId: item.productId,
-                                shopId: activeShop.id,
-                                qtyDelta: -soldQty
-                            });
-                            if (window.SolarisSmartProductEngine) {
-                                window.SolarisSmartProductEngine.applyLocalStockDelta(item.productId, activeShop.id, -soldQty);
+                // Phase 4 — Step 2: Defer localStorage Ledger, Batched Stock Deduction & Firestore Commit to Next Frame
+                const runBackgroundPersistence = () => {
+                    try {
+                        window.SolarisLocalSalesStore.recordSale(saleObj);
+                        if (voidRedeemLocalPatch && linkedVoidCredit?.saleId) {
+                            window.SolarisLocalSalesStore.updateSale(linkedVoidCredit.saleId, voidRedeemLocalPatch);
+                        }
+                        if (nextShiftForCache) {
+                            const shiftCacheKey = getUserScopedShiftCacheKey(activeShop.id, userProfile?.uid);
+                            if (shiftCacheKey) {
+                                try { localStorage.setItem(shiftCacheKey, JSON.stringify(nextShiftForCache)); } catch (e) {}
                             }
                         }
 
-                        const moveRef = db.collection('productMovement').doc();
-                        batch.set(moveRef, {
-                            productId: item.productId,
-                            productCode: item.code || '',
-                            productName: item.name || '',
-                            type: 'Sale',
-                            quantityChange: -soldQty,
-                            from: activeShop.name || 'Shop',
-                            to: selectedCustomerObj?.name || 'Walk-in',
-                            referenceNo: receiptNo,
-                            note: item.note || '',
-                            performedBy: userProfile.name || 'Cashier',
-                            performedByUid: userProfile.uid || '',
-                            shiftId: activeShift?.id || '',
+                        const batch = db.batch();
+                        batch.set(saleRef, {
+                            ...saleObj,
                             timestamp: firebase.firestore.FieldValue.serverTimestamp()
+                        }, { merge: true });
+
+                        const saleStockAdjustments = [];
+                        workingCart.forEach(item => {
+                            const soldQty = Math.max(1, parseInt(item.quantity, 10) || 1);
+                            if (item.productId && activeShop.id) {
+                                if (activeShop.manageStock !== false) {
+                                    saleStockAdjustments.push({
+                                        productId: item.productId,
+                                        shopId: activeShop.id,
+                                        qtyDelta: -soldQty
+                                    });
+                                }
+
+                                const moveRef = db.collection('productMovement').doc();
+                                batch.set(moveRef, {
+                                    productId: item.productId,
+                                    productCode: item.code || '',
+                                    productName: item.name || '',
+                                    type: 'Sale',
+                                    quantityChange: -soldQty,
+                                    from: activeShop.name || 'Shop',
+                                    to: selectedCustomerObj?.name || 'Walk-in',
+                                    referenceNo: receiptNo,
+                                    note: item.note || '',
+                                    performedBy: userProfile.name || 'Cashier',
+                                    performedByUid: userProfile.uid || '',
+                                    shiftId: activeShift?.id || '',
+                                    timestamp: firebase.firestore.FieldValue.serverTimestamp()
+                                });
+                            }
                         });
+
+                        if (saleStockAdjustments.length > 0) {
+                            window.SolarisSmartProductEngine?.applyLocalStockDeltasBatch?.(saleStockAdjustments, true);
+                        }
+
+                        if (selectedCustomerObj?.id) {
+                            const custRef = db.collection('customers').doc(selectedCustomerObj.id);
+                            batch.set(custRef, {
+                                points: updatedPointsBalance,
+                                totalSpent: firebase.firestore.FieldValue.increment(finalGrandTotal),
+                                visitCount: firebase.firestore.FieldValue.increment(1),
+                                lastVisit: firebase.firestore.FieldValue.serverTimestamp(),
+                                updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+                            }, { merge: true });
+                        }
+
+                        if (activeShift?.id) {
+                            const shiftRef = db.collection('shifts').doc(activeShift.id);
+                            const shiftPatch = {
+                                totalSales: firebase.firestore.FieldValue.increment(finalGrandTotal),
+                                transactionCount: firebase.firestore.FieldValue.increment(1)
+                            };
+                            if (splitCashAmount > 0) {
+                                shiftPatch.totalCashSales = firebase.firestore.FieldValue.increment(splitCashAmount);
+                            }
+                            if (splitKhqrAmount > 0) {
+                                shiftPatch.totalKHQRSales = firebase.firestore.FieldValue.increment(splitKhqrAmount);
+                            }
+                            batch.set(shiftRef, shiftPatch, { merge: true });
+                        }
+
+                        if (linkedVoidCredit?.saleId) {
+                            const origVoidRef = db.collection('sales').doc(linkedVoidCredit.saleId);
+                            batch.set(origVoidRef, {
+                                voidCreditRedeemed: true,
+                                voidCreditRedeemedAmount: voidCreditApplied,
+                                voidCreditRedeemedAt: firebase.firestore.FieldValue.serverTimestamp(),
+                                voidCreditRedeemedBy: userProfile.name || 'Cashier',
+                                linkedReplacementSaleId: saleRef.id,
+                                linkedReplacementReceiptNo: receiptNo
+                            }, { merge: true });
+                        }
+
+                        window.SolarisSyncEngine.trackWrite(`Sale ${receiptNo}`, () => batch.commit(), 3).catch(err => {
+                            console.warn('Sale cloud commit queued for retry:', err?.code || err?.message);
+                        });
+                        if (saleStockAdjustments.length > 0 && window.SolarisSmartProductEngine?.syncCloudStockDeltas) {
+                            window.SolarisSmartProductEngine.syncCloudStockDeltas(saleStockAdjustments, `Sale Stock ${receiptNo}`).catch(() => {});
+                        }
+                    } catch (bgErr) {
+                        console.error('Background sale persistence error:', bgErr);
                     }
-                });
+                };
 
-                if (selectedCustomerObj?.id) {
-                    const custRef = db.collection('customers').doc(selectedCustomerObj.id);
-                    batch.set(custRef, {
-                        points: updatedPointsBalance,
-                        totalSpent: firebase.firestore.FieldValue.increment(finalGrandTotal),
-                        visitCount: firebase.firestore.FieldValue.increment(1),
-                        lastVisit: firebase.firestore.FieldValue.serverTimestamp(),
-                        updatedAt: firebase.firestore.FieldValue.serverTimestamp()
-                    }, { merge: true });
-                }
-
-                if (activeShift?.id) {
-                    const shiftRef = db.collection('shifts').doc(activeShift.id);
-                    const shiftPatch = {
-                        totalSales: firebase.firestore.FieldValue.increment(finalGrandTotal),
-                        transactionCount: firebase.firestore.FieldValue.increment(1)
-                    };
-                    if (splitCashAmount > 0) {
-                        shiftPatch.totalCashSales = firebase.firestore.FieldValue.increment(splitCashAmount);
-                    }
-                    if (splitKhqrAmount > 0) {
-                        shiftPatch.totalKHQRSales = firebase.firestore.FieldValue.increment(splitKhqrAmount);
-                    }
-                    batch.set(shiftRef, shiftPatch, { merge: true });
-                }
-
-                if (linkedVoidCredit?.saleId) {
-                    const origVoidRef = db.collection('sales').doc(linkedVoidCredit.saleId);
-                    batch.set(origVoidRef, {
-                        voidCreditRedeemed: true,
-                        voidCreditRedeemedAmount: voidCreditApplied,
-                        voidCreditRedeemedAt: firebase.firestore.FieldValue.serverTimestamp(),
-                        voidCreditRedeemedBy: userProfile.name || 'Cashier',
-                        linkedReplacementSaleId: saleRef.id,
-                        linkedReplacementReceiptNo: receiptNo
-                    }, { merge: true });
-                }
-
-                window.SolarisSyncEngine.trackWrite(`Sale ${receiptNo}`, () => batch.commit(), 3).catch(err => {
-                    console.warn('Sale cloud commit queued for retry:', err?.code || err?.message);
-                });
-                if (saleStockAdjustments.length > 0 && window.SolarisSmartProductEngine?.syncCloudStockDeltas) {
-                    window.SolarisSmartProductEngine.syncCloudStockDeltas(saleStockAdjustments, `Sale Stock ${receiptNo}`).catch(() => {});
+                if (typeof requestAnimationFrame === 'function') {
+                    requestAnimationFrame(() => setTimeout(runBackgroundPersistence, 0));
+                } else {
+                    setTimeout(runBackgroundPersistence, 0);
                 }
             } catch (err) {
                 console.error('Process sale error:', err);
@@ -21548,9 +21755,10 @@
             window.SolarisRenderBridge?.setShiftAuthorization?.(owned, owned ? {
                 shopId: activeShop?.id || '',
                 shiftId: activeShift?.id || '',
-                cashierId: userProfile?.uid || ''
+                cashierId: userProfile?.uid || '',
+                chatId: activeShop?.khqrConfig?.paywayChatId || ''
             } : null);
-        }, [activeShift?.id, activeShift?.status, activeShift?.cashierId, activeShop?.id, userProfile?.uid]);
+        }, [activeShift?.id, activeShift?.status, activeShift?.cashierId, activeShop?.id, activeShop?.khqrConfig?.paywayChatId, userProfile?.uid]);
 
         // Disconnect PayWay SSE cleanly only when POSWorkspaceShell unmounts
         useEffect(() => () => {
