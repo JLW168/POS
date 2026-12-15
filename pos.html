@@ -4888,11 +4888,22 @@
                 this._authTokenWarmed = true;
                 await user.getIdToken().catch(() => {});
             }
+            const getServerWithTimeout = (timeoutMs = 15000) => {
+                let tid = null;
+                return Promise.race([
+                    query.get({ source: 'server' }),
+                    new Promise((_, reject) => {
+                        tid = setTimeout(() => reject(new Error('Firestore server fetch timeout')), timeoutMs);
+                    })
+                ]).finally(() => {
+                    if (tid !== null) clearTimeout(tid);
+                });
+            };
             const backoffDelays = [600, 1500, 3000];
             let lastErr = null;
             for (let attempt = 0; attempt <= retries; attempt++) {
                 try {
-                    return await query.get({ source: 'server' });
+                    return await getServerWithTimeout(15000);
                 } catch (err) {
                     lastErr = err;
                     const code = String(err?.code || '').toLowerCase();
@@ -5497,8 +5508,8 @@
                         };
                     }
 
-                    // Fixed 1,000 products per Firestore page for maximum sync speed (IndexedDB writes remain chunked)
-                    const PAGE_SIZE = 1000;
+                    // Optimal 500 products per Firestore page: faster parsing & prevents mobile/long-polling stalls
+                    const PAGE_SIZE = 500;
                     const docIdField = (firebase?.firestore?.FieldPath && typeof firebase.firestore.FieldPath.documentId === 'function')
                         ? firebase.firestore.FieldPath.documentId()
                         : '__name__';
