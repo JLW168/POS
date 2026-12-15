@@ -1,17 +1,25 @@
 /**
- * ABA PayWay Telegram Group Listener Bridge — Smart Firebase Bypass, Dynamic Endpoint & Deep History Edition (listener.mjs)
+ * ABA PayWay Telegram Group Listener Bridge — Phase 1 Ultra-Fast Push Edition (listener.mjs)
  *
- * NEW IN THIS VERSION:
- * 1. DYNAMIC RENDER ENDPOINT FROM FIRESTORE `payway_secrets/`:
- *    - Automatically resolves `renderListenerUrl` / `khqrConfigBackup.renderListenerUrl` directly from
- *      Firestore `payway_secrets/` on boot, on `/sync-config`, and every 10 minutes.
- *    - Updates the self-keep-alive ping target dynamically without redeploying.
- * 2. SMART FIREBASE DATABASE BYPASS (`bypassFirebaseDb` Default ON):
- *    - When `bypassFirebaseDb !== false` (Default ON), `listener.mjs` completely skips writing to
- *      Firestore `aba_payments` (0 Firebase Writes!) and serves 1,000+ daily transactions directly
- *      from its 2,000-item in-memory ring buffer via SSE (`/events`), `/recent`, and `/history`.
- *    - When `bypassFirebaseDb === false` (OFF), it saves all transactions to Firestore `aba_payments`.
- * 3. DEEP HISTORICAL BACKFILL (`/history?chatId=...&startMs=...&endMs=...&limit=1000`).
+ * PHASE 1 SPEED & LATENCY UPGRADES:
+ * 1. 0ms BROADCAST-FIRST SSE PIPELINE:
+ *    - Enables TCP_NODELAY (`setNoDelay(true)`) + `res.flushHeaders()` on `/events`, `/stream`, `/sse`
+ *      to eliminate Nagle buffering delays (saves 40ms–200ms per payment push).
+ *    - Broadcasts new live payments to matching SSE clients IMMEDIATELY before ring-buffer
+ *      maintenance or Firestore writes.
+ *    - Supports `?chatId=` scoped SSE subscriptions & lean initial snapshots (`?snapshotLimit=30`)
+ *      so terminals only receive their own branch's payments with minimal parse overhead.
+ * 2. O(1) IN-MEMORY RING BUFFER (NO 2,000-ITEM SORT PER MESSAGE):
+ *    - Prepends in-order live payments in O(1) time instead of running `Array.sort()` on 2,000 items.
+ *    - Uses binary insertion only for out-of-order historical backfill items.
+ * 3. EXACT CAMBODIA (UTC+7) TIMESTAMP ALIGNMENT:
+ *    - Fixes `parseAbaPaidAtToMs()` to anchor ABA PayWay wall-clock strings to Asia/Phnom_Penh (UTC+7)
+ *      instead of Render's UTC+0 server clock, eliminating 7-hour timestamp drift.
+ * 4. FAST FALLBACK SWEEP + INSTANT `?scan=1` MICRO-SWEEP + `?sinceMs=` DELTA FEED:
+ *    - Cuts missed-push fallback sweep interval from 3,500ms to 1,500ms (`limit: 5`).
+ *    - `/recent?scan=1` awaits a bounded micro-sweep (max 1,200ms) so manual/fallback checks return
+ *      fresh Telegram messages immediately.
+ *    - Supports `?sinceMs=` on `/recent` for tiny delta payloads.
  */
 import http from "node:http";
 import https from "node:https";
@@ -20,6 +28,9 @@ import { StringSession } from "telegram/sessions/index.js";
 import { NewMessage } from "telegram/events/index.js";
 import { initializeApp, applicationDefault, cert } from "firebase-admin/app";
 import { getFirestore } from "firebase-admin/firestore";
+
+// Fixed Cambodia Timezone Offset (Asia/Phnom_Penh = UTC+7, no DST)
+const CAMBODIA_UTC_OFFSET_MS = 7 * 60 * 60 * 1000;
 
 // 1. Initialize Firebase Admin SDK
 const serviceAccountEnv =
@@ -127,7 +138,6 @@ async function refreshConfiguredShopChatIds() {
         const data = doc.data() || {};
         const cfg = data.khqrConfig;
         if (cfg && cfg.paywayVerifyEnabled !== false && cfg.paywayChatId) {
-          // Default ON (true) when undefined
           const bypassDb = cfg.bypassFirebaseDb !== false;
           registerRawChatIds(cfg.paywayChatId, bypassDb);
         }
@@ -139,7 +149,6 @@ async function refreshConfiguredShopChatIds() {
         const sec = doc.data() || {};
         const backupCfg = sec.khqrConfigBackup || {};
 
-        // Dynamically resolve Render listener endpoint from `payway_secrets/` (`renderListenerUrl` / `khqrConfigBackup.renderListenerUrl`)
         const candidateUrl = normalizeEndpointUrl(
           sec.renderListenerUrl || backupCfg.renderListenerUrl || ""
         );
@@ -205,18 +214,25 @@ function getEffectiveAllowedChatIds() {
   return new Set(envAllowedChatIds);
 }
 
+const parseFilterChatSet = (explicitFilterChatId = "") => {
+  if (!explicitFilterChatId) return null;
+  const list = String(explicitFilterChatId)
+    .split(/[\s,|;]+/)
+    .map((id) => normalizeChatId(id))
+    .filter(Boolean);
+  return list.length > 0 ? new Set(list) : null;
+};
+
 const isChatAllowed = (chatIdStr, explicitFilterChatId = "") => {
   const stripped = normalizeChatId(chatIdStr);
   if (!stripped) return false;
 
   if (explicitFilterChatId) {
-    const explicitSet = new Set(
-      String(explicitFilterChatId)
-        .split(/[\s,|;]+/)
-        .map((id) => normalizeChatId(id))
-        .filter(Boolean)
-    );
-    if (explicitSet.size > 0 && !explicitSet.has(stripped)) {
+    const explicitSet =
+      explicitFilterChatId instanceof Set
+        ? explicitFilterChatId
+        : parseFilterChatSet(explicitFilterChatId);
+    if (explicitSet && explicitSet.size > 0 && !explicitSet.has(stripped)) {
       return false;
     }
   }
@@ -239,73 +255,143 @@ await refreshConfiguredShopChatIds();
 // Refresh config every 10 minutes (or immediately via /sync-config) to minimize Firestore reads
 setInterval(refreshConfiguredShopChatIds, 10 * 60 * 1000);
 
-// 3. In-Memory Ring Buffer (Up to 2,000 items for 1,000+ daily transactions) & SSE Clients
+// 3. O(1) In-Memory Ring Buffer (Up to 2,000 items) & Scoped SSE Clients
 const MAX_BUFFER_SIZE = 2000;
-const recentPaymentsBuffer = [];
+const recentPaymentsBuffer = []; // Always maintained in descending `receivedAt` order
 const recentPaymentsMap = new Map(); // trxId -> paymentObj
 const savedTrxMemory = new Set();
-const sseClients = new Set();
+const sseClients = new Set(); // Set<{ res, filterSet: Set<string> | null }>
+
+function insertDescendingIntoBuffer(item) {
+  const itemTs = Number(item.receivedAt) || 0;
+  // Fast O(1) path for live payments (99.9% of inserts are newest)
+  if (
+    recentPaymentsBuffer.length === 0 ||
+    itemTs >= (Number(recentPaymentsBuffer[0].receivedAt) || 0)
+  ) {
+    recentPaymentsBuffer.unshift(item);
+    return;
+  }
+  // Fast O(1) append for oldest historical backfill items
+  const lastTs =
+    Number(recentPaymentsBuffer[recentPaymentsBuffer.length - 1].receivedAt) || 0;
+  if (itemTs <= lastTs) {
+    recentPaymentsBuffer.push(item);
+    return;
+  }
+  // O(log n) binary search insertion for out-of-order items
+  let lo = 0;
+  let hi = recentPaymentsBuffer.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if ((Number(recentPaymentsBuffer[mid].receivedAt) || 0) < itemTs) {
+      hi = mid;
+    } else {
+      lo = mid + 1;
+    }
+  }
+  recentPaymentsBuffer.splice(lo, 0, item);
+}
 
 function upsertMemoryBuffer(docPayload) {
   if (!docPayload || !docPayload.trxId) return docPayload;
   const trxId = String(docPayload.trxId).trim();
-  const existing = recentPaymentsMap.get(trxId) || {};
-  const merged = {
-    ...existing,
-    ...docPayload,
-    claimedByOrderId: existing.claimedByOrderId || docPayload.claimedByOrderId || null,
-    claimedByInvoiceNo: existing.claimedByInvoiceNo || docPayload.claimedByInvoiceNo || null,
-  };
-  recentPaymentsMap.set(trxId, merged);
+  const existing = recentPaymentsMap.get(trxId);
 
-  const idx = recentPaymentsBuffer.findIndex((p) => String(p.trxId) === trxId);
-  if (idx !== -1) {
-    recentPaymentsBuffer[idx] = merged;
-  } else {
-    recentPaymentsBuffer.unshift(merged);
+  if (existing) {
+    const prevTs = Number(existing.receivedAt) || 0;
+    const merged = {
+      ...existing,
+      ...docPayload,
+      claimedByOrderId: existing.claimedByOrderId || docPayload.claimedByOrderId || null,
+      claimedByInvoiceNo: existing.claimedByInvoiceNo || docPayload.claimedByInvoiceNo || null,
+    };
+    recentPaymentsMap.set(trxId, merged);
+
+    const idx = recentPaymentsBuffer.findIndex((p) => String(p.trxId) === trxId);
+    if (idx !== -1) {
+      const nextTs = Number(merged.receivedAt) || 0;
+      if (nextTs === prevTs) {
+        recentPaymentsBuffer[idx] = merged;
+      } else {
+        recentPaymentsBuffer.splice(idx, 1);
+        insertDescendingIntoBuffer(merged);
+      }
+    } else {
+      insertDescendingIntoBuffer(merged);
+    }
+    return merged;
   }
 
-  recentPaymentsBuffer.sort((a, b) => (Number(b.receivedAt) || 0) - (Number(a.receivedAt) || 0));
+  const merged = {
+    ...docPayload,
+    claimedByOrderId: docPayload.claimedByOrderId || null,
+    claimedByInvoiceNo: docPayload.claimedByInvoiceNo || null,
+  };
+  recentPaymentsMap.set(trxId, merged);
+  insertDescendingIntoBuffer(merged);
+
   if (recentPaymentsBuffer.length > MAX_BUFFER_SIZE) {
     const removed = recentPaymentsBuffer.splice(MAX_BUFFER_SIZE);
-    removed.forEach((r) => recentPaymentsMap.delete(String(r.trxId)));
+    for (let i = 0; i < removed.length; i++) {
+      const oldTrx = String(removed[i]?.trxId || "").trim();
+      if (oldTrx) {
+        recentPaymentsMap.delete(oldTrx);
+        savedTrxMemory.delete(oldTrx);
+      }
+    }
   }
   return merged;
 }
 
 function broadcastToSseClients(paymentObj) {
+  if (!paymentObj || sseClients.size === 0) return;
+  const normChat = normalizeChatId(paymentObj.chatId || "");
   const payload = `data: ${JSON.stringify(paymentObj)}\n\n`;
-  for (const res of sseClients) {
+
+  for (const clientEntry of sseClients) {
+    // Respect optional per-terminal `?chatId=` filter so shops only get their own events
+    if (clientEntry.filterSet && normChat && !clientEntry.filterSet.has(normChat)) {
+      continue;
+    }
     try {
-      res.write(payload);
+      clientEntry.res.write(payload);
     } catch (e) {
-      sseClients.delete(res);
+      sseClients.delete(clientEntry);
     }
   }
 }
 
+// 15s SSE heartbeat keeps Render proxy & mobile NAT tunnels warm without buffering
 setInterval(() => {
-  for (const res of sseClients) {
+  if (sseClients.size === 0) return;
+  const beat = `: heartbeat ${Date.now()}\n\n`;
+  for (const clientEntry of sseClients) {
     try {
-      res.write(`: heartbeat ${Date.now()}\n\n`);
+      clientEntry.res.write(beat);
     } catch (e) {
-      sseClients.delete(res);
+      sseClients.delete(clientEntry);
     }
   }
-}, 20000);
+}, 15000);
 
-// 4. Minute-Granularity Timestamp Alignment Helper
+// 4. Cambodia (UTC+7) Minute-Granularity Timestamp Alignment Helper
+function fromCambodiaWallClockToUtcMs(year, monthIndex, day, hours, mins, secs = 0) {
+  return Date.UTC(year, monthIndex, day, hours, mins, secs, 0) - CAMBODIA_UTC_OFFSET_MS;
+}
+
 function parseAbaPaidAtToMs(paidAtStr, referenceMs = Date.now()) {
   if (!paidAtStr || typeof paidAtStr !== "string") return referenceMs;
   const clean = paidAtStr.trim();
-  const refDate = new Date(referenceMs);
-  const refYear = refDate.getFullYear();
+  const refCambodia = new Date(referenceMs + CAMBODIA_UTC_OFFSET_MS);
+  const refYear = refCambodia.getUTCFullYear();
+  const months = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
 
+  // Format A: "Dec 15, 04:06 PM" or "Dec 15, 2026 04:06:12 PM" (Cambodia UTC+7)
   const match = clean.match(
     /^([A-Za-z]{3,9})\s+(\d{1,2})(?:,\s*(\d{4}))?,?\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?$/i
   );
   if (match) {
-    const months = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
     const mIdx = months.indexOf(match[1].slice(0, 3).toLowerCase());
     if (mIdx !== -1) {
       const day = parseInt(match[2], 10);
@@ -319,20 +405,51 @@ function parseAbaPaidAtToMs(paidAtStr, referenceMs = Date.now()) {
       if (ampm === "PM" && hours < 12) hours += 12;
       if (ampm === "AM" && hours === 12) hours = 0;
 
-      const constructed = new Date(year, mIdx, day, hours, mins, secs, 0);
-      if (!isNaN(constructed.getTime())) {
-        if (!match[3] && constructed.getTime() - referenceMs > 60 * 24 * 60 * 60 * 1000) {
-          constructed.setFullYear(year - 1);
+      let utcMs = fromCambodiaWallClockToUtcMs(year, mIdx, day, hours, mins, secs);
+      if (isFinite(utcMs)) {
+        if (!match[3] && utcMs - referenceMs > 60 * 24 * 60 * 60 * 1000) {
+          utcMs = fromCambodiaWallClockToUtcMs(year - 1, mIdx, day, hours, mins, secs);
         }
         if (!hasSecs) {
-          const diffMs = referenceMs - constructed.getTime();
+          const diffMs = referenceMs - utcMs;
           if (diffMs >= 0 && diffMs < 60000) return referenceMs;
-          return constructed.getTime() + 59000;
+          return utcMs + 59000;
         }
-        return constructed.getTime();
+        return utcMs;
       }
     }
   }
+
+  // Format B: Time-only "04:06 PM" or "16:06:12" (anchored to Cambodia UTC+7 day)
+  const timeOnly = clean.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)?$/i);
+  if (timeOnly) {
+    let hours = parseInt(timeOnly[1], 10);
+    const mins = parseInt(timeOnly[2], 10);
+    const hasSecs = !!timeOnly[3];
+    const secs = hasSecs ? parseInt(timeOnly[3], 10) : 0;
+    const ampm = (timeOnly[4] || "").toUpperCase();
+    if (ampm === "PM" && hours < 12) hours += 12;
+    if (ampm === "AM" && hours === 12) hours = 0;
+
+    let utcMs = fromCambodiaWallClockToUtcMs(
+      refCambodia.getUTCFullYear(),
+      refCambodia.getUTCMonth(),
+      refCambodia.getUTCDate(),
+      hours,
+      mins,
+      secs
+    );
+    if (utcMs - referenceMs > 6 * 60 * 60 * 1000) {
+      utcMs -= 24 * 60 * 60 * 1000;
+    }
+    if (!hasSecs) {
+      const diffMs = referenceMs - utcMs;
+      if (diffMs >= 0 && diffMs < 60000) return referenceMs;
+      return utcMs + 59000;
+    }
+    return utcMs;
+  }
+
   return referenceMs;
 }
 
@@ -428,7 +545,7 @@ if (!apiId || !apiHash || !sessionStr) {
   process.exit(1);
 }
 
-// 6. Smart Payment Processor (Respects `bypassFirebaseDb`: ON = 0 Firebase Writes, OFF = Save to Firestore)
+// 6. 0ms Broadcast-First Smart Payment Processor
 async function saveParsedPaymentToFirestore(
   parsed,
   chatIdStr,
@@ -443,31 +560,37 @@ async function saveParsedPaymentToFirestore(
   }
 
   const trxId = String(parsed.trxId).trim();
+
+  // O(1) Duplicate Fast-Path: avoids double-work when both NewMessage & Raw MTProto fire
+  if (savedTrxMemory.has(trxId)) {
+    return recentPaymentsMap.get(trxId) || null;
+  }
+  savedTrxMemory.add(trxId);
+
   const effectiveReceivedAt =
     Number(messageTimestampMs) > 0 ? Number(messageTimestampMs) : Date.now();
 
+  const existing = recentPaymentsMap.get(trxId);
   const docPayload = {
     ...parsed,
     chatId: cleanChatId,
     receivedAt: effectiveReceivedAt,
+    claimedByOrderId: existing?.claimedByOrderId || null,
+    claimedByInvoiceNo: existing?.claimedByInvoiceNo || null,
   };
+
+  // CRITICAL 0ms PATH: Push to connected POS terminals via SSE IMMEDIATELY before buffer/DB work!
+  if (broadcastLive) {
+    broadcastToSseClients(docPayload);
+  }
 
   const mergedInMemory = upsertMemoryBuffer(docPayload);
 
-  if (savedTrxMemory.has(trxId)) {
-    return mergedInMemory;
-  }
-  savedTrxMemory.add(trxId);
-
-  if (broadcastLive) {
-    broadcastToSseClients(mergedInMemory);
-  }
-
-  // SMART BYPASS CHECK: When Bypass Firebase DB is ON (default), do NOT write to Firestore!
+  // SMART BYPASS CHECK: When Bypass Firebase DB is ON (default), skip Firestore completely (0 Writes)
   if (shouldBypassFirestoreForChat(cleanChatId)) {
     if (broadcastLive) {
       console.log(
-        `⚡ [ABA DIRECT RENDER->SSE (0 Firebase Writes)] Chat: ${cleanChatId} | Trx: ${trxId} | ${parsed.currency} ${parsed.amount} | ${parsed.payerName} | APV: ${parsed.apv}`
+        `⚡ [ABA 0ms PUSH -> SSE (0 Firebase Writes)] Chat: ${cleanChatId} | Trx: ${trxId} | ${parsed.currency} ${parsed.amount} | ${parsed.payerName} | APV: ${parsed.apv}`
       );
     }
     return mergedInMemory;
@@ -477,27 +600,30 @@ async function saveParsedPaymentToFirestore(
     return mergedInMemory;
   }
 
+  // Non-blocking background Firestore persistence when Bypass DB is OFF
   const writeStartMs = performance.now();
-  try {
-    await db.collection("aba_payments").doc(trxId).set(docPayload, { merge: true });
-    const elapsedMs = Math.round(performance.now() - writeStartMs);
-    if (broadcastLive) {
-      console.log(
-        `⚡ [ABA VERIFIED -> CLOUD+SSE in ${elapsedMs}ms] Chat: ${cleanChatId} | Trx: ${trxId} | ${parsed.currency} ${parsed.amount} | ${parsed.payerName} (${parsed.maskedAccount}) | APV: ${parsed.apv}`
-      );
-    }
-    return mergedInMemory;
-  } catch (e) {
-    const errMsg = String(e?.message || e || "");
-    if (e?.code === 8 || /RESOURCE_EXHAUSTED|Quota exceeded/i.test(errMsg)) {
-      firestoreQuotaExhaustedUntil = Date.now() + 10 * 60 * 1000;
-      console.warn(
-        "⚠️ Firestore Daily Quota Exhausted — Serving payments directly via Render SSE (/events) & HTTP (/recent, /history)!"
-      );
-      return mergedInMemory;
-    }
-    return mergedInMemory;
-  }
+  db.collection("aba_payments")
+    .doc(trxId)
+    .set(docPayload, { merge: true })
+    .then(() => {
+      if (broadcastLive) {
+        const elapsedMs = Math.round(performance.now() - writeStartMs);
+        console.log(
+          `⚡ [ABA VERIFIED -> SSE+CLOUD (${elapsedMs}ms)] Chat: ${cleanChatId} | Trx: ${trxId} | ${parsed.currency} ${parsed.amount} | ${parsed.payerName} (${parsed.maskedAccount}) | APV: ${parsed.apv}`
+        );
+      }
+    })
+    .catch((e) => {
+      const errMsg = String(e?.message || e || "");
+      if (e?.code === 8 || /RESOURCE_EXHAUSTED|Quota exceeded/i.test(errMsg)) {
+        firestoreQuotaExhaustedUntil = Date.now() + 10 * 60 * 1000;
+        console.warn(
+          "⚠️ Firestore Daily Quota Exhausted — Serving payments directly via Render SSE (/events) & HTTP (/recent, /history)!"
+        );
+      }
+    });
+
+  return mergedInMemory;
 }
 
 // 7. Native TCP Transport in Node.js
@@ -512,7 +638,7 @@ client.setLogLevel("error");
 
 await client.connect();
 console.log("==================================================================");
-console.log("⚡ Connected to Telegram MTProto (Smart Bypass + Deep History)!");
+console.log("⚡ Connected to Telegram MTProto (Phase 1: 0ms SSE Push + UTC+7)!");
 console.log("   Allowed Shop Chat IDs:", Array.from(getEffectiveAllowedChatIds()));
 console.log("   Render Endpoint (payway_secrets):", getEffectiveRenderListenerUrl());
 console.log("==================================================================");
@@ -522,18 +648,15 @@ let cachedTargetDialogs = [];
 const resolvedPeerByNormId = new Map();
 let lastDialogRefreshMs = 0;
 let isSweeping = false;
+let activeSweepPromise = null;
 
 async function resolveWhitelistedPeers(forceRefresh = false, targetChatIdFilter = "") {
   const now = Date.now();
   if (!forceRefresh && cachedTargetDialogs.length > 0 && now - lastDialogRefreshMs < 300000) {
     if (!targetChatIdFilter) return cachedTargetDialogs;
-    const filterNorms = new Set(
-      String(targetChatIdFilter)
-        .split(/[\s,|;]+/)
-        .map((s) => normalizeChatId(s))
-        .filter(Boolean)
-    );
-    const filtered = cachedTargetDialogs.filter((d) => filterNorms.has(normalizeChatId(d.chatId)));
+    const filterNorms = parseFilterChatSet(targetChatIdFilter);
+    if (!filterNorms) return cachedTargetDialogs;
+    const filtered = cachedTargetDialogs.filter((d) => filterNorms.has(d.normId));
     if (filtered.length > 0) return filtered;
   }
 
@@ -575,12 +698,8 @@ async function resolveWhitelistedPeers(forceRefresh = false, targetChatIdFilter 
   }
 
   if (!targetChatIdFilter) return cachedTargetDialogs;
-  const filterNorms = new Set(
-    String(targetChatIdFilter)
-      .split(/[\s,|;]+/)
-      .map((s) => normalizeChatId(s))
-      .filter(Boolean)
-  );
+  const filterNorms = parseFilterChatSet(targetChatIdFilter);
+  if (!filterNorms) return cachedTargetDialogs;
   return cachedTargetDialogs.filter((d) => filterNorms.has(d.normId));
 }
 
@@ -685,6 +804,7 @@ http
     const urlObj = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
     const pathname = urlObj.pathname;
     const shouldScan = urlObj.searchParams.get("scan") === "1";
+    const filterChatParam = String(urlObj.searchParams.get("chatId") || "").trim();
 
     // Endpoint 0: Instant Config & Whitelist Reload (`/sync-config`)
     if (pathname === "/sync-config") {
@@ -707,13 +827,12 @@ http
     // Endpoint A: Deep Historical Backfill (`/history?chatId=...&startMs=...&endMs=...&limit=800`)
     if (pathname === "/history") {
       try {
-        const chatId = String(urlObj.searchParams.get("chatId") || "").trim();
         const startMs = Number(urlObj.searchParams.get("startMs")) || 0;
         const endMs = Number(urlObj.searchParams.get("endMs")) || Date.now();
         const limit = Number(urlObj.searchParams.get("limit")) || 800;
 
         const historicalPayments = await fetchHistoricalGroupMessages({
-          chatId,
+          chatId: filterChatParam,
           startMs,
           endMs,
           maxMessagesPerChat: limit,
@@ -724,7 +843,7 @@ http
           JSON.stringify({
             ok: true,
             count: historicalPayments.length,
-            chatId,
+            chatId: filterChatParam,
             startMs,
             endMs,
             payments: historicalPayments,
@@ -737,39 +856,50 @@ http
       return;
     }
 
-    if (shouldScan) {
-      syncRecentGroupHistory(false).catch(() => {});
-    }
-
-    const filterChatParam = String(urlObj.searchParams.get("chatId") || "").trim();
-    const startMsParam = Number(urlObj.searchParams.get("startMs")) || 0;
-    const endMsParam = Number(urlObj.searchParams.get("endMs")) || 0;
-
-    const allowedPayments = recentPaymentsBuffer.filter((p) => {
-      if (!isChatAllowed(p.chatId, filterChatParam)) return false;
-      const rec = Number(p.receivedAt) || 0;
-      if (startMsParam > 0 && rec < startMsParam) return false;
-      if (endMsParam > 0 && rec > endMsParam) return false;
-      return true;
-    });
-
-    // Endpoint B: Server-Sent Events (`/events`, `/stream`, `/sse`)
+    // Endpoint B: Ultra-Fast Zero-Delay Server-Sent Events (`/events`, `/stream`, `/sse`)
     if (pathname === "/events" || pathname === "/stream" || pathname === "/sse") {
+      // Disable Nagle's algorithm & enable TCP keepalive for 0ms packet flushing
+      try {
+        req.socket?.setNoDelay?.(true);
+        req.socket?.setKeepAlive?.(true, 15000);
+      } catch (e) {}
+
+      const filterSet = parseFilterChatSet(filterChatParam);
+      const snapshotLimit = Math.min(
+        120,
+        Math.max(0, Number(urlObj.searchParams.get("snapshotLimit")) || 30)
+      );
+
+      const initialPayments = [];
+      if (snapshotLimit > 0) {
+        for (let i = 0; i < recentPaymentsBuffer.length && initialPayments.length < snapshotLimit; i++) {
+          const p = recentPaymentsBuffer[i];
+          if (isChatAllowed(p.chatId, filterSet)) {
+            initialPayments.push(p);
+          }
+        }
+      }
+
       res.writeHead(200, {
         "Content-Type": "text/event-stream",
         "Cache-Control": "no-cache, no-transform",
         Connection: "keep-alive",
         "X-Accel-Buffering": "no",
       });
+      if (typeof res.flushHeaders === "function") {
+        res.flushHeaders();
+      }
       res.write(
-        `data: ${JSON.stringify({
+        `retry: 1000\ndata: ${JSON.stringify({
           type: "CONNECTED",
           ts: Date.now(),
-          payments: allowedPayments.slice(0, 120),
+          payments: initialPayments,
         })}\n\n`
       );
-      sseClients.add(res);
-      req.on("close", () => sseClients.delete(res));
+
+      const clientEntry = { res, filterSet };
+      sseClients.add(clientEntry);
+      req.on("close", () => sseClients.delete(clientEntry));
       return;
     }
 
@@ -818,27 +948,55 @@ http
       return;
     }
 
+    // Fast bounded micro-sweep on `?scan=1` so "Check Now" & fallback polls get fresh Telegram data immediately
+    if (shouldScan) {
+      await Promise.race([
+        syncRecentGroupHistory(false, filterChatParam).catch(() => {}),
+        new Promise((r) => setTimeout(r, 1200)),
+      ]);
+    }
+
     // Endpoint E: JSON Payment Feed (`/recent`, `/payments`, or root `/?scan=1`)
-    const limitParam = Math.min(2000, Math.max(50, Number(urlObj.searchParams.get("limit")) || 300));
+    const filterSet = parseFilterChatSet(filterChatParam);
+    const startMsParam = Number(urlObj.searchParams.get("startMs")) || 0;
+    const sinceMsParam = Number(urlObj.searchParams.get("sinceMs")) || 0;
+    const effectiveMinMs = Math.max(startMsParam, sinceMsParam);
+    const endMsParam = Number(urlObj.searchParams.get("endMs")) || 0;
+    const rawLimit = Number(urlObj.searchParams.get("limit"));
+    const limitParam = Math.min(2000, Math.max(1, isNaN(rawLimit) || rawLimit <= 0 ? 300 : rawLimit));
+
+    const matchedPayments = [];
+    for (let i = 0; i < recentPaymentsBuffer.length; i++) {
+      const p = recentPaymentsBuffer[i];
+      const rec = Number(p.receivedAt) || 0;
+      // Early exit: buffer is sorted descending by receivedAt
+      if (effectiveMinMs > 0 && rec > 0 && rec < effectiveMinMs) break;
+      if (endMsParam > 0 && rec > endMsParam) continue;
+      if (!isChatAllowed(p.chatId, filterSet)) continue;
+      matchedPayments.push(p);
+      if (matchedPayments.length >= limitParam) break;
+    }
+
     res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
     res.end(
       JSON.stringify({
         ok: true,
         status: "ok",
-        service: "solaris-aba-listener-v6-bypass",
+        service: "solaris-aba-listener-v7-fastpush",
+        ts: Date.now(),
         uptimeSeconds: Math.round(process.uptime()),
         renderListenerUrl: getEffectiveRenderListenerUrl(),
         renderListenerSource: dynamicRenderUrlSource,
         allowedChatIds: Array.from(getEffectiveAllowedChatIds()),
         bypassFirebaseDbMap: Object.fromEntries(bypassDbByChatIdMap),
-        cachedPayments: allowedPayments.length,
+        cachedPayments: matchedPayments.length,
         firestoreQuotaPaused: Date.now() < firestoreQuotaExhaustedUntil,
-        payments: allowedPayments.slice(0, limitParam),
+        payments: matchedPayments,
       })
     );
   })
   .listen(port, () => {
-    console.log(`🌐 Listener HTTP, History & SSE server active on port ${port}`);
+    console.log(`🌐 Listener HTTP, History & 0ms SSE server active on port ${port}`);
   });
 
 // Dynamic Self-Keep-Alive Ping every 4 minutes using endpoint from Firestore `payway_secrets/`
@@ -904,49 +1062,55 @@ client.addEventHandler(async (update) => {
   } catch (err) {}
 });
 
-// 12. INITIAL BOOT & LIVE TARGET-GROUP SWEEP
-async function syncRecentGroupHistory(isInitialBoot = false) {
-  if (isSweeping) return;
+// 12. INITIAL BOOT & FAST LIVE TARGET-GROUP SWEEP (1.5s fallback cadence)
+async function syncRecentGroupHistory(isInitialBoot = false, targetChatIdFilter = "") {
+  if (isSweeping && activeSweepPromise) return activeSweepPromise;
   if (getEffectiveAllowedChatIds().size === 0) return;
+
   isSweeping = true;
-  try {
-    const peers = await resolveWhitelistedPeers(isInitialBoot);
-    await Promise.all(
-      peers.map(async (d) => {
-        try {
-          if (!isChatAllowed(d.chatId)) return;
-          const messages = await client.getMessages(d.entity, {
-            limit: isInitialBoot ? 120 : 8,
-          });
-          for (const msg of messages) {
-            const text = msg?.message || msg?.text || "";
-            if (!text) continue;
-            const msgServerMs = msg.date ? Number(msg.date) * 1000 : Date.now();
-            const effectiveMs =
-              !isInitialBoot && Math.abs(Date.now() - msgServerMs) < 90000
-                ? Date.now()
-                : msgServerMs;
-            const parsed = parseABAPayWay(text, effectiveMs);
-            if (parsed) {
-              await saveParsedPaymentToFirestore(
-                parsed,
-                d.chatId,
-                effectiveMs,
-                !isInitialBoot
-              );
+  activeSweepPromise = (async () => {
+    try {
+      const peers = await resolveWhitelistedPeers(isInitialBoot, targetChatIdFilter);
+      await Promise.all(
+        peers.map(async (d) => {
+          try {
+            if (!isChatAllowed(d.chatId, targetChatIdFilter)) return;
+            const messages = await client.getMessages(d.entity, {
+              limit: isInitialBoot ? 120 : 5,
+            });
+            for (const msg of messages) {
+              const text = msg?.message || msg?.text || "";
+              if (!text) continue;
+              const msgServerMs = msg.date ? Number(msg.date) * 1000 : Date.now();
+              const effectiveMs =
+                !isInitialBoot && Math.abs(Date.now() - msgServerMs) < 90000
+                  ? Date.now()
+                  : msgServerMs;
+              const parsed = parseABAPayWay(text, effectiveMs);
+              if (parsed) {
+                await saveParsedPaymentToFirestore(
+                  parsed,
+                  d.chatId,
+                  effectiveMs,
+                  !isInitialBoot
+                );
+              }
             }
-          }
-        } catch (innerErr) {}
-      })
-    );
-  } catch (err) {
-    if (!/RPCError|INTERNAL|FLOOD/i.test(err.message || "")) {
-      console.warn("History sweep warning:", err.message || err);
+          } catch (innerErr) {}
+        })
+      );
+    } catch (err) {
+      if (!/RPCError|INTERNAL|FLOOD/i.test(err.message || "")) {
+        console.warn("History sweep warning:", err.message || err);
+      }
+    } finally {
+      isSweeping = false;
+      activeSweepPromise = null;
     }
-  } finally {
-    isSweeping = false;
-  }
+  })();
+
+  return activeSweepPromise;
 }
 
 await syncRecentGroupHistory(true);
-setInterval(() => syncRecentGroupHistory(false), 3500);
+setInterval(() => syncRecentGroupHistory(false), 1500);
