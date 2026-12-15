@@ -180,6 +180,90 @@
             }
         };
         window.SolarisFontScaleManager.init();
+
+        // 0ms Virtual Keyboard & Visual Viewport Engine (Sunmi D3 Pro / Android Kiosk Overlay-Safe)
+        window.SolarisKeyboardViewport = {
+            KB_OPEN_THRESHOLD_PX: 110,
+            kbInset: 0,
+            visibleHeight: 0,
+            isOpen: false,
+            _rafId: null,
+            _initialized: false,
+            _listeners: new Set(),
+
+            getState() {
+                return {
+                    kbInset: this.kbInset,
+                    visibleHeight: this.visibleHeight,
+                    isOpen: this.isOpen
+                };
+            },
+
+            subscribe(fn) {
+                if (typeof fn !== 'function') return () => {};
+                this._listeners.add(fn);
+                try { fn(this.getState()); } catch (e) {}
+                return () => this._listeners.delete(fn);
+            },
+
+            notify() {
+                const st = this.getState();
+                this._listeners.forEach(fn => { try { fn(st); } catch (e) {} });
+            },
+
+            update() {
+                try {
+                    const vv = window.visualViewport;
+                    const layoutH = window.innerHeight || document.documentElement.clientHeight || 0;
+                    const rawVisibleH = vv ? vv.height : layoutH;
+                    const offsetTop = vv ? (vv.offsetTop || 0) : 0;
+                    const rawInset = vv ? Math.max(0, Math.round(layoutH - rawVisibleH - offsetTop)) : 0;
+                    const nextOpen = rawInset >= this.KB_OPEN_THRESHOLD_PX;
+                    const nextInset = nextOpen ? rawInset : 0;
+                    const nextVisibleH = Math.max(240, Math.round(rawVisibleH || layoutH));
+
+                    if (
+                        nextOpen === this.isOpen &&
+                        nextInset === this.kbInset &&
+                        nextVisibleH === this.visibleHeight
+                    ) {
+                        return;
+                    }
+
+                    this.isOpen = nextOpen;
+                    this.kbInset = nextInset;
+                    this.visibleHeight = nextVisibleH;
+
+                    const root = document.documentElement;
+                    root.style.setProperty('--kb-inset', `${nextInset}px`);
+                    root.style.setProperty('--visible-vh', `${nextVisibleH}px`);
+                    root.setAttribute('data-kb-open', nextOpen ? 'true' : 'false');
+                    this.notify();
+                } catch (e) {}
+            },
+
+            scheduleUpdate() {
+                if (this._rafId !== null) return;
+                this._rafId = requestAnimationFrame(() => {
+                    this._rafId = null;
+                    this.update();
+                });
+            },
+
+            init() {
+                if (this._initialized) return;
+                this._initialized = true;
+                this.update();
+                const onViewportChange = () => this.scheduleUpdate();
+                window.addEventListener('resize', onViewportChange, { passive: true });
+                window.addEventListener('orientationchange', onViewportChange, { passive: true });
+                if (window.visualViewport) {
+                    window.visualViewport.addEventListener('resize', onViewportChange, { passive: true });
+                    window.visualViewport.addEventListener('scroll', onViewportChange, { passive: true });
+                }
+            }
+        };
+        window.SolarisKeyboardViewport.init();
     </script>
     <!-- Preconnect to Critical CDNs for Faster Mobile Cold-Start -->
     <link rel="preconnect" href="https://cdnjs.cloudflare.com" crossorigin>
@@ -427,12 +511,18 @@
         window.SolarisVoiceAnnouncer = {
             STORAGE_KEY: 'solaris_pos_voice_announcer_v1',
             VALID_LANGS: ['km', 'en', 'both'],
+            MIN_RATE: 0.6,
+            MAX_RATE: 1.8,
+            RATE_STEP: 0.1,
+            DEFAULT_RATE: 1.0,
             SILENT_WAV_DATA_URI: 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA',
             enabled: true,
             lang: 'km',
-            rate: 0.94,
+            rate: 1.0,
             pitch: 1.06,
             volume: 1.0,
+            updatedAt: 0,
+            profileSyncStatus: 'local', // 'local' | 'syncing' | 'synced'
             isSpeaking: false,
             voicesLoaded: false,
             hasKhmerVoice: false,
@@ -441,6 +531,8 @@
             lastError: '',
             _voices: [],
             _listeners: new Set(),
+            _profileSyncHandler: null,
+            _profileSyncTimer: null,
             _lastAnnouncedKey: '',
             _lastAnnouncedAt: 0,
             _speakTimer: null,
@@ -467,10 +559,23 @@
                     typeof window.SpeechSynthesisUtterance !== 'undefined';
             },
 
+            clampRate(val) {
+                const n = Number(val);
+                if (!isFinite(n)) return this.DEFAULT_RATE;
+                const rounded = Math.round(n * 10) / 10;
+                return Math.max(this.MIN_RATE, Math.min(this.MAX_RATE, rounded));
+            },
+
             getState() {
                 return {
                     enabled: this.enabled,
                     lang: this.lang,
+                    rate: this.rate,
+                    minRate: this.MIN_RATE,
+                    maxRate: this.MAX_RATE,
+                    rateStep: this.RATE_STEP,
+                    updatedAt: this.updatedAt,
+                    profileSyncStatus: this.profileSyncStatus,
                     supported: this.isSupported(),
                     isSpeaking: this.isSpeaking,
                     voicesLoaded: this.voicesLoaded,
@@ -493,13 +598,95 @@
                 this._listeners.forEach(fn => { try { fn(st); } catch (e) {} });
             },
 
-            savePreferences() {
+            setProfileSyncHandler(fn) {
+                this._profileSyncHandler = typeof fn === 'function' ? fn : null;
+                if (!this._profileSyncHandler && this._profileSyncTimer) {
+                    clearTimeout(this._profileSyncTimer);
+                    this._profileSyncTimer = null;
+                }
+            },
+
+            scheduleProfileSync() {
+                if (typeof this._profileSyncHandler !== 'function') return;
+                if (this._profileSyncTimer) clearTimeout(this._profileSyncTimer);
+                this.profileSyncStatus = 'syncing';
+                this.notify();
+                const payload = {
+                    enabled: this.enabled,
+                    lang: this.lang,
+                    rate: this.rate,
+                    updatedAt: this.updatedAt || Date.now()
+                };
+                this._profileSyncTimer = setTimeout(() => {
+                    this._profileSyncTimer = null;
+                    const handler = this._profileSyncHandler;
+                    if (typeof handler !== 'function') return;
+                    Promise.resolve(handler(payload))
+                        .then((ok) => {
+                            this.profileSyncStatus = ok === false ? 'local' : 'synced';
+                            this.notify();
+                        })
+                        .catch(() => {
+                            this.profileSyncStatus = 'local';
+                            this.notify();
+                        });
+                }, 450);
+            },
+
+            applyFromUserProfile(settings) {
+                if (!settings || typeof settings !== 'object') return false;
+                const remoteTs = Number(settings.updatedAt) || 0;
+                // Only adopt profile settings when newer than local edits (or when local has not been edited yet)
+                if (this.updatedAt > 0 && remoteTs > 0 && remoteTs <= this.updatedAt) {
+                    if (this.profileSyncStatus !== 'synced' && remoteTs === this.updatedAt) {
+                        this.profileSyncStatus = 'synced';
+                        this.notify();
+                    }
+                    return false;
+                }
+                let changed = false;
+                if (typeof settings.enabled === 'boolean' && settings.enabled !== this.enabled) {
+                    this.enabled = settings.enabled;
+                    if (!this.enabled) this.stop();
+                    changed = true;
+                }
+                if (this.VALID_LANGS.includes(settings.lang) && settings.lang !== this.lang) {
+                    this.lang = settings.lang;
+                    changed = true;
+                }
+                if (settings.rate !== undefined && settings.rate !== null) {
+                    const clamped = this.clampRate(settings.rate);
+                    if (clamped !== this.rate) {
+                        this.rate = clamped;
+                        changed = true;
+                    }
+                }
+                if (remoteTs > this.updatedAt) {
+                    this.updatedAt = remoteTs;
+                }
+                this.profileSyncStatus = 'synced';
+                if (changed || remoteTs > 0) {
+                    this.savePreferences(false);
+                }
+                this.notify();
+                return changed;
+            },
+
+            savePreferences(syncCloud = true) {
+                if (syncCloud) {
+                    this.updatedAt = Date.now();
+                }
                 try {
                     localStorage.setItem(this.STORAGE_KEY, JSON.stringify({
                         enabled: this.enabled,
-                        lang: this.lang
+                        lang: this.lang,
+                        rate: this.rate,
+                        updatedAt: this.updatedAt
                     }));
                 } catch (e) {}
+                if (syncCloud) {
+                    this.scheduleProfileSync();
+                }
             },
 
             loadPreferences() {
@@ -508,13 +695,19 @@
                     if (raw && typeof raw === 'object') {
                         if (typeof raw.enabled === 'boolean') this.enabled = raw.enabled;
                         if (this.VALID_LANGS.includes(raw.lang)) this.lang = raw.lang;
+                        if (raw.rate !== undefined && raw.rate !== null) {
+                            this.rate = this.clampRate(raw.rate);
+                        }
+                        if (Number(raw.updatedAt) > 0) {
+                            this.updatedAt = Number(raw.updatedAt);
+                        }
                     }
                 } catch (e) {}
             },
 
             setEnabled(flag) {
                 this.enabled = Boolean(flag);
-                this.savePreferences();
+                this.savePreferences(true);
                 if (!this.enabled) this.stop();
                 this.notify();
             },
@@ -527,8 +720,28 @@
             setLanguage(nextLang) {
                 const normalized = this.VALID_LANGS.includes(nextLang) ? nextLang : 'km';
                 this.lang = normalized;
-                this.savePreferences();
+                this.savePreferences(true);
                 this.notify();
+            },
+
+            setRate(nextRate) {
+                const clamped = this.clampRate(nextRate);
+                if (clamped === this.rate) return;
+                this.rate = clamped;
+                this.savePreferences(true);
+                this.notify();
+            },
+
+            increaseRate() {
+                this.setRate(this.rate + this.RATE_STEP);
+            },
+
+            decreaseRate() {
+                this.setRate(this.rate - this.RATE_STEP);
+            },
+
+            resetRate() {
+                this.setRate(this.DEFAULT_RATE);
             },
 
             // Unlock AudioContext + single reusable <audio> element during a user gesture (required by Chrome v157 Android & Huawei MatePad)
@@ -946,17 +1159,15 @@
 
                         const ep = endpoints[idx++];
                         try {
-                            if (!this._sharedAudio) {
-                                this._sharedAudio = new Audio();
-                                this._sharedAudio.preload = 'auto';
-                                this._sharedAudio.setAttribute('playsinline', '');
-                                this._sharedAudio.setAttribute('webkit-playsinline', '');
-                            }
-                            const audio = this._sharedAudio;
+                            const audio = this._sharedAudio || new Audio();
+                            this._sharedAudio = audio;
                             this._activeAudio = audio;
+                            audio.preload = 'auto';
+                            audio.setAttribute('playsinline', '');
+                            audio.setAttribute('webkit-playsinline', '');
+
                             let settled = false;
                             let started = false;
-
                             const done = (ok, reason = '') => {
                                 if (settled) return;
                                 settled = true;
@@ -970,14 +1181,21 @@
                                 else tryNextEndpoint();
                             };
 
+                            const speedMultiplier = this.clampRate(this.rate);
+                            const computedPlaybackRate = Math.max(0.5, Math.min(2.0, Number((ep.rate * speedMultiplier).toFixed(3))));
                             audio.muted = false;
                             audio.volume = this.volume;
-                            audio.playbackRate = ep.rate;
+                            if ('preservesPitch' in audio) audio.preservesPitch = true;
+                            if ('webkitPreservesPitch' in audio) audio.webkitPreservesPitch = true;
                             // Do NOT call audio.load() before audio.play() — it resets Chrome Android's unlocked gesture state
                             audio.src = ep.url;
+                            audio.defaultPlaybackRate = computedPlaybackRate;
+                            audio.playbackRate = computedPlaybackRate;
 
                             audio.onplay = () => {
                                 started = true;
+                                // Re-apply speed on play because some Android Chrome/WebKit builds reset playbackRate when src changes
+                                try { audio.playbackRate = computedPlaybackRate; } catch (e) {}
                                 this._clearWatchdog();
                                 // Safety max duration guard in case onended never fires on mobile WebView
                                 this._watchdogTimer = setTimeout(() => done(true), 15000);
@@ -1034,9 +1252,11 @@
                             return;
                         }
 
+                        const speedMultiplier = this.clampRate(this.rate);
+                        const baseNativeRate = useLang === 'km' ? 0.94 : 0.96;
                         const utterance = new SpeechSynthesisUtterance(useText);
                         utterance.lang = useLang === 'km' ? 'km-KH' : 'en-US';
-                        utterance.rate = useLang === 'km' ? 0.94 : 0.96;
+                        utterance.rate = Math.max(0.5, Math.min(2.0, Number((baseNativeRate * speedMultiplier).toFixed(3))));
                         utterance.pitch = useLang === 'km' ? 1.08 : 1.06;
                         utterance.volume = this.volume;
                         if (bestVoice) utterance.voice = bestVoice;
@@ -1121,13 +1341,14 @@
                     if (mode === 'en') {
                         this._speakSingle(enText, 'en', token, markFinished, enText);
                     } else if (mode === 'both') {
+                        const scaledGapMs = Math.max(180, Math.min(650, Math.round((Number(gapMs) || 420) / this.clampRate(this.rate))));
                         this._speakSingle(kmText, 'km', token, () => {
                             if (token !== this._playbackToken) return;
                             this._sequenceTimer = setTimeout(() => {
                                 this._sequenceTimer = null;
                                 if (token !== this._playbackToken) return;
                                 this._speakSingle(enText, 'en', token, markFinished, enText);
-                            }, Math.max(150, Number(gapMs) || 420));
+                            }, scaledGapMs);
                         }, enText);
                     } else {
                         // Default: Khmer Female Voice ('km') with automatic EN/Youdao/Baidu fallback on China/Huawei devices
@@ -1253,6 +1474,10 @@
     <script defer src="https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js"></script>
 
     <style>
+        :root {
+            --kb-inset: 0px;
+            --visible-vh: 100dvh;
+        }
         html, body, #root {
             height: 100%;
             width: 100%;
@@ -1297,6 +1522,48 @@
             100% { transform: translateX(120%) scaleX(0.35); }
         }
         .boot-progress-bar { animation: boot-bar 1.1s cubic-bezier(0.4, 0, 0.2, 1) infinite; }
+
+        /* Keyboard-Safe Modal Layout (Sunmi D3 Pro / Android Kiosk Overlay-Safe) */
+        .pos-modal-scroll {
+            -webkit-overflow-scrolling: touch;
+            overscroll-behavior: contain;
+            contain: layout paint;
+            scroll-padding-top: 1.5rem;
+            scroll-padding-bottom: 5.5rem;
+        }
+        html[data-kb-open="true"] .pos-modal-backdrop {
+            align-items: flex-start !important;
+            padding-top: max(0.5rem, env(safe-area-inset-top)) !important;
+            padding-bottom: calc(var(--kb-inset, 0px) + 0.5rem) !important;
+            /* Phase 4C: Disable full-screen GPU backdrop blur while soft keyboard is open for 60fps Sunmi D3 Pro scrolling */
+            backdrop-filter: none !important;
+            -webkit-backdrop-filter: none !important;
+        }
+        html[data-kb-open="true"] .pos-modal-shell {
+            max-height: calc(var(--visible-vh, 100dvh) - 1rem) !important;
+            box-shadow: 0 12px 28px rgba(0, 0, 0, 0.45) !important;
+        }
+        html[data-kb-open="true"] .pos-modal-header {
+            padding-top: 0.55rem !important;
+            padding-bottom: 0.55rem !important;
+        }
+        html[data-kb-open="true"] .pos-modal-footer {
+            padding-top: 0.55rem !important;
+            padding-bottom: 0.55rem !important;
+        }
+        html[data-kb-open="true"] .pos-modal-scroll {
+            padding-top: 0.75rem !important;
+            padding-bottom: 3.5rem !important;
+        }
+        /* Hide duplicate native WebKit search clear/decoration icons on POS search input */
+        .pos-search-input::-webkit-search-decoration,
+        .pos-search-input::-webkit-search-cancel-button,
+        .pos-search-input::-webkit-search-results-button,
+        .pos-search-input::-webkit-search-results-decoration {
+            -webkit-appearance: none;
+            appearance: none;
+            display: none;
+        }
 
         /* ================================================================
            DAYLIGHT THEME OVERRIDES (Active for "Daylight" & Light "System")
@@ -2316,12 +2583,6 @@
         }
         const isExpired = Date.now() > expDate.getTime();
         return { rawPoints, effectivePoints: isExpired ? 0 : rawPoints, isExpired, expiresAtDate: expDate };
-    };
-
-    const useDebounce = (value, delay) => {
-        const [dv, setDv] = useState(value);
-        useEffect(() => { const h = setTimeout(() => setDv(value), delay); return () => clearTimeout(h); }, [value, delay]);
-        return dv;
     };
 
     // Role-based access helper for Today's Sales Summary (hidden from Staff)
@@ -5236,7 +5497,8 @@
                         };
                     }
 
-                    const PAGE_SIZE = window.__SOLARIS_LOW_RAM__ ? 500 : 1000;
+                    // Fixed 1,000 products per Firestore page for maximum sync speed (IndexedDB writes remain chunked)
+                    const PAGE_SIZE = 1000;
                     const docIdField = (firebase?.firestore?.FieldPath && typeof firebase.firestore.FieldPath.documentId === 'function')
                         ? firebase.firestore.FieldPath.documentId()
                         : '__name__';
@@ -5811,7 +6073,50 @@
     const getQuickGroupColorMeta = (colorId) =>
         QUICK_GROUP_COLOR_PALETTE.find(c => c.id === colorId) || QUICK_GROUP_COLOR_PALETTE[0];
 
+    // Shared Keyboard-Safe Auto-Scroll Hook for Modals (Sunmi D3 Pro / Android IME Overlay-Safe)
+    const useKeyboardSafeFocusScroll = (containerRef, active = true) => {
+        useEffect(() => {
+            if (!active) return;
+            const container = containerRef?.current;
+            if (!container) return;
+            let timerId = null;
+
+            const scrollActiveField = (targetEl) => {
+                const el = targetEl || document.activeElement;
+                if (!el || !container.contains(el)) return;
+                const tag = el.tagName;
+                if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') return;
+                if (el.readOnly || el.disabled) return;
+                if (timerId) clearTimeout(timerId);
+                timerId = setTimeout(() => {
+                    timerId = null;
+                    try {
+                        el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'nearest' });
+                    } catch (e) {
+                        try { el.scrollIntoView(false); } catch (err) {}
+                    }
+                }, 160);
+            };
+
+            const onFocusIn = (e) => scrollActiveField(e.target);
+            container.addEventListener('focusin', onFocusIn);
+
+            const unsubKb = window.SolarisKeyboardViewport?.subscribe?.((st) => {
+                if (st?.isOpen) scrollActiveField(document.activeElement);
+            }) || (() => {});
+
+            return () => {
+                if (timerId) clearTimeout(timerId);
+                container.removeEventListener('focusin', onFocusIn);
+                unsubKb();
+            };
+        }, [containerRef, active]);
+    };
+
     const Modal = ({ show = true, onClose, maxWidth = 'max-w-lg', zIndexClass = 'z-[210]', disableEsc = false, children }) => {
+        const shellRef = useRef(null);
+        useKeyboardSafeFocusScroll(shellRef, show);
+
         useEffect(() => {
             if (!show || disableEsc) return;
             const onKeyDown = (e) => {
@@ -5825,9 +6130,12 @@
         return (
             <div
                 onClick={(e) => { if (e.target === e.currentTarget && typeof onClose === 'function') onClose(); }}
-                className={`fixed inset-0 ${zIndexClass} bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-2.5 sm:p-4 overflow-y-auto`}
+                className={`pos-modal-backdrop fixed inset-0 ${zIndexClass} bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-2.5 sm:p-4 overflow-y-auto`}
             >
-                <div className={`w-full ${maxWidth} bg-slate-800 border border-slate-700 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[92dvh] animate-fade-in-up`}>
+                <div
+                    ref={shellRef}
+                    className={`pos-modal-shell w-full ${maxWidth} bg-slate-800 border border-slate-700 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[92dvh] animate-fade-in-up`}
+                >
                     {children}
                 </div>
             </div>
@@ -5835,7 +6143,7 @@
     };
 
     const ModalHeader = ({ title, onClose }) => (
-        <div className="px-4 sm:px-5 py-3.5 bg-slate-900 border-b border-slate-700/90 flex items-center justify-between gap-3 shrink-0">
+        <div className="pos-modal-header px-4 sm:px-5 py-3.5 bg-slate-900 border-b border-slate-700/90 flex items-center justify-between gap-3 shrink-0">
             <h3 className="text-sm sm:text-base font-black text-white truncate">{title}</h3>
             {typeof onClose === 'function' && (
                 <button
@@ -5851,13 +6159,13 @@
     );
 
     const ModalBody = ({ children }) => (
-        <div className="p-4 sm:p-5 overflow-y-auto flex-1 min-h-0">
+        <div className="pos-modal-scroll p-4 sm:p-5 overflow-y-auto flex-1 min-h-0">
             {children}
         </div>
     );
 
     const ModalFooter = ({ children }) => (
-        <div className="px-4 sm:px-5 py-3.5 bg-slate-900/90 border-t border-slate-700/90 flex flex-wrap items-center justify-end gap-2.5 shrink-0">
+        <div className="pos-modal-footer px-4 sm:px-5 py-3.5 bg-slate-900/90 border-t border-slate-700/90 flex flex-wrap items-center justify-end gap-2.5 shrink-0">
             {children}
         </div>
     );
@@ -7055,10 +7363,13 @@
         const [appName] = useState(() => {
             try { return localStorage.getItem('solaris_cached_app_name') || 'POS Terminal'; } catch (e) { return 'POS Terminal'; }
         });
-        const [viewportState, setViewportState] = useState(() => ({
-            height: window.visualViewport?.height || window.innerHeight || 0,
-            keyboardOpen: false
-        }));
+        const [viewportState, setViewportState] = useState(() => {
+            const st = window.SolarisKeyboardViewport?.getState?.();
+            return {
+                height: st?.visibleHeight || window.visualViewport?.height || window.innerHeight || 0,
+                keyboardOpen: Boolean(st?.isOpen)
+            };
+        });
 
         const scrollContainerRef = useRef(null);
         const emailFieldRef = useRef(null);
@@ -7069,23 +7380,17 @@
 
         useEffect(() => {
             const unsubTheme = window.SolarisThemeManager?.subscribe(setThemeState) || (() => {});
-            const updateViewport = () => {
-                const vv = window.visualViewport;
-                const h = vv ? vv.height : window.innerHeight;
-                const kbOpen = Boolean(vv && window.innerHeight - vv.height > 120);
-                setViewportState({ height: h, keyboardOpen: kbOpen });
-            };
-            updateViewport();
-            window.addEventListener('resize', updateViewport);
-            if (window.visualViewport) {
-                window.visualViewport.addEventListener('resize', updateViewport);
-            }
+            const unsubViewport = window.SolarisKeyboardViewport?.subscribe((st) => {
+                setViewportState(prev => {
+                    const nextHeight = st?.visibleHeight || window.innerHeight || 0;
+                    const nextOpen = Boolean(st?.isOpen);
+                    if (prev.height === nextHeight && prev.keyboardOpen === nextOpen) return prev;
+                    return { height: nextHeight, keyboardOpen: nextOpen };
+                });
+            }) || (() => {});
             return () => {
                 unsubTheme();
-                window.removeEventListener('resize', updateViewport);
-                if (window.visualViewport) {
-                    window.visualViewport.removeEventListener('resize', updateViewport);
-                }
+                unsubViewport();
             };
         }, []);
 
@@ -7361,6 +7666,11 @@
             window.SolarisVoiceAnnouncer?.getState() || {
                 enabled: true,
                 lang: 'km',
+                rate: 1.0,
+                minRate: 0.6,
+                maxRate: 1.8,
+                rateStep: 0.1,
+                profileSyncStatus: 'local',
                 supported: false,
                 isSpeaking: false,
                 voicesLoaded: false,
@@ -7718,148 +8028,149 @@
                                         </span>
                                     </button>
 
-                                    {/* Sale & Voided Audit */}
+                                    {/* 1. Sale & Void Audit */}
                                     <button
                                         type="button"
-                                        onClick={() => { setShowUserMenu(false); onOpenHistoryModal(); }}
-                                        className="w-full px-3 py-2 rounded-xl hover:bg-slate-800 text-slate-200 text-xs font-semibold flex items-center gap-2.5 transition text-left"
+                                        onClick={() => { setShowUserMenu(false); typeof onOpenHistoryModal === 'function' && onOpenHistoryModal(); }}
+                                        className="w-full px-3 py-2 rounded-xl hover:bg-slate-800 text-slate-200 text-xs font-bold flex items-center gap-2.5 transition text-left"
                                     >
-                                        <i className="fas fa-receipt text-amber-400 w-4 text-center"></i>
-                                        <span className="truncate">Sale &amp; Voided Audit</span>
+                                        <i className="fas fa-receipt text-sky-400 w-4 text-center"></i>
+                                        <span className="truncate">Sale &amp; Void Audit</span>
                                     </button>
 
-                                    {/* Today's Sales Summary (Admin, Shop Manager, Shop Supervisor only) */}
+                                    {/* 2. Today's Sales Summary (Admin, Shop Manager, Shop Supervisor only) */}
                                     {canViewDailySalesSummary && (
                                         <button
                                             type="button"
-                                            onClick={() => { setShowUserMenu(false); onOpenDailyReportModal(); }}
-                                            className="w-full px-3 py-2 rounded-xl hover:bg-slate-800 text-slate-200 text-xs font-semibold flex items-center gap-2.5 transition text-left"
+                                            onClick={() => { setShowUserMenu(false); typeof onOpenDailyReportModal === 'function' && onOpenDailyReportModal(); }}
+                                            className="w-full px-3 py-2 rounded-xl hover:bg-slate-800 text-slate-200 text-xs font-bold flex items-center gap-2.5 transition text-left"
                                         >
-                                            <i className="fas fa-chart-pie text-sky-400 w-4 text-center"></i>
-                                            <span className="truncate">Today's Sales Summary</span>
+                                            <i className="fas fa-chart-pie text-emerald-400 w-4 text-center"></i>
+                                            <span className="truncate">Today&apos;s Sales Summary</span>
                                         </button>
                                     )}
 
-                                    {/* Bank AutoSum */}
+                                    {/* 3. Bank AutoSum (Active Shift Owner or Admin/Manager/Supervisor Review Mode) */}
+                                    {(() => {
+                                        const canOpenBankAutoSum = isShiftOpen || canReviewBankAutoSum;
+                                        return (
+                                            <button
+                                                type="button"
+                                                onClick={() => {
+                                                    setShowUserMenu(false);
+                                                    if (canOpenBankAutoSum) {
+                                                        typeof onOpenBankAutoSumModal === 'function' && onOpenBankAutoSumModal();
+                                                    } else {
+                                                        typeof onOpenShiftModal === 'function' && onOpenShiftModal();
+                                                    }
+                                                }}
+                                                className={`w-full px-3 py-2 rounded-xl text-xs font-bold flex items-center justify-between gap-2 transition text-left ${
+                                                    canOpenBankAutoSum
+                                                        ? 'hover:bg-slate-800 text-slate-200'
+                                                        : 'hover:bg-slate-800/70 text-slate-400'
+                                                }`}
+                                                title={
+                                                    isShiftOpen
+                                                        ? 'View live ABA Bank AutoSum for your active shift'
+                                                        : canReviewBankAutoSum
+                                                            ? 'Review ABA Bank AutoSum by date range'
+                                                            : 'Open your shift first to view Bank AutoSum'
+                                                }
+                                            >
+                                                <span className="flex items-center gap-2.5 min-w-0">
+                                                    <i className={`fas fa-university ${canOpenBankAutoSum ? 'text-emerald-400' : 'text-amber-400'} w-4 text-center`}></i>
+                                                    <span className="truncate">Bank AutoSum</span>
+                                                </span>
+                                                <span className={`px-1.5 py-0.5 rounded text-[9px] font-black uppercase shrink-0 border ${
+                                                    isShiftOpen
+                                                        ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                                                        : canReviewBankAutoSum
+                                                            ? 'bg-sky-500/15 text-sky-300 border-sky-500/35'
+                                                            : 'bg-amber-500/15 text-amber-300 border-amber-500/35'
+                                                }`}>
+                                                    {isShiftOpen ? 'LIVE' : (canReviewBankAutoSum ? 'REVIEW' : 'SHIFT REQ')}
+                                                </span>
+                                            </button>
+                                        );
+                                    })()}
+
+                                    {/* 4. Live Dynamic KHQR Simulator (6-Digit Shop PIN Protected) */}
                                     <button
                                         type="button"
-                                        onClick={() => { setShowUserMenu(false); onOpenBankAutoSumModal(); }}
-                                        className="w-full px-3 py-2 rounded-xl hover:bg-slate-800 text-slate-200 text-xs font-semibold flex items-center justify-between gap-2 transition text-left"
+                                        onClick={() => { setShowUserMenu(false); typeof onOpenKhqrSimulatorModal === 'function' && onOpenKhqrSimulatorModal(); }}
+                                        className="w-full px-3 py-2 rounded-xl hover:bg-slate-800 text-slate-200 text-xs font-bold flex items-center justify-between gap-2 transition text-left"
+                                        title="Open PIN-Protected Live Dynamic KHQR Simulator"
                                     >
                                         <span className="flex items-center gap-2.5 min-w-0">
-                                            <i className="fas fa-building-columns text-emerald-400 w-4 text-center"></i>
-                                            <span className="truncate">Bank AutoSum</span>
+                                            <i className="fas fa-qrcode text-rose-400 w-4 text-center"></i>
+                                            <span className="truncate">Live Dynamic KHQR</span>
                                         </span>
-                                        {!isShiftOpen && canReviewBankAutoSum && (
-                                            <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 text-[9px] font-black uppercase shrink-0">
-                                                Review
-                                            </span>
-                                        )}
+                                        <span className="px-1.5 py-0.5 rounded text-[9px] font-black uppercase shrink-0 bg-rose-500/15 text-rose-300 border border-rose-500/35 flex items-center gap-1">
+                                            <i className="fas fa-lock text-[8px]"></i>
+                                            <span>PIN</span>
+                                        </span>
                                     </button>
 
-                                    {/* PIN Required — Live Dynamic KHQR Simulator */}
-                                    <button
-                                        type="button"
-                                        onClick={() => { setShowUserMenu(false); onOpenKhqrSimulatorModal(); }}
-                                        className="w-full px-3 py-2 rounded-xl hover:bg-slate-800 text-slate-200 text-xs font-semibold flex items-center gap-2.5 transition text-left"
-                                    >
-                                        <i className="fas fa-qrcode text-rose-400 w-4 text-center"></i>
-                                        <span className="truncate">Live Dynamic KHQR Simulator (PIN)</span>
-                                    </button>
-
-                                    {/* Customer Display (External Link) */}
+                                    {/* 5. Customer Display (External Link) */}
                                     <a
                                         href={customerDisplayUrl}
                                         target="_blank"
                                         rel="noopener noreferrer"
                                         onClick={handleOpenCustomerDisplay}
-                                        className="w-full px-3 py-2 rounded-xl hover:bg-slate-800 text-slate-200 text-xs font-semibold flex items-center justify-between gap-2 transition text-left"
-                                        title="Open Customer Display (https://jlw168.github.io/POS/POS-KHRQ.html)"
+                                        className="w-full px-3 py-2 rounded-xl hover:bg-slate-800 text-slate-200 text-xs font-bold flex items-center justify-between gap-2 transition text-left"
+                                        title="Open Customer-Facing Display (POS-KHRQ.html) in a new window"
                                     >
                                         <span className="flex items-center gap-2.5 min-w-0">
-                                            <i className="fas fa-tv text-cyan-400 w-4 text-center"></i>
+                                            <i className="fas fa-tv text-indigo-400 w-4 text-center"></i>
                                             <span className="truncate">Customer Display</span>
                                         </span>
                                         <i className="fas fa-external-link-alt text-[10px] text-slate-400 shrink-0"></i>
                                     </a>
 
-                                    {/* Install App / Add to Home Screen (Chrome Desktop & Android) */}
-                                    {!pwaState.isInstalled && (
-                                        <button
-                                            type="button"
-                                            onClick={() => { setShowUserMenu(false); onOpenInstallModal && onOpenInstallModal(); }}
-                                            className={`w-full px-3 py-2 rounded-xl text-xs font-bold flex items-center justify-between gap-2 transition text-left ${
-                                                pwaState.canInstallPrompt
-                                                    ? 'bg-blue-600/20 hover:bg-blue-600 text-blue-300 hover:text-white border border-blue-500/40'
-                                                    : 'hover:bg-slate-800 text-slate-200'
-                                            }`}
-                                            title="Install POS Terminal to Home Screen or Desktop"
-                                        >
-                                            <span className="flex items-center gap-2.5 min-w-0">
-                                                <i className="fas fa-download text-blue-400 w-4 text-center"></i>
-                                                <span className="truncate">Install App / Home Screen</span>
-                                            </span>
-                                            {pwaState.canInstallPrompt && (
-                                                <span className="px-1.5 py-0.5 rounded bg-blue-500 text-white text-[9px] font-black uppercase shrink-0">
-                                                    Ready
-                                                </span>
-                                            )}
-                                        </button>
-                                    )}
-
                                     <div className="border-t border-slate-800 my-1"></div>
 
-                                    {/* Skip Receipt Popup Toggle (Skip Rec) */}
-                                    <div className="px-2 py-1.5">
-                                        <div className="flex items-center justify-between gap-2">
-                                            <div className="min-w-0">
-                                                <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
-                                                    <i className={`fas fa-receipt ${skipReceiptModal ? 'text-emerald-400' : 'text-slate-500'} text-[11px]`}></i>
-                                                    <span>Skip Rec</span>
-                                                </span>
-                                                <div className="text-[10px] text-slate-500 truncate mt-0.5">
-                                                    {skipReceiptModal ? 'Skip receipt popup after sale' : 'Show receipt popup after sale'}
-                                                </div>
-                                            </div>
-                                            <button
-                                                type="button"
-                                                role="switch"
-                                                aria-checked={Boolean(skipReceiptModal)}
-                                                onClick={() => typeof onToggleSkipReceipt === 'function' && onToggleSkipReceipt()}
-                                                className={`px-2.5 py-1 rounded-md text-[10px] font-black border transition shrink-0 ${
-                                                    skipReceiptModal
-                                                        ? 'bg-emerald-600/20 text-emerald-300 border-emerald-500/40 hover:bg-emerald-600 hover:text-white'
-                                                        : 'bg-slate-800 text-slate-400 border-slate-700 hover:text-white'
-                                                }`}
-                                                title={skipReceiptModal ? 'Skip Rec is ON (auto-skip receipt popup after sale)' : 'Skip Rec is OFF (show receipt popup after sale)'}
-                                            >
-                                                {skipReceiptModal ? 'ON' : 'OFF'}
-                                            </button>
-                                        </div>
-                                    </div>
-
-                                    <div className="border-t border-slate-800 my-1"></div>
-
-                                    {/* KHQR Payment Voice Announcement Controls (On/Off, Khmer / English / Both, Live Test) */}
+                                    {/* KHQR Payment Voice Announcement Controls (On/Off, Khmer / English / Both, Speed Slider & Presets, Live Test) */}
                                     <div className="px-2 py-1.5 space-y-2">
                                         <div className="flex items-center justify-between gap-2">
                                             <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
                                                 <i className={`fas ${voiceState.enabled ? 'fa-volume-up text-emerald-400' : 'fa-volume-mute text-slate-500'} text-[11px]`}></i>
                                                 <span>KHQR Voice Alert</span>
                                             </span>
-                                            <button
-                                                type="button"
-                                                disabled={!voiceState.supported}
-                                                onClick={() => window.SolarisVoiceAnnouncer?.toggleEnabled()}
-                                                className={`px-2.5 py-0.5 rounded-md text-[10px] font-black border transition disabled:opacity-40 ${
-                                                    voiceState.enabled
-                                                        ? 'bg-emerald-600/20 text-emerald-300 border-emerald-500/40 hover:bg-emerald-600 hover:text-white'
-                                                        : 'bg-slate-800 text-slate-400 border-slate-700 hover:text-white'
-                                                }`}
-                                                title={voiceState.enabled ? 'KHQR Voice Alert is ON' : 'KHQR Voice Alert is OFF'}
-                                            >
-                                                {voiceState.enabled ? 'ON' : 'OFF'}
-                                            </button>
+                                            <div className="flex items-center gap-1.5">
+                                                <button
+                                                    type="button"
+                                                    disabled={!voiceState.supported}
+                                                    onClick={() => {
+                                                        if (voiceState.isSpeaking) {
+                                                            window.SolarisVoiceAnnouncer?.stop();
+                                                        } else {
+                                                            window.SolarisVoiceAnnouncer?.testVoice();
+                                                        }
+                                                    }}
+                                                    className={`px-2 py-0.5 rounded-md text-[10px] font-bold border transition disabled:opacity-40 flex items-center gap-1 ${
+                                                        voiceState.isSpeaking
+                                                            ? 'bg-rose-600/20 text-rose-300 border-rose-500/40 hover:bg-rose-600 hover:text-white'
+                                                            : 'bg-blue-600/20 text-blue-300 border-blue-500/40 hover:bg-blue-600 hover:text-white'
+                                                    }`}
+                                                    title={voiceState.isSpeaking ? 'Stop voice preview' : 'Play sample voice at current speed'}
+                                                >
+                                                    <i className={`fas ${voiceState.isSpeaking ? 'fa-stop' : 'fa-play'} text-[8px]`}></i>
+                                                    <span>{voiceState.isSpeaking ? 'Stop' : 'Test'}</span>
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    disabled={!voiceState.supported}
+                                                    onClick={() => window.SolarisVoiceAnnouncer?.toggleEnabled()}
+                                                    className={`px-2.5 py-0.5 rounded-md text-[10px] font-black border transition disabled:opacity-40 ${
+                                                        voiceState.enabled
+                                                            ? 'bg-emerald-600/20 text-emerald-300 border-emerald-500/40 hover:bg-emerald-600 hover:text-white'
+                                                            : 'bg-slate-800 text-slate-400 border-slate-700 hover:text-white'
+                                                    }`}
+                                                    title={voiceState.enabled ? 'KHQR Voice Alert is ON' : 'KHQR Voice Alert is OFF'}
+                                                >
+                                                    {voiceState.enabled ? 'ON' : 'OFF'}
+                                                </button>
+                                            </div>
                                         </div>
 
                                         <div className={`grid grid-cols-3 gap-1 bg-slate-800 p-1 rounded-xl border border-slate-700 transition-opacity ${voiceState.enabled ? 'opacity-100' : 'opacity-50'}`}>
@@ -7884,46 +8195,173 @@
                                             ))}
                                         </div>
 
-                                        <div className="flex items-center justify-between gap-2">
-                                            <span className="text-[10px] text-slate-400 truncate" title={`Voice Engine: ${voiceState.activeEngine || 'Ready'}${voiceState.lastError ? ` (${voiceState.lastError})` : ''}`}>
-                                                {!voiceState.supported
-                                                    ? 'Audio not supported on this device'
-                                                    : voiceState.isSpeaking
-                                                        ? `Speaking (${voiceState.activeEngine || 'Voice'})...`
-                                                        : voiceState.activeEngine === 'Chime Fallback' && voiceState.lastError
-                                                            ? `Fallback (${voiceState.lastError})`
-                                                            : `Engine: ${voiceState.activeEngine || 'Ready'}${voiceState.audioUnlocked ? ' • Audio Ready' : ''}`}
+                                        {/* Manual Voice Announcement Speed Control (Slider + Stepper + Presets + Profile Sync) */}
+                                        {(() => {
+                                            const currentRate = Number(voiceState.rate) || 1.0;
+                                            const minRate = Number(voiceState.minRate) || 0.6;
+                                            const maxRate = Number(voiceState.maxRate) || 1.8;
+                                            const rateStep = Number(voiceState.rateStep) || 0.1;
+                                            const rateLabel = currentRate <= 0.75
+                                                ? 'Very Slow'
+                                                : currentRate < 0.95
+                                                    ? 'Slower'
+                                                    : currentRate > 1.35
+                                                        ? 'Turbo'
+                                                        : currentRate > 1.05
+                                                            ? 'Faster'
+                                                            : 'Normal';
+                                            return (
+                                                <div className={`space-y-1.5 pt-0.5 transition-opacity ${voiceState.enabled ? 'opacity-100' : 'opacity-50'}`}>
+                                                    <div className="flex items-center justify-between gap-2">
+                                                        <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
+                                                            <i className="fas fa-gauge-high text-sky-400 text-[10px]"></i>
+                                                            <span>Voice Speed</span>
+                                                        </span>
+                                                        <div className="flex items-center gap-1.5">
+                                                            {Math.abs(currentRate - 1.0) >= 0.05 && (
+                                                                <button
+                                                                    type="button"
+                                                                    disabled={!voiceState.supported}
+                                                                    onClick={() => window.SolarisVoiceAnnouncer?.resetRate()}
+                                                                    className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-slate-800 hover:bg-blue-600 text-amber-300 hover:text-white border border-slate-700 transition disabled:opacity-40"
+                                                                    title="Reset voice speed to 1.0x Normal"
+                                                                >
+                                                                    Reset
+                                                                </button>
+                                                            )}
+                                                            <span className="text-[10px] font-mono font-black text-sky-400">
+                                                                {currentRate.toFixed(1)}x · {rateLabel}
+                                                            </span>
+                                                        </div>
+                                                    </div>
+
+                                                    {/* Smooth Tactile Speed Slider (0.6x – 1.8x) */}
+                                                    <div className="px-1.5 pt-0.5">
+                                                        <input
+                                                            type="range"
+                                                            min={minRate}
+                                                            max={maxRate}
+                                                            step={rateStep}
+                                                            disabled={!voiceState.supported}
+                                                            value={currentRate}
+                                                            onChange={(e) => window.SolarisVoiceAnnouncer?.setRate(parseFloat(e.target.value))}
+                                                            className="w-full h-1.5 bg-slate-700 rounded-lg appearance-none cursor-pointer accent-sky-400 disabled:opacity-40"
+                                                            aria-label="Voice announcement speed slider"
+                                                        />
+                                                        <div className="flex justify-between text-[9px] font-mono text-slate-500 mt-0.5">
+                                                            <span>{minRate.toFixed(1)}x Slow</span>
+                                                            <span>1.0x</span>
+                                                            <span>{maxRate.toFixed(1)}x Fast</span>
+                                                        </div>
+                                                    </div>
+
+                                                    {/* Stepper Row */}
+                                                    <div className="flex items-center gap-1.5 bg-slate-800 p-1 rounded-xl border border-slate-700">
+                                                        <button
+                                                            type="button"
+                                                            disabled={!voiceState.supported || currentRate <= minRate + 0.001}
+                                                            onClick={() => window.SolarisVoiceAnnouncer?.decreaseRate()}
+                                                            className="flex-1 h-7 rounded-lg bg-slate-900 hover:bg-blue-600 text-slate-200 hover:text-white border border-slate-700 disabled:opacity-35 disabled:cursor-not-allowed font-black text-[11px] flex items-center justify-center gap-1 transition active:scale-95"
+                                                            title="Slower voice speed (-0.1x)"
+                                                            aria-label="Decrease voice announcement speed"
+                                                        >
+                                                            <i className="fas fa-minus text-[9px]"></i>
+                                                            <span>Slow</span>
+                                                        </button>
+                                                        <button
+                                                            type="button"
+                                                            disabled={!voiceState.supported}
+                                                            onClick={() => window.SolarisVoiceAnnouncer?.resetRate()}
+                                                            className="px-2.5 h-7 rounded-lg bg-slate-950/70 hover:bg-slate-700 text-white border border-slate-700/80 font-mono text-[11px] font-black min-w-[52px] transition disabled:opacity-40"
+                                                            title="Tap to reset voice speed to 1.0x"
+                                                        >
+                                                            {currentRate.toFixed(1)}x
+                                                        </button>
+                                                        <button
+                                                            type="button"
+                                                            disabled={!voiceState.supported || currentRate >= maxRate - 0.001}
+                                                            onClick={() => window.SolarisVoiceAnnouncer?.increaseRate()}
+                                                            className="flex-1 h-7 rounded-lg bg-slate-900 hover:bg-blue-600 text-slate-200 hover:text-white border border-slate-700 disabled:opacity-35 disabled:cursor-not-allowed font-black text-[11px] flex items-center justify-center gap-1 transition active:scale-95"
+                                                            title="Faster voice speed (+0.1x)"
+                                                            aria-label="Increase voice announcement speed"
+                                                        >
+                                                            <i className="fas fa-plus text-[9px]"></i>
+                                                            <span>Fast</span>
+                                                        </button>
+                                                    </div>
+
+                                                    {/* 4 Quick Speed Presets */}
+                                                    <div className="grid grid-cols-4 gap-1">
+                                                        {[
+                                                            { val: 0.8, label: '0.8x' },
+                                                            { val: 1.0, label: '1.0x' },
+                                                            { val: 1.2, label: '1.2x' },
+                                                            { val: 1.5, label: '1.5x' }
+                                                        ].map(preset => {
+                                                            const isActive = Math.abs(currentRate - preset.val) < 0.05;
+                                                            return (
+                                                                <button
+                                                                    key={preset.val}
+                                                                    type="button"
+                                                                    disabled={!voiceState.supported}
+                                                                    onClick={() => window.SolarisVoiceAnnouncer?.setRate(preset.val)}
+                                                                    className={`py-1 rounded-lg text-[10px] font-mono font-bold border transition disabled:opacity-40 ${
+                                                                        isActive
+                                                                            ? 'bg-blue-600 text-white border-blue-400 shadow'
+                                                                            : 'bg-slate-800/80 text-slate-400 border-slate-700 hover:text-white hover:bg-slate-700'
+                                                                    }`}
+                                                                    title={`Set voice speed to ${preset.val.toFixed(1)}x`}
+                                                                >
+                                                                    {preset.label}
+                                                                </button>
+                                                            );
+                                                        })}
+                                                    </div>
+                                                </div>
+                                            );
+                                        })()}
+
+                                        {/* Voice Engine & Profile Cloud Sync Indicator */}
+                                        <div className="flex items-center justify-between gap-2 text-[10px] text-slate-500 pt-0.5">
+                                            <span className="truncate">
+                                                <i className={`fas ${voiceState.isSpeaking ? 'fa-wave-square text-emerald-400 animate-pulse' : 'fa-microchip text-slate-500'} mr-1`}></i>
+                                                {voiceState.activeEngine || 'Ready'}
                                             </span>
-                                            <button
-                                                type="button"
-                                                disabled={!voiceState.supported}
-                                                onClick={() => {
-                                                    if (voiceState.isSpeaking) {
-                                                        window.SolarisVoiceAnnouncer?.stop();
-                                                    } else {
-                                                        window.SolarisVoiceAnnouncer?.testVoice();
-                                                    }
-                                                }}
-                                                className={`px-2.5 py-1 rounded-lg text-[10px] font-bold border transition shrink-0 flex items-center gap-1 disabled:opacity-40 ${
-                                                    voiceState.isSpeaking
-                                                        ? 'bg-rose-600/20 text-rose-300 border-rose-500/40 hover:bg-rose-600 hover:text-white'
-                                                        : 'bg-slate-800 hover:bg-blue-600 text-sky-300 hover:text-white border-slate-700'
-                                                }`}
-                                                title={voiceState.isSpeaking ? 'Stop voice playback' : 'Play a sample KHQR voice announcement'}
-                                            >
-                                                <i className={`fas ${voiceState.isSpeaking ? 'fa-stop' : 'fa-play'} text-[9px]`}></i>
-                                                <span>{voiceState.isSpeaking ? 'Stop' : 'Test'}</span>
-                                            </button>
+                                            <span className={`shrink-0 font-bold flex items-center gap-1 ${
+                                                voiceState.profileSyncStatus === 'synced'
+                                                    ? 'text-emerald-400'
+                                                    : voiceState.profileSyncStatus === 'syncing'
+                                                        ? 'text-sky-400'
+                                                        : 'text-slate-500'
+                                            }`}>
+                                                <i className={`fas ${
+                                                    voiceState.profileSyncStatus === 'synced'
+                                                        ? 'fa-cloud-check'
+                                                        : voiceState.profileSyncStatus === 'syncing'
+                                                            ? 'fa-spinner fa-spin'
+                                                            : 'fa-save'
+                                                } text-[9px]`}></i>
+                                                <span>
+                                                    {voiceState.profileSyncStatus === 'synced'
+                                                        ? 'Saved to Profile'
+                                                        : voiceState.profileSyncStatus === 'syncing'
+                                                            ? 'Saving...'
+                                                            : 'Saved Locally'}
+                                                </span>
+                                            </span>
                                         </div>
                                     </div>
 
                                     <div className="border-t border-slate-800 my-1"></div>
 
-                                    {/* Appearance Mode Selector (System / Daylight / Current) */}
-                                    <div className="px-2 py-1.5">
-                                        <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400 mb-1.5 flex items-center justify-between">
-                                            <span>Appearance Mode</span>
-                                            <span className="text-blue-400">{themeMeta.label}</span>
+                                    {/* Appearance Theme Mode Switcher (System / Daylight / Current) */}
+                                    <div className="px-2 py-1.5 space-y-1.5">
+                                        <div className="flex items-center justify-between gap-2">
+                                            <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
+                                                <i className={`fas ${themeMeta.icon} ${themeMeta.accent} text-[11px]`}></i>
+                                                <span>Appearance</span>
+                                            </span>
+                                            <span className="text-[10px] font-bold text-slate-400">{themeMeta.label}</span>
                                         </div>
                                         <div className="grid grid-cols-3 gap-1 bg-slate-800 p-1 rounded-xl border border-slate-700">
                                             {[
@@ -7935,13 +8373,13 @@
                                                     key={opt.id}
                                                     type="button"
                                                     onClick={() => window.SolarisThemeManager?.apply(opt.id, true)}
-                                                    className={`py-1.5 px-1 rounded-lg text-[10px] font-bold flex flex-col items-center justify-center gap-0.5 transition ${
+                                                    className={`py-1.5 px-1 rounded-lg text-[10px] font-bold flex items-center justify-center gap-1 transition ${
                                                         themeState.mode === opt.id
                                                             ? 'bg-blue-600 text-white shadow'
                                                             : 'text-slate-400 hover:text-white hover:bg-slate-700'
                                                     }`}
                                                 >
-                                                    <i className={`fas ${opt.icon} text-[11px]`}></i>
+                                                    <i className={`fas ${opt.icon} text-[9px]`}></i>
                                                     <span>{opt.label}</span>
                                                 </button>
                                             ))}
@@ -7950,7 +8388,7 @@
 
                                     <div className="border-t border-slate-800 my-1"></div>
 
-                                    {/* UI Font Size Adjuster (+/- for Product Name, Code, Barcode, Qty & Interface) */}
+                                    {/* UI Font Size Stepper & Presets */}
                                     <div className="px-2 py-1.5 space-y-2">
                                         <div className="flex items-center justify-between gap-2">
                                             <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
@@ -8276,6 +8714,8 @@
         const [searchQuery, setSearchQuery] = useState('');
         const [selectedShiftFilter, setSelectedShiftFilter] = useState('ALL');
         const [detailViewMode, setDetailViewMode] = useState('receipts'); // 'receipts' | 'items' | 'voided'
+        const voidDialogRef = useRef(null);
+        useKeyboardSafeFocusScroll(voidDialogRef, Boolean(saleToVoid));
         const [shiftNameMap, setShiftNameMap] = useState(() => {
             const map = {};
             try {
@@ -9616,10 +10056,13 @@
                 {saleToVoid && (
                     <div
                         onClick={(e) => { if (e.target === e.currentTarget) closeVoidModal(); }}
-                        className="fixed inset-0 z-[260] flex items-end sm:items-center justify-center p-0 sm:p-4 bg-black/80 backdrop-blur-sm"
+                        className="pos-modal-backdrop fixed inset-0 z-[260] flex items-end sm:items-center justify-center p-0 sm:p-4 bg-black/80 backdrop-blur-sm"
                     >
-                        <div className="bg-slate-800 border-t sm:border border-slate-600 rounded-t-2xl sm:rounded-2xl shadow-2xl w-full max-w-xl max-h-[92dvh] sm:max-h-[90dvh] flex flex-col overflow-hidden animate-fade-in-up">
-                            <div className="px-3.5 sm:px-5 py-3 sm:py-3.5 bg-slate-900 border-b border-slate-700 flex items-start sm:items-center justify-between gap-2.5 shrink-0">
+                        <div
+                            ref={voidDialogRef}
+                            className="pos-modal-shell bg-slate-800 border-t sm:border border-slate-600 rounded-t-2xl sm:rounded-2xl shadow-2xl w-full max-w-xl max-h-[92dvh] sm:max-h-[90dvh] flex flex-col overflow-hidden animate-fade-in-up"
+                        >
+                            <div className="pos-modal-header px-3.5 sm:px-5 py-3 sm:py-3.5 bg-slate-900 border-b border-slate-700 flex items-start sm:items-center justify-between gap-2.5 shrink-0">
                                 <div className="min-w-0 flex-1">
                                     <h3 className="text-sm sm:text-base font-black text-white flex items-center gap-2 min-w-0">
                                         <i className="fas fa-ban text-rose-400 shrink-0"></i>
@@ -9634,7 +10077,7 @@
                                 </button>
                             </div>
 
-                            <div className="p-3.5 sm:p-5 overflow-y-auto overflow-x-hidden overscroll-contain space-y-3 sm:space-y-4 flex-1 min-h-0">
+                            <div className="pos-modal-scroll p-3.5 sm:p-5 overflow-y-auto overflow-x-hidden overscroll-contain space-y-3 sm:space-y-4 flex-1 min-h-0">
                                 <div className="flex flex-wrap items-center justify-between gap-2">
                                     <span className="text-[11px] sm:text-xs font-bold uppercase tracking-wider text-slate-300">
                                         Select Items to Void ({voidPreview.selectedQtyTotal} qty)
@@ -9716,7 +10159,7 @@
                                 </div>
                             </div>
 
-                            <div className="px-3.5 sm:px-5 py-3 sm:py-3.5 pb-[max(0.75rem,env(safe-area-inset-bottom))] bg-slate-900 border-t border-slate-700 flex items-center justify-end gap-2 shrink-0">
+                            <div className="pos-modal-footer px-3.5 sm:px-5 py-3 sm:py-3.5 pb-[max(0.75rem,env(safe-area-inset-bottom))] bg-slate-900 border-t border-slate-700 flex items-center justify-end gap-2 shrink-0">
                                 <button type="button" onClick={closeVoidModal} className="flex-1 sm:flex-none px-4 py-2.5 sm:py-2 rounded-xl bg-slate-700 hover:bg-slate-600 text-slate-200 font-bold text-xs transition">
                                     Cancel
                                 </button>
@@ -13544,6 +13987,8 @@
         const isPollingInFlightRef = useRef(false);
         const isMountedRef = useRef(true);
         const toastTimerRef = useRef(null);
+        const paymentModalRef = useRef(null);
+        useKeyboardSafeFocusScroll(paymentModalRef, true);
 
         useEffect(() => {
             isMountedRef.current = true;
@@ -14650,9 +15095,12 @@
         return (
             <div
                 onClick={e => { if (e.target === e.currentTarget && !isProcessing && onCancel) onCancel(); }}
-                className="fixed inset-0 bg-slate-950/80 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4 z-[220]"
+                className="pos-modal-backdrop fixed inset-0 bg-slate-950/80 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4 z-[220]"
             >
-                <div className="bg-slate-800 rounded-t-2xl sm:rounded-2xl shadow-2xl w-full max-w-4xl border border-slate-700 overflow-hidden flex flex-col max-h-[94dvh] relative animate-fade-in-up">
+                <div
+                    ref={paymentModalRef}
+                    className="pos-modal-shell bg-slate-800 rounded-t-2xl sm:rounded-2xl shadow-2xl w-full max-w-4xl border border-slate-700 overflow-hidden flex flex-col max-h-[94dvh] relative animate-fade-in-up"
+                >
                     {localToast && (
                         <div className="absolute top-3 left-1/2 -translate-x-1/2 z-50 bg-slate-900/95 border border-emerald-500/40 text-slate-100 px-3.5 py-2 rounded-xl shadow-2xl text-xs font-bold flex items-center gap-2 max-w-[92%] animate-fade-in-up">
                             <i className="fa-solid fa-circle-check text-emerald-400"></i>
@@ -14660,7 +15108,7 @@
                         </div>
                     )}
 
-                    <div className="p-3.5 sm:p-4 border-b border-slate-700 text-center shrink-0">
+                    <div className="pos-modal-header p-3.5 sm:p-4 border-b border-slate-700 text-center shrink-0">
                         <h2 className="text-slate-400 text-[11px] uppercase font-bold tracking-wider mb-0.5">
                             {linkedVoidCredit ? 'Net Balance Due (After Void Credit)' : 'Total Amount Due'}
                         </h2>
@@ -14680,7 +15128,7 @@
                         <div className="text-xs text-slate-400 mt-0.5">≈ {usdFormatter.format(netTotal / validRate)}</div>
                     </div>
 
-                    <div className="p-3.5 sm:p-4 space-y-3 overflow-y-auto flex-1 flex flex-col">
+                    <div className="pos-modal-scroll p-3.5 sm:p-4 space-y-3 overflow-y-auto flex-1 flex flex-col">
                         {/* Loyalty Points Section */}
                         {customer && (
                             <div className="bg-slate-900/60 p-3 rounded-lg border border-slate-700 space-y-2">
@@ -15887,7 +16335,7 @@
                         </div>
                     </div>
 
-                    <div className="p-4 bg-slate-900/60 border-t border-slate-700 space-y-3 shrink-0">
+                    <div className="pos-modal-footer p-4 bg-slate-900/60 border-t border-slate-700 space-y-3 shrink-0">
                         {/* Manual Dis (% or ៛ Amount), Inline PIN Code Field & Payment Method Selector in Footer */}
                         <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
                             <div className="sm:col-span-7">
@@ -16059,12 +16507,331 @@
     };
 
     // ========================================================================
+    // 9.5 BUILT-IN POS TOUCH KEYBOARD (AUTO-FALLBACK FOR TABLET + HID SCANNER)
+    // ========================================================================
+    const POS_KB_LANG_STORAGE_KEY = 'solaris_pos_touch_kb_lang_v1';
+
+    const POS_KB_EN_ROWS = {
+        row1: ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0'],
+        row2: ['q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p'],
+        row3: ['a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l'],
+        row4: ['z', 'x', 'c', 'v', 'b', 'n', 'm', '-']
+    };
+
+    // Khmer Unicode (NiDA) Layout — Row 1 keeps Arabic digits 1–0 in normal mode for fast SKU/qty search
+    const POS_KB_KM_ROWS = {
+        row1: [
+            { n: '1', s: '\u17C0' }, { n: '2', s: '\u17BF' }, { n: '3', s: '\u17CB' }, { n: '4', s: '\u17C9' }, { n: '5', s: '\u17CA' },
+            { n: '6', s: '\u17D0' }, { n: '7', s: '\u17CD' }, { n: '8', s: '\u17CF' }, { n: '9', s: '\u17D7' }, { n: '0', s: '\u17C8' }
+        ],
+        row2: [
+            { n: 'ឆ', s: 'ឈ' }, { n: '\u17B9', s: '\u17BA' }, { n: '\u17C1', s: '\u17C2' }, { n: 'រ', s: 'ឬ' }, { n: 'ត', s: 'ទ' },
+            { n: 'យ', s: '\u17BD' }, { n: '\u17BB', s: '\u17BC' }, { n: '\u17B7', s: '\u17B8' }, { n: '\u17C4', s: '\u17C5' }, { n: 'ផ', s: 'ភ' }
+        ],
+        row3: [
+            { n: '\u17B6', s: '\u17B6\u17C6' }, { n: 'ស', s: '\u17C3' }, { n: 'ដ', s: 'ឌ' }, { n: 'ថ', s: 'ធ' }, { n: 'ង', s: 'អ' },
+            { n: 'ហ', s: '\u17C7' }, { n: '\u17D2', s: 'ញ' }, { n: 'ក', s: 'គ' }, { n: 'ល', s: 'ឡ' }, { n: '\u17BE', s: '\u17C4\u17C7' }
+        ],
+        row4: [
+            { n: 'ឋ', s: 'ឍ' }, { n: 'ខ', s: 'ឃ' }, { n: 'ច', s: 'ជ' }, { n: 'វ', s: '\u17C1\u17C7' },
+            { n: 'ប', s: 'ព' }, { n: 'ន', s: 'ណ' }, { n: 'ម', s: '\u17C6' }, { n: '\u17CB', s: '\u17C0' }
+        ]
+    };
+
+    // Prefix Khmer combining vowels/signs/Coeng with a dotted circle (◌) on keycaps only; raw Unicode is inserted on tap
+    const formatKhmerKeycap = (ch) => {
+        if (!ch) return '';
+        return /^[\u17B6-\u17D3]/.test(ch) ? `\u25CC${ch}` : ch;
+    };
+
+    const POSTouchKeyboard = memo(({
+        visible = false,
+        value = '',
+        onInsert,
+        onBackspace,
+        onClear,
+        onSearch,
+        onClose
+    }) => {
+        const [isUpper, setIsUpper] = useState(false);
+        const [kbLang, setKbLang] = useState(() => {
+            try {
+                const saved = localStorage.getItem(POS_KB_LANG_STORAGE_KEY);
+                return saved === 'km' ? 'km' : 'en';
+            } catch (e) {
+                return 'en';
+            }
+        });
+
+        if (!visible) return null;
+
+        const isKhmer = kbLang === 'km';
+        const row1 = POS_KB_EN_ROWS.row1;
+        const row2 = POS_KB_EN_ROWS.row2;
+        const row3 = POS_KB_EN_ROWS.row3;
+        const row4 = POS_KB_EN_ROWS.row4;
+
+        const toggleLanguage = () => {
+            const nextLang = isKhmer ? 'en' : 'km';
+            setKbLang(nextLang);
+            setIsUpper(false);
+            try {
+                localStorage.setItem(POS_KB_LANG_STORAGE_KEY, nextLang);
+            } catch (e) {}
+        };
+
+        const emitKey = (ch) => {
+            if (typeof onInsert === 'function') {
+                onInsert(isUpper ? ch.toUpperCase() : ch);
+            }
+        };
+
+        // Phase 3B: One-shot Khmer Shift emitter & dual-layer keycap renderer (activated on Rows 1–4 in Phase 3C)
+        const emitKmKey = (keyObj) => {
+            if (!keyObj || typeof onInsert !== 'function') return;
+            const outChar = isUpper ? keyObj.s : keyObj.n;
+            if (outChar) onInsert(outChar);
+            if (isUpper) setIsUpper(false);
+        };
+
+        const keyBtnClass =
+            'flex-1 h-10 sm:h-11 rounded-xl bg-slate-800 hover:bg-slate-700 active:bg-blue-600 active:text-white ' +
+            'text-white font-bold text-sm sm:text-base border border-slate-700/90 shadow-sm ' +
+            'flex items-center justify-center transition active:scale-95 select-none touch-manipulation';
+
+        const renderKmButton = (keyObj, idx) => {
+            const primary = isUpper ? keyObj.s : keyObj.n;
+            const hint = isUpper ? keyObj.n : keyObj.s;
+            return (
+                <button
+                    key={`km_${idx}_${keyObj.n}`}
+                    type="button"
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => emitKmKey(keyObj)}
+                    style={{ fontFamily: "'Noto Sans Khmer', system-ui, sans-serif" }}
+                    className={`${keyBtnClass} relative`}
+                >
+                    <span className="leading-none">{formatKhmerKeycap(primary)}</span>
+                    {hint && hint !== primary && (
+                        <span className="hidden sm:inline absolute top-0.5 right-1 text-[9px] font-normal text-slate-400/75 leading-none pointer-events-none">
+                            {formatKhmerKeycap(hint)}
+                        </span>
+                    )}
+                </button>
+            );
+        };
+
+        return (
+            <div
+                data-pos-touch-keyboard="true"
+                onMouseDown={(e) => e.preventDefault()}
+                className="shrink-0 bg-slate-900 border-t border-slate-700 px-2 sm:px-3 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] shadow-[0_-10px_30px_rgba(0,0,0,0.45)] z-30 animate-fade-in-up select-none"
+            >
+                <div className="max-w-4xl mx-auto space-y-1.5">
+                    {/* Compact Status Strip */}
+                    <div className="flex items-center justify-between gap-2 px-1 text-[11px]">
+                        <div className="flex items-center gap-2 min-w-0">
+                            <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-blue-500/15 border border-blue-500/35 text-blue-300 font-bold shrink-0">
+                                <i className="fas fa-keyboard text-[10px]"></i>
+                                <span>POS Touch Keyboard</span>
+                            </span>
+                            <span
+                                style={isKhmer ? { fontFamily: "'Noto Sans Khmer', system-ui, sans-serif" } : undefined}
+                                className={`px-1.5 py-0.5 rounded-md border text-[10px] font-black shrink-0 ${
+                                    isKhmer
+                                        ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                                        : 'bg-slate-800 border-slate-700 text-slate-300'
+                                }`}
+                            >
+                                {isKhmer ? 'ខ្មែរ (NiDA)' : 'EN'}
+                            </span>
+                            {value ? (
+                                <span
+                                    style={isKhmer ? { fontFamily: "'Noto Sans Khmer', system-ui, sans-serif" } : undefined}
+                                    className="font-mono text-slate-300 truncate"
+                                >
+                                    "{value}"
+                                </span>
+                            ) : (
+                                <span className="text-slate-400 truncate hidden sm:inline">
+                                    Barcode scanner active — tap keys to search
+                                </span>
+                            )}
+                        </div>
+                        <button
+                            type="button"
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() => typeof onClose === 'function' && onClose()}
+                            className="px-2 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white border border-slate-700 font-bold flex items-center gap-1 shrink-0 transition"
+                            title="Hide POS Touch Keyboard"
+                        >
+                            <i className="fas fa-chevron-down text-[10px]"></i>
+                            <span>Hide</span>
+                        </button>
+                    </div>
+
+                    {/* Row 1: Numbers (EN / KM Normal) + Shifted Khmer Signs + Backspace */}
+                    <div className="flex items-center gap-1 sm:gap-1.5">
+                        {isKhmer
+                            ? POS_KB_KM_ROWS.row1.map(renderKmButton)
+                            : row1.map((k) => (
+                                <button
+                                    key={k}
+                                    type="button"
+                                    onMouseDown={(e) => e.preventDefault()}
+                                    onClick={() => typeof onInsert === 'function' && onInsert(k)}
+                                    className={keyBtnClass}
+                                >
+                                    {k}
+                                </button>
+                            ))}
+                        <button
+                            type="button"
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() => typeof onBackspace === 'function' && onBackspace()}
+                            className="w-12 sm:w-16 h-10 sm:h-11 rounded-xl bg-slate-700 hover:bg-slate-600 active:bg-rose-600 text-slate-100 font-bold text-sm border border-slate-600 flex items-center justify-center shrink-0 transition active:scale-95 touch-manipulation"
+                            title="Backspace"
+                            aria-label="Backspace"
+                        >
+                            <i className="fas fa-backspace"></i>
+                        </button>
+                    </div>
+
+                    {/* Row 2: Q - P (EN) / Khmer NiDA Top Row */}
+                    <div className="flex items-center gap-1 sm:gap-1.5">
+                        {isKhmer
+                            ? POS_KB_KM_ROWS.row2.map(renderKmButton)
+                            : row2.map((k) => (
+                                <button
+                                    key={k}
+                                    type="button"
+                                    onMouseDown={(e) => e.preventDefault()}
+                                    onClick={() => emitKey(k)}
+                                    className={keyBtnClass}
+                                >
+                                    {isUpper ? k.toUpperCase() : k}
+                                </button>
+                            ))}
+                    </div>
+
+                    {/* Row 3: A - L (EN) / Khmer NiDA Middle Row + Clear */}
+                    <div className="flex items-center gap-1 sm:gap-1.5">
+                        {isKhmer
+                            ? POS_KB_KM_ROWS.row3.map(renderKmButton)
+                            : row3.map((k) => (
+                                <button
+                                    key={k}
+                                    type="button"
+                                    onMouseDown={(e) => e.preventDefault()}
+                                    onClick={() => emitKey(k)}
+                                    className={keyBtnClass}
+                                >
+                                    {isUpper ? k.toUpperCase() : k}
+                                </button>
+                            ))}
+                        <button
+                            type="button"
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() => typeof onClear === 'function' && onClear()}
+                            className={`${isKhmer ? 'w-12 sm:w-16' : 'w-14 sm:w-20'} h-10 sm:h-11 rounded-xl bg-rose-600/20 hover:bg-rose-600 text-rose-300 hover:text-white border border-rose-500/40 font-black text-[11px] sm:text-xs flex items-center justify-center shrink-0 transition active:scale-95 touch-manipulation`}
+                            title="Clear Search"
+                        >
+                            Clear
+                        </button>
+                    </div>
+
+                    {/* Row 4: Shift + Z - M (EN) / Khmer NiDA Bottom Row */}
+                    <div className="flex items-center gap-1 sm:gap-1.5">
+                        <button
+                            type="button"
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() => setIsUpper((prev) => !prev)}
+                            className={`w-14 sm:w-20 h-10 sm:h-11 rounded-xl border font-black text-xs sm:text-sm flex items-center justify-center gap-1 shrink-0 transition active:scale-95 touch-manipulation ${
+                                isUpper
+                                    ? 'bg-blue-600 text-white border-blue-400 shadow'
+                                    : 'bg-slate-700 hover:bg-slate-600 text-slate-200 border-slate-600'
+                            }`}
+                            title={isUpper ? 'Disable Shift' : 'Enable Shift'}
+                            aria-label="Shift"
+                        >
+                            <i className="fas fa-arrow-up text-xs"></i>
+                            <span className="hidden sm:inline">Shift</span>
+                        </button>
+                        {isKhmer
+                            ? POS_KB_KM_ROWS.row4.map(renderKmButton)
+                            : row4.map((k) => (
+                                <button
+                                    key={k}
+                                    type="button"
+                                    onMouseDown={(e) => e.preventDefault()}
+                                    onClick={() => emitKey(k)}
+                                    className={keyBtnClass}
+                                >
+                                    {isUpper ? k.toUpperCase() : k}
+                                </button>
+                            ))}
+                    </div>
+
+                    {/* Row 5: Scanner Mode (Hide) + EN/ខ្មែរ Toggle + Space + Search */}
+                    <div className="flex items-center gap-1 sm:gap-1.5">
+                        <button
+                            type="button"
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() => typeof onClose === 'function' && onClose()}
+                            className="w-20 sm:w-28 h-10 sm:h-11 rounded-xl bg-slate-800 hover:bg-slate-700 text-emerald-300 border border-emerald-500/35 font-black text-xs sm:text-sm flex items-center justify-center gap-1.5 shrink-0 transition active:scale-95 touch-manipulation"
+                            title="Hide Keyboard & Return to Barcode Scanner Mode"
+                        >
+                            <i className="fas fa-barcode text-xs"></i>
+                            <span className="hidden sm:inline">Scanner</span>
+                            <span className="sm:hidden">Scan</span>
+                        </button>
+                        <button
+                            type="button"
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={toggleLanguage}
+                            style={{ fontFamily: "'Noto Sans Khmer', system-ui, sans-serif" }}
+                            className={`w-16 sm:w-24 h-10 sm:h-11 rounded-xl border font-black text-xs sm:text-sm flex items-center justify-center gap-1 shrink-0 transition active:scale-95 touch-manipulation ${
+                                isKhmer
+                                    ? 'bg-emerald-600/25 hover:bg-emerald-600/35 text-emerald-300 border-emerald-500/50 shadow-sm'
+                                    : 'bg-slate-800 hover:bg-slate-700 text-sky-300 border-sky-500/35'
+                            }`}
+                            title={isKhmer ? 'Switch to English Keyboard (EN)' : 'Switch to Khmer NiDA Keyboard (ខ្មែរ)'}
+                            aria-label="Toggle Keyboard Language"
+                        >
+                            <i className="fas fa-globe text-[11px]"></i>
+                            <span>{isKhmer ? 'ខ្មែរ' : 'EN'}</span>
+                        </button>
+                        <button
+                            type="button"
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() => typeof onInsert === 'function' && onInsert(' ')}
+                            style={isKhmer ? { fontFamily: "'Noto Sans Khmer', system-ui, sans-serif" } : undefined}
+                            className="flex-1 min-w-[64px] h-10 sm:h-11 rounded-xl bg-slate-800 hover:bg-slate-700 active:bg-blue-600 text-slate-300 hover:text-white border border-slate-700 font-bold text-xs sm:text-sm flex items-center justify-center transition active:scale-95 touch-manipulation"
+                        >
+                            {isKhmer ? 'ដកឃ្លា' : 'Space'}
+                        </button>
+                        <button
+                            type="button"
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() => typeof onSearch === 'function' && onSearch()}
+                            style={isKhmer ? { fontFamily: "'Noto Sans Khmer', system-ui, sans-serif" } : undefined}
+                            className="w-24 sm:w-32 h-10 sm:h-11 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white border border-emerald-400/50 font-black text-xs sm:text-sm shadow-md shadow-emerald-950/40 flex items-center justify-center gap-1.5 shrink-0 transition active:scale-95 touch-manipulation"
+                        >
+                            <i className="fas fa-search text-xs"></i>
+                            <span>{isKhmer ? 'ស្វែងរក' : 'Search'}</span>
+                        </button>
+                    </div>
+                </div>
+            </div>
+        );
+    });
+
+    // ========================================================================
     // 10. STANDALONE POS TERMINAL WORKSPACE
     // ========================================================================
     const POSTerminal = ({ userProfile, profileReady = true, activeShopId, setActiveShopId, activeShift, setActiveShift, otherOpenShifts = [], onPeerShiftClosed, isVirtualKeyboardEnabled, setIsVirtualKeyboardEnabled, showShiftModal, setShowShiftModal, showHistoryModal, setShowHistoryModal, showDailyReportModal, setShowDailyReportModal, showBankAutoSumModal, setShowBankAutoSumModal, showKhqrSimulatorModal, setShowKhqrSimulatorModal, showSyncModal = false, showB2CModal = false, skipReceiptModal = true, b2cCounts = null, onOpenB2CModal = null }) => {
         const { products, catalogStatus, vendors, shops, devices, customers, loyaltyRules, systemConfig, currentDeviceId, forceLiveSync, authUid } = useData();
         const [searchTerm, setSearchTerm] = useState('');
-        const [selectedCategory, setSelectedCategory] = useState('All');
         const [selectedVendor, setSelectedVendor] = useState('All');
         const [quickGroups, setQuickGroups] = useState([]);
         const [selectedQuickGroupId, setSelectedQuickGroupId] = useState('');
@@ -16103,19 +16870,72 @@
         const [completedReceipt, setCompletedReceipt] = useState(null);
         const [thankYouModalData, setThankYouModalData] = useState(null);
         const [modalMsg, setModalMsg] = useState({ show: false, title: '', message: '', isError: false });
+        const [notFoundScanCode, setNotFoundScanCode] = useState('');
         const [scanFeedback, setScanFeedback] = useState(null);
         const scanFeedbackTimerRef = useRef(null);
         const [todaySales, setTodaySales] = useState([]);
         const [todaySalesLoading, setTodaySalesLoading] = useState(false);
         const [refreshingProfile, setRefreshingProfile] = useState(false);
 
-        const debouncedSearch = useDebounce(searchTerm, 120);
+        // Flushable Search Engine: 120ms debounce while typing, 0ms instant commit on Search submit or Clear
+        const [effectiveSearch, setEffectiveSearch] = useState('');
+        const searchDebounceTimerRef = useRef(null);
+        const flushSearchNow = useCallback((nextVal) => {
+            if (searchDebounceTimerRef.current) {
+                clearTimeout(searchDebounceTimerRef.current);
+                searchDebounceTimerRef.current = null;
+            }
+            setEffectiveSearch(nextVal !== undefined ? String(nextVal) : searchTerm);
+        }, [searchTerm]);
+
+        useEffect(() => {
+            if (searchDebounceTimerRef.current) {
+                clearTimeout(searchDebounceTimerRef.current);
+                searchDebounceTimerRef.current = null;
+            }
+            if (!searchTerm) {
+                setEffectiveSearch('');
+                return;
+            }
+            searchDebounceTimerRef.current = setTimeout(() => {
+                searchDebounceTimerRef.current = null;
+                setEffectiveSearch(searchTerm);
+            }, 120);
+            return () => {
+                if (searchDebounceTimerRef.current) {
+                    clearTimeout(searchDebounceTimerRef.current);
+                    searchDebounceTimerRef.current = null;
+                }
+            };
+        }, [searchTerm]);
+
         const searchInputRef = useRef(null);
         const scannerBufferRef = useRef('');
         const isVirtualKeyboardEnabledRef = useRef(Boolean(isVirtualKeyboardEnabled));
         const isTogglingKeyboardRef = useRef(false);
         const toggleGuardTimerRef = useRef(null);
         const refocusTimerRef = useRef(null);
+        const [showTouchFallbackKeyboard, setShowTouchFallbackKeyboard] = useState(false);
+        const showTouchFallbackKeyboardRef = useRef(false);
+        const touchFallbackTimerRef = useRef(null);
+        const clearTouchFallbackTimer = useCallback(() => {
+            if (touchFallbackTimerRef.current) {
+                clearTimeout(touchFallbackTimerRef.current);
+                touchFallbackTimerRef.current = null;
+            }
+        }, []);
+        const setTouchFallbackOpen = useCallback((nextOpen) => {
+            const next = Boolean(nextOpen);
+            showTouchFallbackKeyboardRef.current = next;
+            setShowTouchFallbackKeyboard(prev => (prev === next ? prev : next));
+        }, []);
+        const isNativeOsKeyboardOpen = useCallback(() => {
+            if (window.SolarisKeyboardViewport?.isOpen) return true;
+            try {
+                if (Number(navigator.virtualKeyboard?.boundingRect?.height || 0) >= 80) return true;
+            } catch (err) {}
+            return false;
+        }, []);
         const canViewDailySalesSummary = canAccessDailySalesSummary(userProfile);
         const canReviewBankAutoSum = canReviewBankAutoSumWithoutShift(userProfile);
         const hasOwnOpenShift = isShiftOwnedByUser(activeShift, userProfile);
@@ -16128,21 +16948,41 @@
         const syncVirtualKeyboardState = useCallback((enabled) => {
             const next = Boolean(enabled);
             isVirtualKeyboardEnabledRef.current = next;
+            if (!next) {
+                scannerBufferRef.current = '';
+                clearTouchFallbackTimer();
+                setTouchFallbackOpen(false);
+            }
             setIsVirtualKeyboardEnabled(next);
             const el = searchInputRef.current;
             if (el) {
                 el.readOnly = !next;
-                const mode = next ? 'text' : 'none';
+                if (next) {
+                    el.removeAttribute('readonly');
+                    el.tabIndex = 0;
+                    el.setAttribute('tabindex', '0');
+                } else {
+                    el.setAttribute('readonly', '');
+                    el.tabIndex = -1;
+                    el.setAttribute('tabindex', '-1');
+                }
+                const mode = next ? 'search' : 'none';
                 el.inputMode = mode;
                 el.setAttribute('inputmode', mode);
-                if (!next && document.activeElement === el) {
-                    el.blur();
+                if (!next) {
+                    if (document.activeElement === el) {
+                        el.blur();
+                    }
+                    try {
+                        if (navigator.virtualKeyboard && typeof navigator.virtualKeyboard.hide === 'function') {
+                            navigator.virtualKeyboard.hide();
+                        }
+                    } catch (err) {}
                 }
             }
-        }, [setIsVirtualKeyboardEnabled]);
+        }, [setIsVirtualKeyboardEnabled, clearTouchFallbackTimer, setTouchFallbackOpen]);
 
         const isAnyModalOpen = Boolean(
-            modalMsg.show ||
             showPaymentModal ||
             showAddCustomerModal ||
             showSaveTicketModal ||
@@ -16150,6 +16990,8 @@
             showClearConfirm ||
             pendingRestoreTicket ||
             editingCartItem ||
+            modalMsg.show ||
+            Boolean(notFoundScanCode) ||
             completedReceipt ||
             thankYouModalData ||
             showShiftModal ||
@@ -16186,28 +17028,41 @@
                 }
                 return;
             }
-            const doFocus = () => {
-                refocusTimerRef.current = null;
+            const focusNow = () => {
                 if (!isVirtualKeyboardEnabledRef.current || isAnyModalOpenRef.current) return;
                 const el = searchInputRef.current;
-                if (el) {
-                    try { el.focus({ preventScroll: true }); } catch (err) { el.focus(); }
+                if (!el) return;
+                try {
+                    el.focus({ preventScroll: true });
+                } catch (err) {
+                    el.focus();
                 }
             };
             if (immediate) {
-                doFocus();
+                focusNow();
             } else {
-                refocusTimerRef.current = setTimeout(doFocus, 40);
+                refocusTimerRef.current = setTimeout(() => {
+                    refocusTimerRef.current = null;
+                    focusNow();
+                }, 40);
             }
         }, [cancelPendingRefocus]);
 
-        // Strict 1-click ON / 1-click OFF toggle for On-Screen Keyboard (Android Fullscreen flash-free)
+        const closeNotFoundScanModal = useCallback(() => {
+            setNotFoundScanCode('');
+            scannerBufferRef.current = '';
+            syncVirtualKeyboardState(false);
+            isAnyModalOpenRef.current = false;
+            refocusSearchInput(true);
+        }, [syncVirtualKeyboardState, refocusSearchInput]);
+
+        // Strict 1-click ON / 1-click OFF toggle for On-Screen Keyboard (Tablet & Android Fullscreen IME-hardened)
         const handleToggleVirtualKeyboard = useCallback((e) => {
             if (e) {
-                e.preventDefault();
                 e.stopPropagation();
             }
             cancelPendingRefocus();
+            clearTouchFallbackTimer();
             isTogglingKeyboardRef.current = true;
             if (toggleGuardTimerRef.current) {
                 clearTimeout(toggleGuardTimerRef.current);
@@ -16215,17 +17070,23 @@
 
             const nextEnabled = !isVirtualKeyboardEnabledRef.current;
             isVirtualKeyboardEnabledRef.current = nextEnabled;
+            if (!nextEnabled) {
+                setTouchFallbackOpen(false);
+            }
 
             const el = searchInputRef.current;
             if (el) {
                 if (nextEnabled) {
+                    // Synchronously clear readonly & tabindex inside the tap gesture so tablet WebViews accept focus + IME
                     el.readOnly = false;
-                    el.inputMode = 'text';
-                    el.setAttribute('inputmode', 'text');
+                    el.removeAttribute('readonly');
+                    el.tabIndex = 0;
+                    el.setAttribute('tabindex', '0');
+                    el.inputMode = 'search';
+                    el.setAttribute('inputmode', 'search');
                     if (activeMobileTab !== 'products') {
                         setActiveMobileTab('products');
                     }
-                    // Synchronously focus editable input within the tap gesture to open soft keyboard smoothly
                     try {
                         el.focus({ preventScroll: true });
                     } catch (err) {
@@ -16235,33 +17096,129 @@
                         const len = el.value.length;
                         el.setSelectionRange(len, len);
                     } catch (err) {}
+                    try {
+                        if (navigator.virtualKeyboard && typeof navigator.virtualKeyboard.show === 'function') {
+                            navigator.virtualKeyboard.show();
+                        }
+                    } catch (err) {}
                 } else {
                     // Lock input to scanner mode and dismiss Android IME cleanly without triggering extra blur re-renders
+                    scannerBufferRef.current = '';
                     el.inputMode = 'none';
                     el.setAttribute('inputmode', 'none');
                     el.readOnly = true;
+                    el.setAttribute('readonly', '');
+                    el.tabIndex = -1;
+                    el.setAttribute('tabindex', '-1');
                     if (document.activeElement === el) {
                         el.blur();
                     }
+                    try {
+                        if (navigator.virtualKeyboard && typeof navigator.virtualKeyboard.hide === 'function') {
+                            navigator.virtualKeyboard.hide();
+                        }
+                    } catch (err) {}
                 }
             }
 
             setIsVirtualKeyboardEnabled(nextEnabled);
+
+            if (nextEnabled) {
+                // Phase 2B-2: Auto-fallback when a connected USB/Bluetooth barcode scanner suppresses the tablet's OS keyboard
+                touchFallbackTimerRef.current = setTimeout(() => {
+                    touchFallbackTimerRef.current = null;
+                    window.SolarisKeyboardViewport?.update?.();
+                    if (!isVirtualKeyboardEnabledRef.current || isAnyModalOpenRef.current) return;
+                    if (isNativeOsKeyboardOpen()) {
+                        setTouchFallbackOpen(false);
+                        return;
+                    }
+                    setTouchFallbackOpen(true);
+                }, 360);
+            }
 
             // Keep guard active across Android's ~200ms IME slide animation so onBlur never fires a duplicate state update
             toggleGuardTimerRef.current = setTimeout(() => {
                 toggleGuardTimerRef.current = null;
                 isTogglingKeyboardRef.current = false;
             }, 240);
-        }, [cancelPendingRefocus, setIsVirtualKeyboardEnabled, activeMobileTab]);
+        }, [cancelPendingRefocus, clearTouchFallbackTimer, setTouchFallbackOpen, isNativeOsKeyboardOpen, setIsVirtualKeyboardEnabled, activeMobileTab]);
 
         useEffect(() => () => {
             cancelPendingRefocus();
+            clearTouchFallbackTimer();
             if (toggleGuardTimerRef.current) {
                 clearTimeout(toggleGuardTimerRef.current);
                 toggleGuardTimerRef.current = null;
             }
-        }, [cancelPendingRefocus]);
+        }, [cancelPendingRefocus, clearTouchFallbackTimer]);
+        // Phase 4B & 2B-2: Sync back to Barcode Scanner mode on external dismiss & prevent double-keyboard overlap
+        useEffect(() => {
+            const kbEngine = window.SolarisKeyboardViewport;
+            if (!kbEngine || typeof kbEngine.subscribe !== 'function') return;
+
+            let wasKbOpen = Boolean(kbEngine.isOpen);
+            let imeDismissTimer = null;
+
+            const clearDismissTimer = () => {
+                if (imeDismissTimer !== null) {
+                    clearTimeout(imeDismissTimer);
+                    imeDismissTimer = null;
+                }
+            };
+
+            const unsubKb = kbEngine.subscribe((st) => {
+                const isOpenNow = Boolean(st?.isOpen);
+                if (isOpenNow) {
+                    wasKbOpen = true;
+                    clearDismissTimer();
+                    // Native OS keyboard opened: cancel any pending fallback & hide built-in keyboard (zero double-keyboard)
+                    clearTouchFallbackTimer();
+                    setTouchFallbackOpen(false);
+                    return;
+                }
+
+                if (wasKbOpen && !isOpenNow) {
+                    wasKbOpen = false;
+                    if (isTogglingKeyboardRef.current || isAnyModalOpenRef.current) return;
+                    if (!isVirtualKeyboardEnabledRef.current) return;
+
+                    clearDismissTimer();
+                    // 180ms flicker guard prevents Khmer <-> English / Symbol layout switches from closing Keyboard Mode
+                    imeDismissTimer = setTimeout(() => {
+                        imeDismissTimer = null;
+                        if (kbEngine.isOpen) return;
+                        if (isTogglingKeyboardRef.current || isAnyModalOpenRef.current) return;
+                        if (!isVirtualKeyboardEnabledRef.current) return;
+                        const activeEl = document.activeElement;
+                        const isOtherEditable = activeEl &&
+                            activeEl !== document.body &&
+                            activeEl !== searchInputRef.current &&
+                            ((['INPUT', 'TEXTAREA', 'SELECT'].includes(activeEl.tagName) && !activeEl.readOnly) || activeEl.isContentEditable);
+                        if (isOtherEditable) return;
+                        syncVirtualKeyboardState(false);
+                    }, 180);
+                }
+            });
+
+            const onVirtualKbGeometry = () => {
+                if (isNativeOsKeyboardOpen()) {
+                    clearTouchFallbackTimer();
+                    setTouchFallbackOpen(false);
+                }
+            };
+            try {
+                navigator.virtualKeyboard?.addEventListener?.('geometrychange', onVirtualKbGeometry);
+            } catch (err) {}
+
+            return () => {
+                clearDismissTimer();
+                unsubKb();
+                try {
+                    navigator.virtualKeyboard?.removeEventListener?.('geometrychange', onVirtualKbGeometry);
+                } catch (err) {}
+            };
+        }, [syncVirtualKeyboardState, clearTouchFallbackTimer, setTouchFallbackOpen, isNativeOsKeyboardOpen]);
 
         const availableShops = useMemo(
             () => getUserAccessibleShops(shops, userProfile),
@@ -16556,8 +17513,7 @@
         }, [activeShop?.id, authUid]);
 
         // Single-pass pre-indexed catalog for zero-allocation search & filtering across 9,000+ SKUs
-        const { catalogSearchIndex, categoriesList, vendorOptions, vendorCounts } = useMemo(() => {
-            const catSet = new Set(['All']);
+        const { catalogSearchIndex, vendorOptions, vendorCounts } = useMemo(() => {
             const vCounts = new Map();
             vendorNameById.forEach(label => {
                 if (!vCounts.has(label)) vCounts.set(label, 0);
@@ -16566,9 +17522,6 @@
             const index = new Array(products.length);
             for (let i = 0; i < products.length; i++) {
                 const p = products[i];
-                const cat = String(p?.category || p?.categoryName || '').trim();
-                if (cat) catSet.add(cat);
-
                 const vendorLabel = getProductVendorLabel(p, vendorNameById);
                 if (vendorLabel) vCounts.set(vendorLabel, (vCounts.get(vendorLabel) || 0) + 1);
 
@@ -16580,7 +17533,6 @@
                 index[i] = {
                     product: p,
                     id: p?.id || '',
-                    category: cat,
                     vendor: vendorLabel,
                     searchHaystack
                 };
@@ -16589,7 +17541,6 @@
             const sortedVendors = Array.from(vCounts.keys()).sort((a, b) => a.localeCompare(b));
             return {
                 catalogSearchIndex: index,
-                categoriesList: Array.from(catSet),
                 vendorOptions: ['All', ...sortedVendors],
                 vendorCounts: vCounts
             };
@@ -16608,17 +17559,16 @@
         // Reset visible pagination window whenever search or catalog filters change
         useEffect(() => {
             setVisibleLimit(CATALOG_PAGE_STEP);
-        }, [debouncedSearch, selectedVendor, selectedCategory, selectedQuickGroupId, CATALOG_PAGE_STEP]);
+        }, [effectiveSearch, selectedVendor, selectedQuickGroupId, CATALOG_PAGE_STEP]);
 
         const { filteredProducts, totalMatchedProducts } = useMemo(() => {
-            const q = debouncedSearch.trim().toLowerCase();
+            const q = effectiveSearch.trim().toLowerCase();
             const out = [];
             let totalMatched = 0;
             for (let i = 0; i < catalogSearchIndex.length; i++) {
                 const entry = catalogSearchIndex[i];
                 if (activeQuickGroupIdSet && !activeQuickGroupIdSet.has(entry.id)) continue;
                 if (selectedVendor !== 'All' && entry.vendor !== selectedVendor) continue;
-                if (selectedCategory !== 'All' && entry.category !== selectedCategory) continue;
                 if (q && entry.searchHaystack.indexOf(q) === -1) continue;
                 totalMatched += 1;
                 if (out.length < visibleLimit) {
@@ -16626,7 +17576,7 @@
                 }
             }
             return { filteredProducts: out, totalMatchedProducts: totalMatched };
-        }, [catalogSearchIndex, activeQuickGroupIdSet, selectedVendor, selectedCategory, debouncedSearch, visibleLimit]);
+        }, [catalogSearchIndex, activeQuickGroupIdSet, selectedVendor, effectiveSearch, visibleLimit]);
 
         const remainingCatalogCount = Math.max(0, totalMatchedProducts - filteredProducts.length);
 
@@ -16942,50 +17892,175 @@
             refocusSearchInput();
         };
 
-        const submitBarcodeOrSearch = useCallback((rawInput) => {
+        const submitBarcodeOrSearch = useCallback((rawInput, source = 'scanner') => {
             const rawVal = String(rawInput ?? '').trim();
             if (!rawVal) return false;
-
-            if (!hasOwnOpenShift) {
-                scannerBufferRef.current = '';
-                setSearchTerm('');
-                showScanToast('Please open your own shift before scanning items.', 'info');
-                setShowShiftModal(true);
-                return false;
-            }
+            const isKeyboardSearch = source === 'keyboard';
+            flushSearchNow(rawVal);
 
             const qLow = rawVal.toLowerCase();
             const qCompact = qLow.replace(/[\s\-]/g, '');
             const qNumStripped = /^\d{8,}$/.test(qCompact) ? qCompact.replace(/^0+/, '') : '';
 
-            let matched = barcodeIndex.exactMap.get(qLow)
+            const exactMatched = barcodeIndex.exactMap.get(qLow)
                 || barcodeIndex.compactMap.get(qCompact)
                 || (qNumStripped ? barcodeIndex.numericStrippedMap.get(qNumStripped) : null);
 
-            if (!matched && filteredProducts.length === 1) {
-                matched = filteredProducts[0];
+            if (exactMatched) {
+                if (!hasOwnOpenShift) {
+                    scannerBufferRef.current = '';
+                    setSearchTerm('');
+                    flushSearchNow('');
+                    showScanToast('Please open your own shift before scanning items.', 'info');
+                    setShowShiftModal(true);
+                    return false;
+                }
+                addToCart(exactMatched);
+                scannerBufferRef.current = '';
+                setSearchTerm('');
+                flushSearchNow('');
+                if (isKeyboardSearch) {
+                    syncVirtualKeyboardState(false);
+                }
+                return true;
             }
 
-            if (matched) {
-                addToCart(matched);
+            // Virtual Keyboard Mode: filter & display matching products instead of throwing false "not found"
+            if (isKeyboardSearch) {
+                let filteredMatchCount = 0;
+                let allCatalogMatchCount = 0;
+                const hasActiveFilter = Boolean(activeQuickGroupIdSet || selectedVendor !== 'All');
+
+                for (let i = 0; i < catalogSearchIndex.length; i++) {
+                    const entry = catalogSearchIndex[i];
+                    if (entry.searchHaystack.indexOf(qLow) === -1) continue;
+                    allCatalogMatchCount += 1;
+                    if (activeQuickGroupIdSet && !activeQuickGroupIdSet.has(entry.id)) continue;
+                    if (selectedVendor !== 'All' && entry.vendor !== selectedVendor) continue;
+                    filteredMatchCount += 1;
+                }
+
+                if (filteredMatchCount > 0) {
+                    scannerBufferRef.current = '';
+                    syncVirtualKeyboardState(false);
+                    return true;
+                }
+
+                if (hasActiveFilter && allCatalogMatchCount > 0) {
+                    setSelectedVendor('All');
+                    setSelectedQuickGroupId('');
+                    scannerBufferRef.current = '';
+                    syncVirtualKeyboardState(false);
+                    showScanToast(
+                        `Cleared filters — showing ${allCatalogMatchCount} match${allCatalogMatchCount === 1 ? '' : 'es'} for "${rawVal}"`,
+                        'info'
+                    );
+                    return true;
+                }
+
                 scannerBufferRef.current = '';
-                setSearchTerm('');
-                return true;
-            } else {
-                showScanToast(`Product not found for "${rawVal}"`, 'error');
-                scannerBufferRef.current = '';
-                setSearchTerm('');
+                showScanToast(`No products found for "${rawVal}"`, 'error');
                 return false;
             }
-        }, [hasOwnOpenShift, setShowShiftModal, barcodeIndex, filteredProducts, addToCart, showScanToast]);
+
+            // Hardware Barcode Scanner Mode
+            if (!hasOwnOpenShift) {
+                scannerBufferRef.current = '';
+                setSearchTerm('');
+                flushSearchNow('');
+                showScanToast('Please open your own shift before scanning items.', 'info');
+                setShowShiftModal(true);
+                return false;
+            }
+
+            if (filteredProducts.length === 1) {
+                addToCart(filteredProducts[0]);
+                scannerBufferRef.current = '';
+                setSearchTerm('');
+                flushSearchNow('');
+                return true;
+            }
+
+            setNotFoundScanCode(rawVal);
+            scannerBufferRef.current = '';
+            setSearchTerm('');
+            flushSearchNow('');
+            return false;
+        }, [
+            hasOwnOpenShift,
+            setShowShiftModal,
+            barcodeIndex,
+            catalogSearchIndex,
+            activeQuickGroupIdSet,
+            selectedVendor,
+            filteredProducts,
+            addToCart,
+            showScanToast,
+            flushSearchNow,
+            syncVirtualKeyboardState
+        ]);
+
+        const lastSearchSubmitAtRef = useRef(0);
+
+        const triggerSearchSubmitOnce = useCallback((rawInput, source) => {
+            const now = Date.now();
+            if (now - lastSearchSubmitAtRef.current < 180) return;
+            lastSearchSubmitAtRef.current = now;
+
+            const rawVal = String(rawInput ?? '').trim();
+            if (!rawVal) {
+                if (source === 'keyboard') syncVirtualKeyboardState(false);
+                return;
+            }
+            submitBarcodeOrSearch(rawVal, source);
+        }, [submitBarcodeOrSearch, syncVirtualKeyboardState]);
+
+        const handleSearchFormSubmit = useCallback((e) => {
+            e.preventDefault();
+            const domVal = searchInputRef.current ? searchInputRef.current.value : searchTerm;
+            triggerSearchSubmitOnce(domVal, isVirtualKeyboardEnabledRef.current ? 'keyboard' : 'scanner');
+        }, [searchTerm, triggerSearchSubmitOnce]);
 
         const handleSearchKeyDown = (e) => {
-            if (e.key !== 'Enter') return;
-            const rawVal = String(e.currentTarget.value ?? searchTerm ?? '').trim();
-            if (!rawVal) return;
+            if (e.key !== 'Enter' && e.key !== 'Search' && e.keyCode !== 13) return;
+            const rawVal = String(e.currentTarget?.value ?? searchTerm);
             e.preventDefault();
-            submitBarcodeOrSearch(rawVal);
+            triggerSearchSubmitOnce(rawVal, isVirtualKeyboardEnabledRef.current ? 'keyboard' : 'scanner');
         };
+
+        // Phase 2B-3: Built-In POS Touch Keyboard Action Handlers (Auto-Fallback for Tablet + HID Scanner)
+        const handleTouchKbInsert = useCallback((ch) => {
+            const charStr = String(ch || '');
+            if (!charStr) return;
+            setSearchTerm(prev => {
+                const next = `${prev || ''}${charStr}`;
+                scannerBufferRef.current = next;
+                return next;
+            });
+        }, []);
+
+        const handleTouchKbBackspace = useCallback(() => {
+            setSearchTerm(prev => {
+                const next = String(prev || '').slice(0, -1);
+                scannerBufferRef.current = next;
+                return next;
+            });
+        }, []);
+
+        const handleTouchKbClear = useCallback(() => {
+            scannerBufferRef.current = '';
+            setSearchTerm('');
+            flushSearchNow('');
+        }, [flushSearchNow]);
+
+        const handleTouchKbSearch = useCallback(() => {
+            const domVal = searchInputRef.current ? searchInputRef.current.value : searchTerm;
+            triggerSearchSubmitOnce(domVal, 'keyboard');
+        }, [searchTerm, triggerSearchSubmitOnce]);
+
+        const handleTouchKbClose = useCallback(() => {
+            syncVirtualKeyboardState(false);
+        }, [syncVirtualKeyboardState]);
 
         // Focus-free Global Hardware Barcode Scanner Listener (prevents OS soft keyboard from popping up during scans)
         useEffect(() => {
@@ -17005,7 +18080,7 @@
                     if (buffered) {
                         e.preventDefault();
                         e.stopPropagation();
-                        submitBarcodeOrSearch(buffered);
+                        submitBarcodeOrSearch(buffered, 'scanner');
                     }
                     return;
                 }
@@ -17404,6 +18479,45 @@
                         refocusSearchInput(true);
                     }}
                 />
+                {Boolean(notFoundScanCode) && (
+                    <Modal
+                        show={true}
+                        onClose={closeNotFoundScanModal}
+                        maxWidth="max-w-sm"
+                        zIndexClass="z-[240]"
+                    >
+                        <ModalHeader title="Product Not Found" onClose={closeNotFoundScanModal} />
+                        <ModalBody>
+                            <div className="text-center space-y-3 py-1">
+                                <div className="w-14 h-14 rounded-2xl bg-amber-500/15 border border-amber-500/40 text-amber-400 flex items-center justify-center mx-auto shadow-inner">
+                                    <i className="fas fa-barcode text-2xl"></i>
+                                </div>
+                                <div className="space-y-1">
+                                    <div className="text-[11px] font-bold uppercase tracking-wider text-slate-400">
+                                        Scanned Barcode / Code
+                                    </div>
+                                    <div className="inline-block px-3.5 py-1.5 rounded-xl bg-slate-900 border border-slate-700 font-mono font-black text-sm sm:text-base text-amber-300 break-all">
+                                        {notFoundScanCode}
+                                    </div>
+                                </div>
+                                <p className="text-xs sm:text-sm text-slate-200 leading-relaxed">
+                                    This scanned item is not found in the POS catalog. Please immediately inform or contact your <strong className="text-amber-300">Shop Manager</strong> or <strong className="text-amber-300">Supervisor</strong> to fix this issue.
+                                </p>
+                            </div>
+                        </ModalBody>
+                        <ModalFooter>
+                            <button
+                                type="button"
+                                autoFocus
+                                onClick={closeNotFoundScanModal}
+                                className="w-full py-2.5 px-5 rounded-xl bg-amber-500 hover:bg-amber-400 text-slate-950 font-black text-xs sm:text-sm flex items-center justify-center gap-2 shadow-lg shadow-amber-950/30 transition active:scale-95"
+                            >
+                                <i className="fas fa-check-circle"></i>
+                                <span>OK, Got It</span>
+                            </button>
+                        </ModalFooter>
+                    </Modal>
+                )}
                 <ConfirmationModal
                     show={showClearConfirm}
                     title="Clear Cart?"
@@ -17681,13 +18795,18 @@
                                     ))}
                                 </select>
                             )}
-                            <div className="relative flex-1 min-w-[180px]" data-search-control="true">
+                            <form
+                                action="."
+                                onSubmit={handleSearchFormSubmit}
+                                className="relative flex-1 min-w-[180px]"
+                                data-search-control="true"
+                            >
                                 <input
                                     ref={searchInputRef}
-                                    type="text"
+                                    type="search"
                                     readOnly={!isVirtualKeyboardEnabled}
                                     tabIndex={isVirtualKeyboardEnabled ? 0 : -1}
-                                    inputMode={isVirtualKeyboardEnabled ? 'text' : 'none'}
+                                    inputMode={isVirtualKeyboardEnabled ? 'search' : 'none'}
                                     enterKeyHint="search"
                                     autoComplete="off"
                                     autoCorrect="off"
@@ -17718,14 +18837,22 @@
                                         if (isTogglingKeyboardRef.current || isAnyModalOpenRef.current) return;
                                         setTimeout(() => {
                                             if (isTogglingKeyboardRef.current || isAnyModalOpenRef.current) return;
-                                            if (isVirtualKeyboardEnabledRef.current) {
-                                                // Cleanly return to Barcode Scanner mode once the user dismisses the soft keyboard or taps away
-                                                syncVirtualKeyboardState(false);
+                                            if (!isVirtualKeyboardEnabledRef.current) return;
+                                            // Phase 2C: Keep built-in POS Touch Keyboard open while tapping keys or browsing catalog unless another editable input (e.g. Customer Search) takes focus
+                                            if (showTouchFallbackKeyboardRef.current) {
+                                                const activeEl = document.activeElement;
+                                                const isOtherEditable = activeEl &&
+                                                    activeEl !== document.body &&
+                                                    activeEl !== searchInputRef.current &&
+                                                    ((['INPUT', 'TEXTAREA', 'SELECT'].includes(activeEl.tagName) && !activeEl.readOnly) || activeEl.isContentEditable);
+                                                if (!isOtherEditable) return;
                                             }
+                                            // Cleanly return to Barcode Scanner mode once the user dismisses the soft keyboard or taps away
+                                            syncVirtualKeyboardState(false);
                                         }, 50);
                                     }}
                                     placeholder={isVirtualKeyboardEnabled ? 'Type product name, code, or barcode...' : 'Ready for Barcode Scan (tap Keyboard button to type)...'}
-                                    className={`w-full h-10 bg-slate-900 text-white pl-9 pr-9 rounded-xl border outline-none text-xs sm:text-sm font-medium ${
+                                    className={`pos-search-input w-full h-10 bg-slate-900 text-white pl-9 pr-9 rounded-xl border outline-none text-xs sm:text-sm font-medium ${
                                         isVirtualKeyboardEnabled
                                             ? 'border-blue-500 ring-1 ring-blue-500/40'
                                             : 'border-slate-700 cursor-default'
@@ -17740,6 +18867,7 @@
                                             onClick={() => {
                                                 scannerBufferRef.current = '';
                                                 setSearchTerm('');
+                                                flushSearchNow('');
                                                 if (isVirtualKeyboardEnabledRef.current && searchInputRef.current) {
                                                     try { searchInputRef.current.focus({ preventScroll: true }); } catch (err) { searchInputRef.current.focus(); }
                                                 }
@@ -17751,7 +18879,7 @@
                                         </button>
                                     </div>
                                 )}
-                            </div>
+                            </form>
 
                             {/* On-Screen Keyboard Toggle (Relocated after Barcode & Product Search Box) */}
                             <button
@@ -17778,9 +18906,9 @@
                             <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar flex-1 min-w-0 py-0.5">
                                 {/* Merged Master Filter: All Products (Count) + Vendors */}
                                 {(() => {
-                                    const isAllMasterActive = selectedVendor === 'All' && !selectedQuickGroupId && selectedCategory === 'All';
+                                    const isAllMasterActive = selectedVendor === 'All' && !selectedQuickGroupId;
                                     const isVendorActive = selectedVendor !== 'All';
-                                    const masterFilterValue = (selectedQuickGroupId || (selectedVendor === 'All' && selectedCategory !== 'All'))
+                                    const masterFilterValue = selectedQuickGroupId
                                         ? '__FILTERED__'
                                         : selectedVendor;
                                     return (
@@ -17795,7 +18923,6 @@
                                                     if (val === 'All') {
                                                         setSelectedVendor('All');
                                                         setSelectedQuickGroupId('');
-                                                        setSelectedCategory('All');
                                                     } else {
                                                         setSelectedVendor(val);
                                                         setSelectedQuickGroupId('');
@@ -17851,7 +18978,6 @@
                                                     } else {
                                                         setSelectedQuickGroupId(group.id);
                                                         setSelectedVendor('All');
-                                                        setSelectedCategory('All');
                                                     }
                                                     refocusSearchInput(true);
                                                 }}
@@ -17922,30 +19048,6 @@
                                 </button>
                             </div>
                         </div>
-
-                        {/* Secondary Category Filter Pills (shown only if catalog has categories) */}
-                        {categoriesList.length > 1 && (
-                            <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar shrink-0 pb-0.5">
-                                {categoriesList.filter(cat => cat !== 'All').map(cat => (
-                                    <button
-                                        key={cat}
-                                        type="button"
-                                        onClick={() => {
-                                            setSelectedCategory(prev => prev === cat ? 'All' : cat);
-                                            setSelectedQuickGroupId('');
-                                            refocusSearchInput(true);
-                                        }}
-                                        className={`px-3 py-1 rounded-lg text-[11px] font-bold whitespace-nowrap border transition ${
-                                            selectedCategory === cat && !selectedQuickGroupId
-                                                ? 'bg-blue-600 text-white border-blue-400'
-                                                : 'bg-slate-900/80 text-slate-400 border-slate-800 hover:text-white'
-                                        }`}
-                                    >
-                                        {cat}
-                                    </button>
-                                ))}
-                            </div>
-                        )}
 
                         {scanFeedback && (
                             <div className={`px-3 py-2 rounded-xl border text-xs font-bold flex items-center justify-between gap-2 shrink-0 animate-fade-in-up ${
@@ -18024,13 +19126,13 @@
                                     <div className="h-full flex flex-col items-center justify-center text-slate-500 py-12 space-y-2.5">
                                         <i className="fas fa-search text-3xl opacity-40"></i>
                                         <p className="text-sm font-semibold text-slate-300">No products match your current filter</p>
-                                        {(searchTerm || selectedCategory !== 'All' || selectedVendor !== 'All' || selectedQuickGroupId) && (
+                                        {(searchTerm || selectedVendor !== 'All' || selectedQuickGroupId) && (
                                             <button
                                                 type="button"
                                                 onClick={() => {
                                                     scannerBufferRef.current = '';
                                                     setSearchTerm('');
-                                                    setSelectedCategory('All');
+                                                    flushSearchNow('');
                                                     setSelectedVendor('All');
                                                     setSelectedQuickGroupId('');
                                                 }}
@@ -18467,8 +19569,19 @@
                     </div>
                 </div>
 
+                {/* Phase 2C: Auto-Fallback Built-In POS Touch Keyboard (Appears only when HID Barcode Scanner suppresses tablet OS IME) */}
+                <POSTouchKeyboard
+                    visible={showTouchFallbackKeyboard && isVirtualKeyboardEnabled && !isAnyModalOpen}
+                    value={searchTerm}
+                    onInsert={handleTouchKbInsert}
+                    onBackspace={handleTouchKbBackspace}
+                    onClear={handleTouchKbClear}
+                    onSearch={handleTouchKbSearch}
+                    onClose={handleTouchKbClose}
+                />
+
                 {/* MOBILE STICKY FOOTER BAR (Catalog • Cart Ticket • Direct Checkout / Open My Shift) */}
-                <div className="md:hidden shrink-0 bg-slate-900 border-t border-slate-700/90 px-2.5 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] shadow-[0_-8px_24px_rgba(0,0,0,0.45)] z-30">
+                <div className={`${showTouchFallbackKeyboard && isVirtualKeyboardEnabled && !isAnyModalOpen ? 'hidden' : ''} md:hidden shrink-0 bg-slate-900 border-t border-slate-700/90 px-2.5 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] shadow-[0_-8px_24px_rgba(0,0,0,0.45)] z-30`}>
                     <div className="grid grid-cols-12 gap-1.5 items-center">
                         {/* 1. Catalog Tab */}
                         <button
@@ -21579,6 +22692,39 @@
         useEffect(() => {
             window.SolarisKeepAwakeManager?.start?.();
         }, []);
+
+        // Phase 3: Sync Cashier Voice Announcement Preferences (Speed / Language / On-Off) with User Profile in Cloud
+        useEffect(() => {
+            if (!window.SolarisVoiceAnnouncer) return;
+            if (userProfile?.voiceSettings) {
+                window.SolarisVoiceAnnouncer.applyFromUserProfile(userProfile.voiceSettings);
+            }
+        }, [userProfile?.uid, userProfile?.voiceSettings]);
+
+        useEffect(() => {
+            const announcer = window.SolarisVoiceAnnouncer;
+            if (!announcer || typeof announcer.setProfileSyncHandler !== 'function') return;
+            if (!authUid || !userProfile?.uid) {
+                announcer.setProfileSyncHandler(null);
+                return;
+            }
+            const uid = userProfile.uid;
+            announcer.setProfileSyncHandler(async (voiceSettings) => {
+                try {
+                    await db.collection('users').doc(uid).set({ voiceSettings }, { merge: true });
+                    try {
+                        const cached = JSON.parse(localStorage.getItem('solaris_pos_standalone_profile_v1') || 'null');
+                        if (cached && cached.uid === uid) {
+                            localStorage.setItem('solaris_pos_standalone_profile_v1', JSON.stringify({ ...cached, voiceSettings }));
+                        }
+                    } catch (e) {}
+                    return true;
+                } catch (err) {
+                    return false;
+                }
+            });
+            return () => announcer.setProfileSyncHandler(null);
+        }, [authUid, userProfile?.uid]);
 
         // Subscribe to Invoice Counter & Recover Active Open Shift (User-Scoped Cache + Concurrent Multi-Cashier Sync)
         useEffect(() => {
