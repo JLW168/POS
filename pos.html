@@ -661,75 +661,61 @@
                         changed = true;
                     }
                 }
-                if (remoteTs > this.updatedAt) {
-                    this.updatedAt = remoteTs;
-                }
+                if (remoteTs > 0) this.updatedAt = remoteTs;
                 this.profileSyncStatus = 'synced';
-                if (changed || remoteTs > 0) {
-                    this.savePreferences(false);
+                if (changed) {
+                    this.saveSettings(false);
+                } else {
+                    this.notify();
                 }
-                this.notify();
                 return changed;
             },
 
-            savePreferences(syncCloud = true) {
-                if (syncCloud) {
-                    this.updatedAt = Date.now();
-                }
-                try {
-                    localStorage.setItem(this.STORAGE_KEY, JSON.stringify({
-                        enabled: this.enabled,
-                        lang: this.lang,
-                        rate: this.rate,
-                        updatedAt: this.updatedAt
-                    }));
-                } catch (e) {}
-                if (syncCloud) {
-                    this.scheduleProfileSync();
-                }
-            },
-
-            loadPreferences() {
+            loadSettings() {
                 try {
                     const raw = JSON.parse(localStorage.getItem(this.STORAGE_KEY) || 'null');
                     if (raw && typeof raw === 'object') {
                         if (typeof raw.enabled === 'boolean') this.enabled = raw.enabled;
                         if (this.VALID_LANGS.includes(raw.lang)) this.lang = raw.lang;
-                        if (raw.rate !== undefined && raw.rate !== null) {
-                            this.rate = this.clampRate(raw.rate);
-                        }
-                        if (Number(raw.updatedAt) > 0) {
-                            this.updatedAt = Number(raw.updatedAt);
-                        }
+                        if (raw.rate !== undefined && raw.rate !== null) this.rate = this.clampRate(raw.rate);
+                        if (Number(raw.updatedAt) > 0) this.updatedAt = Number(raw.updatedAt);
                     }
                 } catch (e) {}
             },
 
-            setEnabled(flag) {
-                this.enabled = Boolean(flag);
-                this.savePreferences(true);
-                if (!this.enabled) this.stop();
+            saveSettings(syncCloud = true) {
+                try {
+                    localStorage.setItem(this.STORAGE_KEY, JSON.stringify({
+                        enabled: this.enabled,
+                        lang: this.lang,
+                        rate: this.rate,
+                        updatedAt: this.updatedAt || Date.now()
+                    }));
+                } catch (e) {}
                 this.notify();
+                if (syncCloud) this.scheduleProfileSync();
             },
 
             toggleEnabled() {
-                this.unlockAudio();
-                this.setEnabled(!this.enabled);
+                this.enabled = !this.enabled;
+                this.updatedAt = Date.now();
+                if (!this.enabled) this.stop();
+                this.saveSettings(true);
             },
 
             setLanguage(nextLang) {
-                const normalized = this.VALID_LANGS.includes(nextLang) ? nextLang : 'km';
-                this.lang = normalized;
-                this.savePreferences(true);
-                this.notify();
+                if (!this.VALID_LANGS.includes(nextLang) || nextLang === this.lang) return;
+                this.lang = nextLang;
+                this.updatedAt = Date.now();
+                this.saveSettings(true);
             },
 
             setRate(nextRate) {
                 const clamped = this.clampRate(nextRate);
-                if (clamped === this.rate) return;
+                if (Math.abs(clamped - this.rate) < 0.001) return;
                 this.rate = clamped;
-                this.savePreferences(true);
-                this.notify();
+                this.updatedAt = Date.now();
+                this.saveSettings(true);
             },
 
             increaseRate() {
@@ -744,692 +730,400 @@
                 this.setRate(this.DEFAULT_RATE);
             },
 
-            // Unlock AudioContext + single reusable <audio> element during a user gesture (required by Chrome v157 Android & Huawei MatePad)
+            refreshVoices() {
+                if (!this.hasSpeechSynthesis()) return;
+                try {
+                    const list = window.speechSynthesis.getVoices() || [];
+                    this._voices = list;
+                    if (list.length > 0) this.voicesLoaded = true;
+                    this.hasKhmerVoice = list.some(v => String(v.lang || '').toLowerCase().startsWith('km'));
+                    if (!this.isSpeaking) {
+                        this.activeEngine = this.hasKhmerVoice ? 'Device Khmer TTS' : (list.length > 0 ? 'Hybrid Cloud/Web TTS' : 'Cloud Audio TTS');
+                    }
+                    this.notify();
+                } catch (e) {}
+            },
+
+            pickVoice(langPrefix) {
+                const target = String(langPrefix || 'en').toLowerCase();
+                const matches = (this._voices || []).filter(v => String(v.lang || '').toLowerCase().startsWith(target));
+                if (matches.length === 0) return null;
+                const female = matches.find(v => /female|sreymom|piseth|google|samantha|zira|jenny|aria/i.test(String(v.name || '')));
+                return female || matches[0];
+            },
+
             unlockAudio() {
-                let unlockedNow = false;
+                if (this.audioUnlocked) return true;
                 try {
                     const AudioCtx = window.AudioContext || window.webkitAudioContext;
                     if (AudioCtx) {
                         if (!this._audioCtx || this._audioCtx.state === 'closed') {
                             this._audioCtx = new AudioCtx();
                         }
-                        if (this._audioCtx.state === 'suspended' && typeof this._audioCtx.resume === 'function') {
+                        if (this._audioCtx.state === 'suspended') {
                             this._audioCtx.resume().catch(() => {});
                         }
-                        unlockedNow = true;
                     }
-                } catch (e) {}
-
-                try {
                     if (typeof window.Audio !== 'undefined') {
                         if (!this._sharedAudio) {
                             this._sharedAudio = new Audio();
                             this._sharedAudio.preload = 'auto';
-                            this._sharedAudio.setAttribute('playsinline', '');
-                            this._sharedAudio.setAttribute('webkit-playsinline', '');
                         }
-                        if (!this.isSpeaking && !this._activeAudio) {
-                            const audio = this._sharedAudio;
-                            const silentUri = this.SILENT_WAV_DATA_URI;
-                            audio.muted = true;
-                            audio.src = silentUri;
-                            const p = audio.play();
-                            if (p && typeof p.then === 'function') {
-                                p.then(() => {
-                                    try {
-                                        // Only reset if real TTS playback has NOT already taken over _sharedAudio
-                                        if (!this._activeAudio && audio.src === silentUri) {
-                                            audio.pause();
-                                            audio.currentTime = 0;
-                                            audio.muted = false;
-                                            audio.volume = this.volume;
-                                        }
-                                    } catch (e) {}
-                                }).catch(() => {
-                                    try {
-                                        if (!this._activeAudio) audio.muted = false;
-                                    } catch (e) {}
-                                });
-                            } else {
-                                audio.muted = false;
-                            }
+                        this._sharedAudio.src = this.SILENT_WAV_DATA_URI;
+                        this._sharedAudio.volume = 0.01;
+                        const p = this._sharedAudio.play();
+                        if (p && typeof p.then === 'function') {
+                            p.then(() => {
+                                this._sharedAudio.pause();
+                                this._sharedAudio.volume = this.volume;
+                                this.audioUnlocked = true;
+                                this.notify();
+                            }).catch(() => {});
+                        } else {
+                            this.audioUnlocked = true;
+                            this.notify();
                         }
-                        unlockedNow = true;
-                    }
-                } catch (e) {}
-
-                if (this.hasSpeechSynthesis()) {
-                    try {
-                        this.refreshVoices();
-                        if (window.speechSynthesis.paused) window.speechSynthesis.resume();
-                    } catch (e) {}
-                }
-
-                if (unlockedNow && !this.audioUnlocked) {
-                    this.audioUnlocked = true;
-                    this.notify();
-                }
-                return this.audioUnlocked;
-            },
-
-            // Guaranteed audible confirmation chime fallback when device TTS & cloud TTS are both unreachable
-            playFallbackChime() {
-                try {
-                    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-                    if (!AudioCtx) return false;
-                    if (!this._audioCtx || this._audioCtx.state === 'closed') {
-                        this._audioCtx = new AudioCtx();
-                    }
-                    const ctx = this._audioCtx;
-                    if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
-                        ctx.resume().catch(() => {});
-                    }
-                    const playTone = (freq, start, dur) => {
-                        const osc = ctx.createOscillator();
-                        const gain = ctx.createGain();
-                        osc.type = 'triangle';
-                        osc.frequency.setValueAtTime(freq, ctx.currentTime + start);
-                        gain.gain.setValueAtTime(0.24, ctx.currentTime + start);
-                        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + start + dur);
-                        osc.connect(gain);
-                        gain.connect(ctx.destination);
-                        osc.start(ctx.currentTime + start);
-                        osc.stop(ctx.currentTime + start + dur);
-                    };
-                    playTone(880, 0, 0.16);
-                    playTone(1174.66, 0.14, 0.22);
-                    playTone(1567.98, 0.30, 0.36);
-                    this.activeEngine = 'Chime Fallback';
-                    this.notify();
-                    return true;
-                } catch (e) {
-                    return false;
-                }
-            },
-
-            refreshVoices() {
-                if (!this.hasSpeechSynthesis()) return;
-                try {
-                    const list = window.speechSynthesis.getVoices() || [];
-                    if (list.length > 0) {
-                        this._voices = list;
-                        this.voicesLoaded = true;
-                        this.hasKhmerVoice = list.some(v => {
-                            const l = String(v.lang || '').toLowerCase();
-                            const n = String(v.name || '').toLowerCase();
-                            return l.startsWith('km') || n.includes('khmer') || n.includes('cambodia') || n.includes('sreymom');
-                        });
+                    } else {
+                        this.audioUnlocked = true;
                         this.notify();
                     }
                 } catch (e) {}
-            },
-
-            // Prioritize clear, polite, professional Female / Lady voices for Khmer & English
-            pickBestVoice(targetLang) {
-                if (!this._voices.length) this.refreshVoices();
-                const voices = this._voices || [];
-
-                if (targetLang === 'km') {
-                    const kmVoices = voices.filter(v => {
-                        const l = String(v.lang || '').toLowerCase();
-                        const n = String(v.name || '').toLowerCase();
-                        return l.startsWith('km') || n.includes('khmer') || n.includes('cambodia') || n.includes('sreymom');
-                    });
-                    if (!kmVoices.length) return null;
-                    const isMaleKm = (v) => /\b(piseth|male|man|boy)\b/i.test(String(v.name || ''));
-                    const isFemaleKm = (v) => /\b(sreymom|female|woman|lady|girl)\b/i.test(String(v.name || ''));
-
-                    return (
-                        kmVoices.find(v => /sreymom/i.test(v.name || '')) ||
-                        kmVoices.find(v => isFemaleKm(v) && !isMaleKm(v)) ||
-                        kmVoices.find(v => /google/i.test(v.name || '') && !isMaleKm(v)) ||
-                        kmVoices.find(v => !isMaleKm(v)) ||
-                        kmVoices[0] ||
-                        null
-                    );
-                }
-
-                // English Female / Lady voice priority
-                const enVoices = voices.filter(v => String(v.lang || '').toLowerCase().startsWith('en'));
-                if (!enVoices.length) return null;
-                const isMaleEn = (v) => /\b(david|mark|george|daniel|alex|fred|guy|ryan|christopher|eric|andrew|brian|roger|steffan|male)\b/i.test(String(v.name || ''));
-                const isFemaleEn = (v) => /\b(aria|jenny|samantha|ava|emma|sonia|libby|zira|susan|hazel|victoria|karen|moira|tessa|fiona|allison|serena|kate|female|woman|lady)\b/i.test(String(v.name || ''));
-
-                return (
-                    enVoices.find(v => String(v.lang || '').toLowerCase() === 'en-us' && isFemaleEn(v) && /natural|online|google|samantha|aria|jenny/i.test(v.name || '')) ||
-                    enVoices.find(v => String(v.lang || '').toLowerCase() === 'en-us' && isFemaleEn(v)) ||
-                    enVoices.find(v => isFemaleEn(v) && !isMaleEn(v)) ||
-                    enVoices.find(v => String(v.lang || '').toLowerCase() === 'en-us' && !isMaleEn(v)) ||
-                    enVoices.find(v => !isMaleEn(v)) ||
-                    enVoices[0] ||
-                    null
-                );
-            },
-
-            formatNumberWithCommas(num) {
-                const n = Math.round(Number(num) || 0);
-                return n.toLocaleString('en-US');
-            },
-
-            // Convert integer amounts into natural Cambodian Khmer spoken words
-            numberToKhmerWords(rawNum) {
-                let n = Math.round(Math.abs(Number(rawNum) || 0));
-                if (n === 0) return 'សូន្យ';
-
-                const digits = ['', 'មួយ', 'ពីរ', 'បី', 'បួន', 'ប្រាំ', 'ប្រាំមួយ', 'ប្រាំពីរ', 'ប្រាំបី', 'ប្រាំបួន'];
-                const tens = ['', 'ដប់', 'ម្ភៃ', 'សាមសិប', 'សែសិប', 'ហាសិប', 'ហុកសិប', 'ចិតសិប', 'ប៉ែតសិប', 'កៅសិប'];
-                const parts = [];
-
-                const millions = Math.floor(n / 1000000);
-                if (millions > 0) {
-                    parts.push(`${this.numberToKhmerWords(millions)}លាន`);
-                    n %= 1000000;
-                }
-                const hundredThousands = Math.floor(n / 100000);
-                if (hundredThousands > 0) {
-                    parts.push(`${digits[hundredThousands]}សែន`);
-                    n %= 100000;
-                }
-                const tenThousands = Math.floor(n / 10000);
-                if (tenThousands > 0) {
-                    parts.push(`${digits[tenThousands]}ម៉ឺន`);
-                    n %= 10000;
-                }
-                const thousands = Math.floor(n / 1000);
-                if (thousands > 0) {
-                    parts.push(`${digits[thousands]}ពាន់`);
-                    n %= 1000;
-                }
-                const hundreds = Math.floor(n / 100);
-                if (hundreds > 0) {
-                    parts.push(`${digits[hundreds]}រយ`);
-                    n %= 100;
-                }
-                const ten = Math.floor(n / 10);
-                const one = n % 10;
-                if (ten > 0) {
-                    parts.push(one > 0 ? `${tens[ten]}${digits[one]}` : tens[ten]);
-                } else if (one > 0) {
-                    parts.push(digits[one]);
-                }
-
-                return parts.join(' ');
-            },
-
-            formatUsdToKhmerWords(amountUsd) {
-                const fixed = Math.max(0, Number(amountUsd) || 0).toFixed(2);
-                const [dStr, cStr] = fixed.split('.');
-                const dollars = parseInt(dStr, 10) || 0;
-                const cents = parseInt(cStr, 10) || 0;
-                if (dollars > 0 && cents > 0) {
-                    return `${this.numberToKhmerWords(dollars)} ដុល្លារ ${this.numberToKhmerWords(cents)} សេន`;
-                }
-                if (dollars > 0) {
-                    return `${this.numberToKhmerWords(dollars)} ដុល្លារ`;
-                }
-                return `${this.numberToKhmerWords(cents)} សេន`;
-            },
-
-            formatUsdToEnglishWords(amountUsd) {
-                const fixed = Math.max(0, Number(amountUsd) || 0).toFixed(2);
-                const [dStr, cStr] = fixed.split('.');
-                const dollars = parseInt(dStr, 10) || 0;
-                const cents = parseInt(cStr, 10) || 0;
-                const dollarWord = dollars === 1 ? 'dollar' : 'dollars';
-                const centWord = cents === 1 ? 'cent' : 'cents';
-                if (dollars > 0 && cents > 0) {
-                    return `${this.formatNumberWithCommas(dollars)} ${dollarWord} and ${cents} ${centWord}`;
-                }
-                if (dollars > 0) {
-                    return `${this.formatNumberWithCommas(dollars)} ${dollarWord}`;
-                }
-                return `${cents} ${centWord}`;
-            },
-
-            extractAnnouncementMoneyInfo(info = {}) {
-                const cur = String(info.currency || 'KHR').toUpperCase();
-                const isUsd = cur === 'USD' || String(info.amountDisplay || '').includes('$');
-                const rawAmount = Number(info.amount) || 0;
-                const amountUsd = isUsd ? (Number(info.amountUsd) > 0 ? Number(info.amountUsd) : rawAmount) : 0;
-                const amountKhr = !isUsd ? Math.round(Number(info.amountKhr) > 0 ? Number(info.amountKhr) : rawAmount) : 0;
-                return { isUsd, amountUsd, amountKhr };
-            },
-
-            // Build polite, professional Lady Voice announcement texts for Khmer & English
-            buildAnnouncementTexts(info = {}) {
-                const money = this.extractAnnouncementMoneyInfo(info);
-                if (money.isUsd && money.amountUsd <= 0) return { kmText: '', enText: '' };
-                if (!money.isUsd && money.amountKhr <= 0) return { kmText: '', enText: '' };
-
-                if (money.isUsd) {
-                    return {
-                        kmText: `ទទួលបានប្រាក់ចំនួន ${this.formatUsdToKhmerWords(money.amountUsd)} បានជោគជ័យ សូមអរគុណ !`,
-                        enText: `Payment of ${this.formatUsdToEnglishWords(money.amountUsd)} received. Thank you.`
-                    };
-                }
-                return {
-                    kmText: `ទទួលបានប្រាក់ចំនួន ${this.numberToKhmerWords(money.amountKhr)} រៀល បានជោគជ័យ សូមអរគុណ !`,
-                    enText: `Payment of ${this.formatNumberWithCommas(money.amountKhr)} Riel received. Thank you.`
-                };
-            },
-
-            _clearWatchdog() {
-                if (this._watchdogTimer) {
-                    clearTimeout(this._watchdogTimer);
-                    this._watchdogTimer = null;
-                }
+                return this.audioUnlocked;
             },
 
             stop() {
                 this._playbackToken += 1;
-                this._clearWatchdog();
-                if (this._speakTimer) {
-                    clearTimeout(this._speakTimer);
-                    this._speakTimer = null;
-                }
-                if (this._sequenceTimer) {
-                    clearTimeout(this._sequenceTimer);
-                    this._sequenceTimer = null;
-                }
-                if (this._activeAudio) {
-                    try {
-                        this._activeAudio.onplay = null;
-                        this._activeAudio.onended = null;
-                        this._activeAudio.onerror = null;
+                if (this._speakTimer) { clearTimeout(this._speakTimer); this._speakTimer = null; }
+                if (this._sequenceTimer) { clearTimeout(this._sequenceTimer); this._sequenceTimer = null; }
+                if (this._watchdogTimer) { clearTimeout(this._watchdogTimer); this._watchdogTimer = null; }
+                try {
+                    if (this.hasSpeechSynthesis()) window.speechSynthesis.cancel();
+                } catch (e) {}
+                try {
+                    if (this._activeAudio) {
                         this._activeAudio.pause();
                         this._activeAudio.currentTime = 0;
-                    } catch (e) {}
-                    this._activeAudio = null;
-                }
-                if (this.hasSpeechSynthesis()) {
-                    try { window.speechSynthesis.cancel(); } catch (e) {}
-                }
+                        this._activeAudio = null;
+                    }
+                } catch (e) {}
                 if (this.isSpeaking) {
                     this.isSpeaking = false;
                     this.notify();
                 }
             },
 
-            // Play a single Khmer or English utterance with Huawei/HarmonyOS watchdog + China-network TTS failover + Chime fallback
-            _speakSingle(text, targetLang, token, onComplete, fallbackEnText = '') {
-                const finish = () => {
-                    this._clearWatchdog();
-                    if (typeof onComplete === 'function') onComplete();
-                };
-                if (!text || token !== this._playbackToken) {
-                    finish();
-                    return;
+            // Cleanly normalize numbers, formatted strings ("15,200", "1 000", "៛2,000.00"), and Khmer digits ("១,០០០")
+            normalizeAmount(rawValue) {
+                if (typeof rawValue === 'number') {
+                    return Number.isFinite(rawValue) ? rawValue : 0;
                 }
+                if (rawValue === null || rawValue === undefined) return 0;
+                const str = String(rawValue)
+                    .replace(/[\u17E0-\u17E9]/g, ch => String(ch.charCodeAt(0) - 0x17E0))
+                    .replace(/(?:KHR|USD|៛|\$|រៀល|ដុល្លារ)/gi, '')
+                    .replace(/[\s,\u00A0]+/g, '')
+                    .trim();
+                if (!str) return 0;
+                const parsed = parseFloat(str);
+                return Number.isFinite(parsed) ? parsed : 0;
+            },
 
-                const cleanForAsianTts = (s) =>
-                    String(s || '')
-                        .replace(/,/g, '')
-                        .replace(/[^a-zA-Z0-9 .]/g, ' ')
-                        .replace(/\s+/g, ' ')
-                        .trim();
+            // Convert non-negative integers into natural Khmer spoken words across all place values
+            // (ខ្ទង់រាយ, ខ្ទង់ដប់, ខ្ទង់រយ, ខ្ទង់ពាន់, ខ្ទង់ម៉ឺន, ខ្ទង់សែន, ខ្ទង់លាន+)
+            numberToKhmerWords(rawValue) {
+                const UNITS = ['', 'មួយ', 'ពីរ', 'បី', 'បួន', 'ប្រាំ', 'ប្រាំមួយ', 'ប្រាំពីរ', 'ប្រាំបី', 'ប្រាំបួន'];
+                const TENS = ['', 'ដប់', 'ម្ភៃ', 'សាមសិប', 'សែសិប', 'ហាសិប', 'ហុកសិប', 'ចិតសិប', 'ប៉ែតសិប', 'កៅសិប'];
+                const n = Math.floor(Math.max(0, Math.round(this.normalizeAmount(rawValue))));
+                if (n === 0) return 'សូន្យ';
 
-                const buildAudioEndpoints = () => {
-                    const endpoints = [];
-                    if (targetLang === 'km') {
-                        const qKm = encodeURIComponent(text);
-                        endpoints.push({
-                            label: 'Cloud TTS (Khmer)',
-                            url: `https://translate.googleapis.com/translate_tts?ie=UTF-8&client=gtx&tl=km&q=${qKm}`,
-                            rate: 0.98
-                        });
-                        endpoints.push({
-                            label: 'Cloud TTS (Khmer Backup)',
-                            url: `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=km&q=${qKm}`,
-                            rate: 0.98
-                        });
-                        if (fallbackEnText) {
-                            const qEn = encodeURIComponent(fallbackEnText);
-                            const qEnClean = encodeURIComponent(cleanForAsianTts(fallbackEnText));
-                            endpoints.push({
-                                label: 'Cloud TTS (EN)',
-                                url: `https://translate.googleapis.com/translate_tts?ie=UTF-8&client=gtx&tl=en&q=${qEn}`,
-                                rate: 1.0
-                            });
-                            endpoints.push({
-                                label: 'Cloud TTS (EN Backup)',
-                                url: `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=en&q=${qEn}`,
-                                rate: 1.0
-                            });
-                            endpoints.push({
-                                label: 'Youdao TTS (CN/EN)',
-                                url: `https://dict.youdao.com/dictvoice?audio=${qEnClean}&type=2`,
-                                rate: 1.0
-                            });
-                            endpoints.push({
-                                label: 'Baidu TTS (CN/EN)',
-                                url: `https://fanyi.baidu.com/gettts?lan=en&text=${qEnClean}&spd=5&source=web`,
-                                rate: 1.0
-                            });
-                        }
-                    } else {
-                        const qEn = encodeURIComponent(text);
-                        const qEnClean = encodeURIComponent(cleanForAsianTts(text));
-                        endpoints.push({
-                            label: 'Cloud TTS (EN)',
-                            url: `https://translate.googleapis.com/translate_tts?ie=UTF-8&client=gtx&tl=en&q=${qEn}`,
-                            rate: 1.0
-                        });
-                        endpoints.push({
-                            label: 'Cloud TTS (EN Backup)',
-                            url: `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=en&q=${qEn}`,
-                            rate: 1.0
-                        });
-                        endpoints.push({
-                            label: 'Youdao TTS (CN/EN)',
-                            url: `https://dict.youdao.com/dictvoice?audio=${qEnClean}&type=2`,
-                            rate: 1.0
-                        });
-                        endpoints.push({
-                            label: 'Baidu TTS (CN/EN)',
-                            url: `https://fanyi.baidu.com/gettts?lan=en&text=${qEnClean}&spd=5&source=web`,
-                            rate: 1.0
-                        });
+                const convertUnderMillion = (num) => {
+                    let rem = num;
+                    let out = '';
+                    const hundredThousands = Math.floor(rem / 100000);
+                    if (hundredThousands > 0) {
+                        out += UNITS[hundredThousands] + 'សែន';
+                        rem %= 100000;
                     }
-                    return endpoints;
+                    const tenThousands = Math.floor(rem / 10000);
+                    if (tenThousands > 0) {
+                        out += UNITS[tenThousands] + 'ម៉ឺន';
+                        rem %= 10000;
+                    }
+                    const thousands = Math.floor(rem / 1000);
+                    if (thousands > 0) {
+                        out += UNITS[thousands] + 'ពាន់';
+                        rem %= 1000;
+                    }
+                    const hundreds = Math.floor(rem / 100);
+                    if (hundreds > 0) {
+                        out += UNITS[hundreds] + 'រយ';
+                        rem %= 100;
+                    }
+                    const tens = Math.floor(rem / 10);
+                    if (tens > 0) {
+                        out += TENS[tens];
+                        rem %= 10;
+                    }
+                    if (rem > 0) {
+                        out += UNITS[rem];
+                    }
+                    return out;
                 };
 
-                const playViaAudioTts = (allowNativeFallback = false) => {
+                if (n < 1000000) return convertUnderMillion(n);
+                const millions = Math.floor(n / 1000000);
+                const remainder = n % 1000000;
+                const millionWords = this.numberToKhmerWords(millions) + 'លាន';
+                return remainder > 0 ? millionWords + convertUnderMillion(remainder) : millionWords;
+            },
+
+            formatKhrAmountInKhmer(rawAmount) {
+                const normalized = Math.max(0, Math.round(this.normalizeAmount(rawAmount)));
+                return `${this.numberToKhmerWords(normalized)}រៀល`;
+            },
+
+            formatUsdAmountInKhmer(rawAmount) {
+                const normalized = Math.max(0, this.normalizeAmount(rawAmount));
+                const totalCents = Math.round(normalized * 100);
+                const dollars = Math.floor(totalCents / 100);
+                const cents = totalCents % 100;
+                if (cents === 0) return `${this.numberToKhmerWords(dollars)}ដុល្លារ`;
+                if (dollars === 0) return `${this.numberToKhmerWords(cents)}សេន`;
+                return `${this.numberToKhmerWords(dollars)}ដុល្លារ${this.numberToKhmerWords(cents)}សេន`;
+            },
+
+            formatSpokenText(amount, currency = 'KHR', targetLang = 'km') {
+                const isUsd = String(currency || 'KHR').toUpperCase() === 'USD';
+                const amtNum = Math.max(0, this.normalizeAmount(amount));
+                if (targetLang === 'km') {
+                    return isUsd
+                        ? `បានទទួលប្រាក់ ${this.formatUsdAmountInKhmer(amtNum)} រួចរាល់`
+                        : `បានទទួលប្រាក់ ${this.formatKhrAmountInKhmer(amtNum)} រួចរាល់`;
+                }
+                const amtStr = isUsd ? amtNum.toFixed(2) : Math.round(amtNum).toLocaleString('en-US');
+                return isUsd
+                    ? `Received ${amtStr} dollars`
+                    : `Received ${amtStr} Riel`;
+            },
+
+            // Unit test suite verifying Khmer place-value conversion, formatting & edge cases
+            runSelfTests() {
+                const cases = [
+                    // Required core examples
+                    { input: 1000, expected: 'មួយពាន់រៀល' },
+                    { input: 2000, expected: 'ពីរពាន់រៀល' },
+                    { input: 3000, expected: 'បីពាន់រៀល' },
+                    { input: 15200, expected: 'មួយម៉ឺនប្រាំពាន់ពីររយរៀល' },
+                    // ខ្ទង់រាយ (ones) & ខ្ទង់ដប់ (tens + combinations)
+                    { input: 1, expected: 'មួយរៀល' },
+                    { input: 9, expected: 'ប្រាំបួនរៀល' },
+                    { input: 10, expected: 'ដប់រៀល' },
+                    { input: 15, expected: 'ដប់ប្រាំរៀល' },
+                    { input: 20, expected: 'ម្ភៃរៀល' },
+                    { input: 25, expected: 'ម្ភៃប្រាំរៀល' },
+                    { input: 90, expected: 'កៅសិបរៀល' },
+                    // ខ្ទង់រយ (hundreds) & ខ្ទង់ពាន់ (thousands combinations)
+                    { input: 100, expected: 'មួយរយរៀល' },
+                    { input: 205, expected: 'ពីររយប្រាំរៀល' },
+                    { input: 900, expected: 'ប្រាំបួនរយរៀល' },
+                    { input: 1250, expected: 'មួយពាន់ពីររយហាសិបរៀល' },
+                    { input: 9000, expected: 'ប្រាំបួនពាន់រៀល' },
+                    // ខ្ទង់ម៉ឺន (ten-thousands), ខ្ទង់សែន (hundred-thousands), ខ្ទង់លាន (millions)
+                    { input: 10000, expected: 'មួយម៉ឺនរៀល' },
+                    { input: 20000, expected: 'ពីរម៉ឺនរៀល' },
+                    { input: 99999, expected: 'ប្រាំបួនម៉ឺនប្រាំបួនពាន់ប្រាំបួនរយកៅសិបប្រាំបួនរៀល' },
+                    { input: 100000, expected: 'មួយសែនរៀល' },
+                    { input: 125500, expected: 'មួយសែនពីរម៉ឺនប្រាំពាន់ប្រាំរយរៀល' },
+                    { input: 1000000, expected: 'មួយលានរៀល' },
+                    { input: 1500000, expected: 'មួយលានប្រាំសែនរៀល' },
+                    // Comma/space/symbol/decimal/Khmer-digit inputs
+                    { input: '15,200', expected: 'មួយម៉ឺនប្រាំពាន់ពីររយរៀល' },
+                    { input: '1 000', expected: 'មួយពាន់រៀល' },
+                    { input: '៛2,000.00', expected: 'ពីរពាន់រៀល' },
+                    { input: '១,០០០', expected: 'មួយពាន់រៀល' },
+                    { input: 1000.4, expected: 'មួយពាន់រៀល' },
+                    // Zero & edge cases
+                    { input: 0, expected: 'សូន្យរៀល' },
+                    { input: '', expected: 'សូន្យរៀល' },
+                    { input: null, expected: 'សូន្យរៀល' },
+                    { input: NaN, expected: 'សូន្យរៀល' },
+                    { input: -500, expected: 'សូន្យរៀល' }
+                ];
+
+                const results = cases.map(({ input, expected }) => {
+                    const actual = this.formatKhrAmountInKhmer(input);
+                    return { input, expected, actual, pass: actual === expected };
+                });
+
+                const phraseChecks = [
+                    {
+                        input: 'formatSpokenText(1000, KHR, km)',
+                        expected: 'បានទទួលប្រាក់ មួយពាន់រៀល រួចរាល់',
+                        actual: this.formatSpokenText(1000, 'KHR', 'km')
+                    },
+                    {
+                        input: 'formatSpokenText("15,200", KHR, km)',
+                        expected: 'បានទទួលប្រាក់ មួយម៉ឺនប្រាំពាន់ពីររយរៀល រួចរាល់',
+                        actual: this.formatSpokenText('15,200', 'KHR', 'km')
+                    }
+                ];
+                phraseChecks.forEach(chk => {
+                    results.push({ ...chk, pass: chk.actual === chk.expected });
+                });
+
+                const failed = results.filter(r => !r.pass);
+                if (failed.length > 0) {
+                    console.error('[SolarisVoiceAnnouncer] Khmer TTS tests failed:', failed);
+                }
+                return {
+                    passed: results.length - failed.length,
+                    failed: failed.length,
+                    total: results.length,
+                    results
+                };
+            },
+
+            _playCloudTtsFallback(text, langCode, token) {
+                return new Promise((resolve) => {
                     if (token !== this._playbackToken || typeof window.Audio === 'undefined') {
-                        if (allowNativeFallback) playViaSpeechSynthesis(false, targetLang === 'km' && fallbackEnText ? 'en' : targetLang);
-                        else { this.playFallbackChime(); finish(); }
-                        return;
-                    }
-
-                    const endpoints = buildAudioEndpoints();
-                    let idx = 0;
-
-                    const tryNextEndpoint = () => {
-                        this._clearWatchdog();
-                        if (token !== this._playbackToken) { finish(); return; }
-                        if (idx >= endpoints.length) {
-                            if (allowNativeFallback && this.hasSpeechSynthesis()) {
-                                const fbLang = (targetLang === 'km' && fallbackEnText) ? 'en' : targetLang;
-                                playViaSpeechSynthesis(false, fbLang);
-                            } else {
-                                this.playFallbackChime();
-                                finish();
-                            }
-                            return;
-                        }
-
-                        const ep = endpoints[idx++];
-                        try {
-                            const audio = this._sharedAudio || new Audio();
-                            this._sharedAudio = audio;
-                            this._activeAudio = audio;
-                            audio.preload = 'auto';
-                            audio.setAttribute('playsinline', '');
-                            audio.setAttribute('webkit-playsinline', '');
-
-                            let settled = false;
-                            let started = false;
-                            const done = (ok, reason = '') => {
-                                if (settled) return;
-                                settled = true;
-                                this._clearWatchdog();
-                                audio.onplay = null;
-                                audio.onended = null;
-                                audio.onerror = null;
-                                if (this._activeAudio === audio) this._activeAudio = null;
-                                if (!ok && reason) this.lastError = `${ep.label}: ${reason}`;
-                                if (ok) finish();
-                                else tryNextEndpoint();
-                            };
-
-                            const speedMultiplier = this.clampRate(this.rate);
-                            const computedPlaybackRate = Math.max(0.5, Math.min(2.0, Number((ep.rate * speedMultiplier).toFixed(3))));
-                            audio.muted = false;
-                            audio.volume = this.volume;
-                            if ('preservesPitch' in audio) audio.preservesPitch = true;
-                            if ('webkitPreservesPitch' in audio) audio.webkitPreservesPitch = true;
-                            // Do NOT call audio.load() before audio.play() — it resets Chrome Android's unlocked gesture state
-                            audio.src = ep.url;
-                            audio.defaultPlaybackRate = computedPlaybackRate;
-                            audio.playbackRate = computedPlaybackRate;
-
-                            audio.onplay = () => {
-                                started = true;
-                                // Re-apply speed on play because some Android Chrome/WebKit builds reset playbackRate when src changes
-                                try { audio.playbackRate = computedPlaybackRate; } catch (e) {}
-                                this._clearWatchdog();
-                                // Safety max duration guard in case onended never fires on mobile WebView
-                                this._watchdogTimer = setTimeout(() => done(true), 15000);
-                                if (token === this._playbackToken) {
-                                    this.lastError = '';
-                                    this.activeEngine = ep.label;
-                                    this.isSpeaking = true;
-                                    this.notify();
-                                }
-                            };
-                            audio.onended = () => done(true);
-                            audio.onerror = () => {
-                                const code = audio.error ? `code ${audio.error.code}` : 'network/403';
-                                done(false, code);
-                            };
-
-                            // Fail over quickly (4s) if an endpoint stalls on mobile/China networks
-                            this._watchdogTimer = setTimeout(() => {
-                                if (!started) {
-                                    try { audio.pause(); } catch (e) {}
-                                    done(false, 'timeout');
-                                }
-                            }, 4000);
-
-                            const p = audio.play();
-                            if (p && typeof p.catch === 'function') {
-                                p.catch((err) => done(false, (err && err.name) ? err.name : 'play blocked'));
-                            }
-                        } catch (e) {
-                            this.lastError = `${ep.label}: ${e && e.message ? e.message : 'exception'}`;
-                            tryNextEndpoint();
-                        }
-                    };
-
-                    tryNextEndpoint();
-                };
-
-                const playViaSpeechSynthesis = (allowAudioFallback = true, forcedLang = null) => {
-                    const useLang = forcedLang || targetLang;
-                    const useText = (useLang === 'en' && targetLang === 'km' && fallbackEnText) ? fallbackEnText : text;
-
-                    if (!this.hasSpeechSynthesis() || token !== this._playbackToken) {
-                        if (allowAudioFallback) playViaAudioTts(false);
-                        else { this.playFallbackChime(); finish(); }
+                        resolve(false);
                         return;
                     }
                     try {
-                        const synth = window.speechSynthesis;
-                        const bestVoice = this.pickBestVoice(useLang);
-
-                        // If Khmer requested but device has no native km-KH voice, try online Khmer/Youdao/Baidu TTS first
-                        if (useLang === 'km' && !bestVoice && allowAudioFallback) {
-                            playViaAudioTts(true);
-                            return;
+                        const tl = langCode === 'km' ? 'km' : 'en';
+                        const url = `https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=${encodeURIComponent(tl)}&q=${encodeURIComponent(text)}`;
+                        const audio = this._sharedAudio || new Audio();
+                        this._sharedAudio = audio;
+                        this._activeAudio = audio;
+                        let finished = false;
+                        const done = (ok) => {
+                            if (finished) return;
+                            finished = true;
+                            if (this._watchdogTimer) { clearTimeout(this._watchdogTimer); this._watchdogTimer = null; }
+                            if (this._activeAudio === audio) this._activeAudio = null;
+                            audio.onended = null;
+                            audio.onerror = null;
+                            resolve(ok);
+                        };
+                        audio.src = url;
+                        audio.volume = this.volume;
+                        try { audio.playbackRate = this.clampRate(this.rate); } catch (e) {}
+                        audio.onended = () => done(true);
+                        audio.onerror = () => done(false);
+                        this._watchdogTimer = setTimeout(() => done(false), 9000);
+                        this.activeEngine = tl === 'km' ? 'Cloud Khmer TTS' : 'Cloud English TTS';
+                        this.notify();
+                        const p = audio.play();
+                        if (p && typeof p.catch === 'function') {
+                            p.catch(() => done(false));
                         }
-
-                        const speedMultiplier = this.clampRate(this.rate);
-                        const baseNativeRate = useLang === 'km' ? 0.94 : 0.96;
-                        const utterance = new SpeechSynthesisUtterance(useText);
-                        utterance.lang = useLang === 'km' ? 'km-KH' : 'en-US';
-                        utterance.rate = Math.max(0.5, Math.min(2.0, Number((baseNativeRate * speedMultiplier).toFixed(3))));
-                        utterance.pitch = useLang === 'km' ? 1.08 : 1.06;
-                        utterance.volume = this.volume;
-                        if (bestVoice) utterance.voice = bestVoice;
-
-                        let settled = false;
-                        let started = false;
-                        const done = () => {
-                            if (settled) return;
-                            settled = true;
-                            this._clearWatchdog();
-                            finish();
-                        };
-
-                        const failToBackup = (reason = 'tts error') => {
-                            if (settled) return;
-                            settled = true;
-                            this._clearWatchdog();
-                            this.lastError = `Device TTS: ${reason}`;
-                            try { synth.cancel(); } catch (e) {}
-                            if (allowAudioFallback && token === this._playbackToken) {
-                                playViaAudioTts(false);
-                            } else {
-                                this.playFallbackChime();
-                                finish();
-                            }
-                        };
-
-                        utterance.onstart = () => {
-                            started = true;
-                            this._clearWatchdog();
-                            this._watchdogTimer = setTimeout(done, 14000);
-                            if (token === this._playbackToken) {
-                                this.lastError = '';
-                                this.activeEngine = bestVoice ? `Device (${bestVoice.lang})` : `Device (${useLang.toUpperCase()})`;
-                                this.isSpeaking = true;
-                                this.notify();
-                            }
-                        };
-                        utterance.onend = done;
-                        utterance.onerror = (ev) => failToBackup(ev && ev.error ? ev.error : 'error');
-
-                        // 2.2s Huawei / HarmonyOS hang watchdog: if native speech never starts, switch to Cloud/Youdao TTS
-                        this._clearWatchdog();
-                        this._watchdogTimer = setTimeout(() => {
-                            if (!started) failToBackup('timeout');
-                        }, 2200);
-
-                        if (synth.paused) synth.resume();
-                        synth.speak(utterance);
                     } catch (e) {
-                        this.lastError = `Device TTS: ${e && e.message ? e.message : 'exception'}`;
-                        if (allowAudioFallback) playViaAudioTts(false);
-                        else { this.playFallbackChime(); finish(); }
+                        resolve(false);
                     }
-                };
-
-                if (targetLang === 'km' && !this.hasKhmerVoice) {
-                    playViaAudioTts(true);
-                } else if (this.hasSpeechSynthesis()) {
-                    playViaSpeechSynthesis(true);
-                } else {
-                    playViaAudioTts(false);
-                }
+                });
             },
 
-            runBilingualVoiceSequence(kmText, enText, overrideLang = null, gapMs = 420, immediate = false) {
-                const mode = this.VALID_LANGS.includes(overrideLang) ? overrideLang : this.lang;
-                this.stop();
-                const token = this._playbackToken;
-
-                const executeSequence = () => {
-                    this._speakTimer = null;
-                    if (token !== this._playbackToken) return;
-
-                    const markFinished = () => {
-                        if (token === this._playbackToken) {
-                            this.isSpeaking = false;
-                            this.notify();
-                        }
-                    };
-
-                    if (mode === 'en') {
-                        this._speakSingle(enText, 'en', token, markFinished, enText);
-                    } else if (mode === 'both') {
-                        const scaledGapMs = Math.max(180, Math.min(650, Math.round((Number(gapMs) || 420) / this.clampRate(this.rate))));
-                        this._speakSingle(kmText, 'km', token, () => {
-                            if (token !== this._playbackToken) return;
-                            this._sequenceTimer = setTimeout(() => {
-                                this._sequenceTimer = null;
-                                if (token !== this._playbackToken) return;
-                                this._speakSingle(enText, 'en', token, markFinished, enText);
-                            }, scaledGapMs);
-                        }, enText);
-                    } else {
-                        // Default: Khmer Female Voice ('km') with automatic EN/Youdao/Baidu fallback on China/Huawei devices
-                        this._speakSingle(kmText, 'km', token, markFinished, enText);
+            _speakSegment(text, langCode, token) {
+                return new Promise((resolve) => {
+                    if (token !== this._playbackToken || !text) {
+                        resolve(false);
+                        return;
                     }
-                };
-
-                if (immediate) {
-                    // Run synchronously inside the user tap gesture so Chrome v157 Android never blocks audio.play()
-                    executeSequence();
-                } else {
-                    this._speakTimer = setTimeout(executeSequence, 80);
-                }
+                    const voice = this.pickVoice(langCode);
+                    const canUseNative = this.hasSpeechSynthesis() && (langCode !== 'km' || Boolean(voice));
+                    if (!canUseNative) {
+                        this._playCloudTtsFallback(text, langCode, token).then(resolve);
+                        return;
+                    }
+                    try {
+                        const utter = new SpeechSynthesisUtterance(text);
+                        utter.lang = langCode === 'km' ? 'km-KH' : 'en-US';
+                        if (voice) utter.voice = voice;
+                        utter.rate = this.clampRate(this.rate);
+                        utter.pitch = this.pitch;
+                        utter.volume = this.volume;
+                        let finished = false;
+                        const done = (ok) => {
+                            if (finished) return;
+                            finished = true;
+                            if (this._watchdogTimer) { clearTimeout(this._watchdogTimer); this._watchdogTimer = null; }
+                            resolve(ok);
+                        };
+                        utter.onend = () => done(true);
+                        utter.onerror = () => {
+                            if (token === this._playbackToken) {
+                                this._playCloudTtsFallback(text, langCode, token).then(done);
+                            } else {
+                                done(false);
+                            }
+                        };
+                        this._watchdogTimer = setTimeout(() => done(false), 9000);
+                        this.activeEngine = voice ? `Device (${voice.lang})` : 'Web Speech';
+                        this.notify();
+                        window.speechSynthesis.speak(utter);
+                    } catch (e) {
+                        this._playCloudTtsFallback(text, langCode, token).then(resolve);
+                    }
+                });
             },
 
-            announcePayment({ amount, amountKhr, amountUsd, amountDisplay, currency = 'KHR', trxId = '', force = false, langOverride = null, immediate = false } = {}) {
-                if (!this.isSupported()) return false;
+            async announcePayment({ amount = 0, currency = 'KHR', trxId = '', force = false } = {}) {
                 if (!force && !this.enabled) return false;
-
-                const money = this.extractAnnouncementMoneyInfo({ amount, amountKhr, amountUsd, amountDisplay, currency });
-                const checkAmt = money.isUsd ? money.amountUsd : money.amountKhr;
-                if (checkAmt <= 0) return false;
-
-                // Duplicate-speech guard (prevents double announcement for same ABA Trx ID)
-                const dedupeKey = trxId
-                    ? `trx_${String(trxId).trim()}`
-                    : `amt_${money.isUsd ? 'USD' : 'KHR'}_${checkAmt}`;
+                const amtNum = this.normalizeAmount(amount);
+                if (amtNum <= 0) return false;
+                const dedupeKey = trxId ? String(trxId).trim() : `${currency}_${amtNum}`;
                 const now = Date.now();
-                if (!force && dedupeKey === this._lastAnnouncedKey && (now - this._lastAnnouncedAt) < 6000) {
+                if (!force && dedupeKey && this._lastAnnouncedKey === dedupeKey && (now - this._lastAnnouncedAt) < 10000) {
                     return false;
                 }
                 this._lastAnnouncedKey = dedupeKey;
                 this._lastAnnouncedAt = now;
 
-                const { kmText, enText } = this.buildAnnouncementTexts({ amount, amountKhr, amountUsd, amountDisplay, currency });
-                if (!kmText && !enText) return false;
+                this.stop();
+                const token = this._playbackToken;
+                this.isSpeaking = true;
+                this.lastError = '';
+                this.notify();
 
-                this.runBilingualVoiceSequence(kmText, enText, langOverride || this.lang, 420, immediate);
-                return true;
+                const segments = this.lang === 'both'
+                    ? [
+                        { lang: 'km', text: this.formatSpokenText(amtNum, currency, 'km') },
+                        { lang: 'en', text: this.formatSpokenText(amtNum, currency, 'en') }
+                    ]
+                    : [{ lang: this.lang, text: this.formatSpokenText(amtNum, currency, this.lang) }];
+
+                try {
+                    for (let i = 0; i < segments.length; i++) {
+                        if (token !== this._playbackToken) break;
+                        await this._speakSegment(segments[i].text, segments[i].lang, token);
+                    }
+                    return true;
+                } catch (err) {
+                    this.lastError = err?.message || 'Voice playback failed';
+                    return false;
+                } finally {
+                    if (token === this._playbackToken) {
+                        this.isSpeaking = false;
+                        this.notify();
+                    }
+                }
             },
 
-            testVoice(langOverride = null) {
-                // Unlock AudioContext without starting a competing silent WAV on _sharedAudio
-                try {
-                    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-                    if (AudioCtx) {
-                        if (!this._audioCtx || this._audioCtx.state === 'closed') this._audioCtx = new AudioCtx();
-                        if (this._audioCtx.state === 'suspended') this._audioCtx.resume().catch(() => {});
-                    }
-                } catch (e) {}
-                this.audioUnlocked = true;
-                this.notify();
-                return this.announcePayment({
-                    amountDisplay: '6,000 ៛',
-                    amountKhr: 6000,
-                    amount: 6000,
-                    currency: 'KHR',
-                    trxId: `TEST_${Date.now()}`,
-                    force: true,
-                    immediate: true,
-                    langOverride: langOverride || this.lang
-                });
+            testVoice() {
+                this.unlockAudio();
+                return this.announcePayment({ amount: 10000, currency: 'KHR', trxId: `test_${Date.now()}`, force: true });
             },
 
             init() {
                 if (this._initialized) return;
                 this._initialized = true;
-                this.loadPreferences();
-
+                this.loadSettings();
                 if (this.hasSpeechSynthesis()) {
                     this.refreshVoices();
                     try {
-                        if (typeof window.speechSynthesis.addEventListener === 'function') {
-                            window.speechSynthesis.addEventListener('voiceschanged', () => this.refreshVoices());
-                        } else {
-                            window.speechSynthesis.onvoiceschanged = () => this.refreshVoices();
-                        }
+                        window.speechSynthesis.onvoiceschanged = () => this.refreshVoices();
                     } catch (e) {}
                 }
-
-                // Unlock AudioContext + reusable <audio> on the first user gesture for Chrome v157 Android & Huawei MatePad
                 const unlockOnGesture = () => {
                     this.unlockAudio();
                     if (this.audioUnlocked) {
@@ -1446,6 +1140,459 @@
             }
         };
         window.SolarisVoiceAnnouncer.init();
+
+        // 1-Tap Silent Thermal Printer Engine (Pure-Canvas Khmer-Safe Renderer + ESC/POS GS v 0 + RawBT Bridge)
+        window.SolarisThermalPrinter = {
+            STORAGE_KEY: 'solaris_pos_thermal_printer_v1',
+            settings: {
+                enabled: true,
+                autoPrintOnSale: false,
+                paperWidthMm: 80, // 80mm (576px) or 58mm (384px)
+                openDrawer: false,
+                cutPaper: true
+            },
+            lastStatus: '',
+            lastError: '',
+            _listeners: new Set(),
+
+            getState() {
+                return {
+                    ...this.settings,
+                    lastStatus: this.lastStatus,
+                    lastError: this.lastError
+                };
+            },
+
+            subscribe(fn) {
+                if (typeof fn !== 'function') return () => {};
+                this._listeners.add(fn);
+                try { fn(this.getState()); } catch (e) {}
+                return () => this._listeners.delete(fn);
+            },
+
+            notify() {
+                const st = this.getState();
+                this._listeners.forEach(fn => { try { fn(st); } catch (e) {} });
+            },
+
+            loadSettings() {
+                try {
+                    const raw = JSON.parse(localStorage.getItem(this.STORAGE_KEY) || 'null');
+                    if (raw && typeof raw === 'object') {
+                        if (typeof raw.enabled === 'boolean') this.settings.enabled = raw.enabled;
+                        if (typeof raw.autoPrintOnSale === 'boolean') this.settings.autoPrintOnSale = raw.autoPrintOnSale;
+                        if (raw.paperWidthMm === 58 || raw.paperWidthMm === 80) this.settings.paperWidthMm = raw.paperWidthMm;
+                        if (typeof raw.openDrawer === 'boolean') this.settings.openDrawer = raw.openDrawer;
+                        if (typeof raw.cutPaper === 'boolean') this.settings.cutPaper = raw.cutPaper;
+                    }
+                } catch (e) {}
+            },
+
+            saveSettings(patch = {}) {
+                this.settings = {
+                    ...this.settings,
+                    ...patch,
+                    paperWidthMm: (patch.paperWidthMm === 58 || patch.paperWidthMm === 80)
+                        ? patch.paperWidthMm
+                        : this.settings.paperWidthMm
+                };
+                try {
+                    localStorage.setItem(this.STORAGE_KEY, JSON.stringify(this.settings));
+                } catch (e) {}
+                this.notify();
+            },
+
+            getPaperDotsWidth() {
+                return this.settings.paperWidthMm === 58 ? 384 : 576;
+            },
+
+            _fmtNum(val) {
+                const n = Number(val) || 0;
+                return n.toLocaleString('en-US');
+            },
+
+            // Render a receipt object onto a crisp 1-bit-friendly monochrome Canvas (supports Khmer Unicode)
+            renderReceiptCanvas(saleData = {}, shopMeta = {}) {
+                const width = this.getPaperDotsWidth();
+                const padX = 16;
+                const innerW = width - padX * 2;
+                const fontFamily = "'Noto Sans Khmer', 'Leelawadee UI', Arial, sans-serif";
+
+                const shopTitle = String(
+                    shopMeta.title || saleData.shopName || 'POS TERMINAL'
+                ).trim().toUpperCase();
+                const shopAddress = String(shopMeta.address || '').trim();
+                const shopPhone = String(shopMeta.phone || '').trim();
+                const footerNote = String(
+                    shopMeta.footerText || 'Thank you for your purchase!\nNo Refund Policy – All sales are final.'
+                ).trim();
+
+                const items = Array.isArray(saleData.items) ? saleData.items : [];
+                const subtotal = Number(saleData.subtotal) || items.reduce(
+                    (s, i) => s + ((Number(i.price) || 0) * (Number(i.quantity) || 1)),
+                    0
+                );
+                const deliveryFee = Number(saleData.deliveryFee) || 0;
+                const discount = Number(saleData.discount) || 0;
+                const voidCreditApplied = Math.max(0, Number(saleData.voidCreditApplied) || 0);
+                const grandTotal = saleData.grandTotal !== undefined && saleData.grandTotal !== null
+                    ? Math.max(0, Number(saleData.grandTotal) || 0)
+                    : Math.max(0, subtotal + deliveryFee - discount - voidCreditApplied);
+                const exchangeRate = Math.max(100, Number(saleData.exchangeRate || shopMeta.exchangeRate) || 4000);
+
+                // Measure height accurately using a temporary context
+                const measureCanvas = document.createElement('canvas');
+                measureCanvas.width = width;
+                measureCanvas.height = 120;
+                const mctx = measureCanvas.getContext('2d');
+
+                const wrapLines = (text, maxWidth, fontPx, weight = 600) => {
+                    mctx.font = `${weight} ${fontPx}px ${fontFamily}`;
+                    const paragraphs = String(text || '').split('\n');
+                    const lines = [];
+                    for (let p = 0; p < paragraphs.length; p++) {
+                        const words = paragraphs[p].trim().split(/\s+/).filter(Boolean);
+                        if (words.length === 0) {
+                            if (paragraphs.length > 1) lines.push('');
+                            continue;
+                        }
+                        let cur = words[0];
+                        for (let w = 1; w < words.length; w++) {
+                            const cand = `${cur} ${words[w]}`;
+                            if (mctx.measureText(cand).width <= maxWidth) {
+                                cur = cand;
+                            } else {
+                                lines.push(cur);
+                                cur = words[w];
+                            }
+                        }
+                        lines.push(cur);
+                    }
+                    return lines;
+                };
+
+                const titleLines = wrapLines(shopTitle, innerW, 28, 900);
+                const addrLines = shopAddress ? wrapLines(shopAddress, innerW, 18, 500) : [];
+                const phoneLines = shopPhone ? wrapLines(`Tel: ${shopPhone}`, innerW, 18, 500) : [];
+                const footerLines = wrapLines(footerNote, innerW, 18, 500);
+
+                let estimatedH = 190;
+                estimatedH += titleLines.length * 34;
+                estimatedH += addrLines.length * 24;
+                estimatedH += phoneLines.length * 24;
+                for (let i = 0; i < items.length; i++) {
+                    const it = items[i];
+                    const nameLines = wrapLines(it.name || 'Item', innerW - 130, 21, 700);
+                    estimatedH += nameLines.length * 26 + 24 + (it.note ? 20 : 0);
+                }
+                estimatedH += footerLines.length * 24 + 160;
+
+                const canvas = document.createElement('canvas');
+                canvas.width = width;
+                canvas.height = Math.max(360, estimatedH);
+                const ctx = canvas.getContext('2d');
+
+                // Pure white thermal paper background
+                ctx.fillStyle = '#FFFFFF';
+                ctx.fillRect(0, 0, canvas.width, canvas.height);
+                ctx.fillStyle = '#000000';
+                ctx.textBaseline = 'top';
+
+                let y = 14;
+                const drawDashedRule = () => {
+                    y += 6;
+                    ctx.save();
+                    ctx.setLineDash([6, 4]);
+                    ctx.strokeStyle = '#000000';
+                    ctx.lineWidth = 1.5;
+                    ctx.beginPath();
+                    ctx.moveTo(padX, y);
+                    ctx.lineTo(width - padX, y);
+                    ctx.stroke();
+                    ctx.restore();
+                    y += 12;
+                };
+
+                const drawRow = (leftText, rightText, fontPx = 20, bold = false) => {
+                    ctx.font = `${bold ? 800 : 600} ${fontPx}px ${fontFamily}`;
+                    ctx.textAlign = 'left';
+                    const rStr = String(rightText || '');
+                    const rW = rStr ? ctx.measureText(rStr).width : 0;
+                    const maxLeftW = Math.max(40, innerW - rW - 10);
+                    let lStr = String(leftText || '');
+                    while (lStr.length > 1 && ctx.measureText(lStr).width > maxLeftW) {
+                        lStr = lStr.slice(0, -1);
+                    }
+                    ctx.fillText(lStr, padX, y);
+                    if (rStr) {
+                        ctx.textAlign = 'right';
+                        ctx.fillText(rStr, width - padX, y);
+                    }
+                    ctx.textAlign = 'left';
+                    y += Math.round(fontPx * 1.32);
+                };
+
+                // Header block
+                ctx.textAlign = 'center';
+                for (let i = 0; i < titleLines.length; i++) {
+                    ctx.font = `900 28px ${fontFamily}`;
+                    ctx.fillText(titleLines[i], width / 2, y);
+                    y += 34;
+                }
+                for (let i = 0; i < addrLines.length; i++) {
+                    ctx.font = `500 18px ${fontFamily}`;
+                    ctx.fillText(addrLines[i], width / 2, y);
+                    y += 24;
+                }
+                for (let i = 0; i < phoneLines.length; i++) {
+                    ctx.font = `500 18px ${fontFamily}`;
+                    ctx.fillText(phoneLines[i], width / 2, y);
+                    y += 24;
+                }
+                ctx.textAlign = 'left';
+
+                drawDashedRule();
+                drawRow(`Receipt: ${saleData.receiptNo || 'PAID'}`, saleData.paymentMethod || 'Cash', 19, true);
+                if (saleData.cashierName) {
+                    drawRow(`Cashier: ${saleData.cashierName}`, '', 17, false);
+                }
+
+                drawDashedRule();
+
+                // Line items
+                for (let i = 0; i < items.length; i++) {
+                    const it = items[i];
+                    const qty = Math.max(1, parseInt(it.quantity, 10) || 1);
+                    const unitPrice = Number(it.price) || 0;
+                    const lineTotal = unitPrice * qty;
+                    const priceStr = `៛${this._fmtNum(lineTotal)}`;
+
+                    ctx.font = `700 21px ${fontFamily}`;
+                    const priceW = ctx.measureText(priceStr).width;
+                    const wrappedName = wrapLines(it.name || 'Item', Math.max(60, innerW - priceW - 12), 21, 700);
+                    for (let n = 0; n < wrappedName.length; n++) {
+                        ctx.textAlign = 'left';
+                        ctx.fillText(wrappedName[n], padX, y);
+                        if (n === 0) {
+                            ctx.textAlign = 'right';
+                            ctx.fillText(priceStr, width - padX, y);
+                        }
+                        y += 27;
+                    }
+
+                    ctx.textAlign = 'left';
+                    ctx.font = `500 17px ${fontFamily}`;
+                    ctx.fillText(`${qty} × ៛${this._fmtNum(unitPrice)}`, padX + 8, y);
+                    y += 22;
+
+                    if (it.note) {
+                        ctx.font = `500 16px ${fontFamily}`;
+                        ctx.fillText(`Note: ${it.note}`, padX + 8, y);
+                        y += 20;
+                    }
+                }
+
+                drawDashedRule();
+
+                // Totals
+                drawRow('Subtotal:', `៛${this._fmtNum(subtotal)}`, 19, false);
+                if (deliveryFee > 0) {
+                    drawRow('Delivery Fee:', `+៛${this._fmtNum(deliveryFee)}`, 19, false);
+                }
+                if (discount > 0) {
+                    drawRow('Discount:', `-៛${this._fmtNum(discount)}`, 19, false);
+                }
+                if (voidCreditApplied > 0) {
+                    drawRow(`Void Credit (${saleData.linkedVoidReceiptNo || 'Void'}):`, `-៛${this._fmtNum(voidCreditApplied)}`, 18, false);
+                }
+                drawRow(
+                    voidCreditApplied > 0 ? 'NET COLLECTED:' : 'TOTAL:',
+                    `៛${this._fmtNum(grandTotal)}`,
+                    24,
+                    true
+                );
+                drawRow('USD Equiv:', `$${(grandTotal / exchangeRate).toFixed(2)}`, 18, false);
+
+                if (String(saleData.paymentMethod || '').toLowerCase() === 'cash' && Number(saleData.amountTendered) > 0) {
+                    drawRow('Tendered:', `៛${this._fmtNum(saleData.amountTendered)}`, 18, false);
+                    if (Number(saleData.changeDue) > 0) {
+                        drawRow('Change:', `៛${this._fmtNum(saleData.changeDue)}`, 19, true);
+                    }
+                }
+                if (saleData.abaApv) {
+                    drawRow('ABA APV:', String(saleData.abaApv), 18, true);
+                }
+
+                drawDashedRule();
+
+                ctx.textAlign = 'center';
+                for (let i = 0; i < footerLines.length; i++) {
+                    ctx.font = `500 18px ${fontFamily}`;
+                    ctx.fillText(footerLines[i] || ' ', width / 2, y);
+                    y += 24;
+                }
+                ctx.textAlign = 'left';
+
+                // Trim bottom whitespace with clean margin
+                const finalHeight = Math.min(canvas.height, y + 24);
+                const cropped = document.createElement('canvas');
+                cropped.width = width;
+                cropped.height = finalHeight;
+                const cctx = cropped.getContext('2d');
+                cctx.fillStyle = '#FFFFFF';
+                cctx.fillRect(0, 0, width, finalHeight);
+                cctx.drawImage(canvas, 0, 0, width, finalHeight, 0, 0, width, finalHeight);
+                return cropped;
+            },
+
+            // Encode canvas into 1-bit ESC/POS raster (GS v 0) + optional cash drawer kick + auto-cut
+            buildEscPosRasterBytes(canvas, opts = {}) {
+                const width = canvas.width;
+                const height = canvas.height;
+                const bytesPerRow = Math.ceil(width / 8);
+                const imgData = canvas.getContext('2d').getImageData(0, 0, width, height).data;
+
+                const commands = [];
+                // Initialize printer (ESC @)
+                commands.push(0x1B, 0x40);
+
+                // Optional Cash Drawer Kick (ESC p m t1 t2 -> pin 2, 100ms pulse)
+                if (opts.openDrawer) {
+                    commands.push(0x1B, 0x70, 0x00, 0x32, 0xFA);
+                }
+
+                // Raster Bit Image: GS v 0 m xL xH yL yH d1...dk (m = 0 normal density)
+                const xL = bytesPerRow & 0xFF;
+                const xH = (bytesPerRow >> 8) & 0xFF;
+                const yL = height & 0xFF;
+                const yH = (height >> 8) & 0xFF;
+                commands.push(0x1D, 0x76, 0x30, 0x00, xL, xH, yL, yH);
+
+                // Floyd-Steinberg threshold (170 keeps thin Khmer diacritics & strokes crisp on thermal heads)
+                const threshold = 170;
+                for (let row = 0; row < height; row++) {
+                    for (let byteIdx = 0; byteIdx < bytesPerRow; byteIdx++) {
+                        let byteVal = 0;
+                        for (let bit = 0; bit < 8; bit++) {
+                            const col = byteIdx * 8 + bit;
+                            if (col < width) {
+                                const idx = (row * width + col) * 4;
+                                const r = imgData[idx];
+                                const g = imgData[idx + 1];
+                                const b = imgData[idx + 2];
+                                const a = imgData[idx + 3] / 255;
+                                // Composite against white background
+                                const lum = (0.299 * r + 0.587 * g + 0.114 * b) * a + 255 * (1 - a);
+                                if (lum < threshold) {
+                                    byteVal |= (1 << (7 - bit));
+                                }
+                            }
+                        }
+                        commands.push(byteVal);
+                    }
+                }
+
+                // Feed 4 lines & partial/full cut (GS V 66 0)
+                commands.push(0x1B, 0x64, 0x04);
+                if (opts.cutPaper !== false) {
+                    commands.push(0x1D, 0x56, 0x42, 0x00);
+                }
+
+                return new Uint8Array(commands);
+            },
+
+            _bytesToBase64(bytes) {
+                let binary = '';
+                const chunkSize = 0x4000;
+                for (let i = 0; i < bytes.length; i += chunkSize) {
+                    const slice = bytes.subarray(i, Math.min(bytes.length, i + chunkSize));
+                    binary += String.fromCharCode.apply(null, slice);
+                }
+                return btoa(binary);
+            },
+
+            // Dispatch ESC/POS payload to RawBT silent URL scheme on Android / Sunmi
+            dispatchToRawBT(escPosBytes) {
+                try {
+                    const b64 = this._bytesToBase64(escPosBytes);
+                    const rawbtUrl = `rawbt:base64,${b64}`;
+
+                    // Prefer hidden iframe / anchor trigger so POS workspace stays active
+                    const link = document.createElement('a');
+                    link.href = rawbtUrl;
+                    link.rel = 'noopener noreferrer';
+                    link.style.display = 'none';
+                    document.body.appendChild(link);
+                    link.click();
+                    setTimeout(() => {
+                        try { link.remove(); } catch (e) {}
+                    }, 300);
+
+                    return { ok: true, bytesLength: escPosBytes.length };
+                } catch (err) {
+                    return { ok: false, error: err?.message || 'RawBT dispatch failed' };
+                }
+            },
+
+            async printReceiptSilent(saleData = {}, shopMeta = {}, options = {}) {
+                if (!saleData) {
+                    return { ok: false, error: 'Missing receipt data' };
+                }
+                if (!options.force && !this.settings.enabled) {
+                    return { ok: false, skipped: true, error: 'Silent thermal print is disabled' };
+                }
+                try {
+                    const canvas = this.renderReceiptCanvas(saleData, shopMeta);
+                    const escBytes = this.buildEscPosRasterBytes(canvas, {
+                        openDrawer: options.openDrawer !== undefined ? Boolean(options.openDrawer) : this.settings.openDrawer,
+                        cutPaper: options.cutPaper !== undefined ? Boolean(options.cutPaper) : this.settings.cutPaper
+                    });
+                    const res = this.dispatchToRawBT(escBytes);
+                    if (res.ok) {
+                        this.lastError = '';
+                        this.lastStatus = `Sent (${this.settings.paperWidthMm}mm • ${Math.max(1, Math.round(res.bytesLength / 1024))} KB)`;
+                        this.notify();
+                    } else {
+                        this.lastError = res.error || 'Silent print failed';
+                        this.lastStatus = 'Error';
+                        this.notify();
+                    }
+                    return res;
+                } catch (err) {
+                    const msg = err?.message || 'Thermal print render error';
+                    this.lastError = msg;
+                    this.lastStatus = 'Error';
+                    this.notify();
+                    return { ok: false, error: msg };
+                }
+            },
+
+            async printTestPage(shopMeta = {}) {
+                const sampleSale = {
+                    receiptNo: 'TEST-SILENT-01',
+                    shopName: shopMeta.title || 'POS TERMINAL',
+                    cashierName: shopMeta.cashierName || 'Cashier',
+                    paymentMethod: 'Cash',
+                    subtotal: 12000,
+                    grandTotal: 12000,
+                    amountTendered: 12000,
+                    changeDue: 0,
+                    exchangeRate: shopMeta.exchangeRate || 4000,
+                    items: [
+                        { name: 'ទឹកសុទ្ធ (Pure Water) / Iced Latte', quantity: 1, price: 12000 }
+                    ]
+                };
+                return await this.printReceiptSilent(sampleSale, {
+                    ...shopMeta,
+                    footerText: 'Sunmi / RawBT 1-Tap Silent Print Test OK!'
+                }, { force: true });
+            },
+
+            init() {
+                this.loadSettings();
+            }
+        };
+        window.SolarisThermalPrinter.init();
     </script>
 
     <!-- Tailwind CSS (Deferred so 0ms Boot Splash paints immediately without blocking HTML parse) -->
@@ -3676,6 +3823,10 @@
             const khqr = window.SolarisKHQREngine;
             let parsed = null;
             if (c?.trxId && c?.amount) {
+                const parsedAmount = window.SolarisVoiceAnnouncer?.normalizeAmount
+                    ? window.SolarisVoiceAnnouncer.normalizeAmount(c.amount)
+                    : parseFloat(String(c.amount).replace(/[^0-9.]/g, ''));
+                if (!Number.isFinite(parsedAmount) || parsedAmount <= 0) return null;
                 const rawRec = khqr.normalizeEpochMs(rawItem.receivedAt)
                     || khqr.normalizeEpochMs(rawItem.date)
                     || khqr.normalizeEpochMs(c.receivedAt);
@@ -3687,7 +3838,7 @@
                 parsed = {
                     isValid: true,
                     currency: c.currency || 'KHR',
-                    amount: Number(c.amount),
+                    amount: parsedAmount,
                     payerName: c.payerName || 'ABA Customer',
                     maskedAccount: c.maskedAccount || '*ABA',
                     paidAtStr,
@@ -7690,6 +7841,18 @@
                 activeEngine: 'Ready'
             }
         );
+        const [thermalState, setThermalState] = useState(() =>
+            window.SolarisThermalPrinter?.getState() || {
+                enabled: true,
+                autoPrintOnSale: false,
+                paperWidthMm: 80,
+                openDrawer: false,
+                cutPaper: true,
+                lastStatus: '',
+                lastError: ''
+            }
+        );
+        const [isTestingThermal, setIsTestingThermal] = useState(false);
         const [showUserMenu, setShowUserMenu] = useState(false);
         const [avatarFailed, setAvatarFailed] = useState(false);
         const userMenuRef = useRef(null);
@@ -7753,9 +7916,10 @@
             const unsub4 = window.SolarisSyncEngine?.subscribe(setSyncState) || (() => {});
             const unsub5 = window.SolarisVoiceAnnouncer?.subscribe(setVoiceState) || (() => {});
             const unsub6 = window.SolarisFontScaleManager?.subscribe(setFontScaleState) || (() => {});
+            const unsub7 = window.SolarisThermalPrinter?.subscribe(setThermalState) || (() => {});
             const onFs = () => setIsFs(!!(document.fullscreenElement || document.webkitFullscreenElement));
             document.addEventListener('fullscreenchange', onFs);
-            return () => { unsub1(); unsub2(); unsub3(); unsub4(); unsub5(); unsub6(); document.removeEventListener('fullscreenchange', onFs); };
+            return () => { unsub1(); unsub2(); unsub3(); unsub4(); unsub5(); unsub6(); unsub7(); document.removeEventListener('fullscreenchange', onFs); };
         }, []);
 
         const themeMeta = useMemo(() => {
@@ -8164,6 +8328,97 @@
 
                                     <div className="border-t border-slate-800 my-1"></div>
 
+                                    {/* Thermal Silent Print Controls (Sunmi / RawBT: Auto-Print, 80mm/58mm, Drawer Kick, Test Print) */}
+                                    <div className="px-2 py-1.5 space-y-2">
+                                        <div className="flex items-center justify-between gap-2">
+                                            <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
+                                                <i className={`fas fa-print ${thermalState.autoPrintOnSale ? 'text-amber-400' : 'text-slate-400'} text-[11px]`}></i>
+                                                <span>Silent Thermal Print</span>
+                                            </span>
+                                            <div className="flex items-center gap-1.5">
+                                                <button
+                                                    type="button"
+                                                    disabled={isTestingThermal}
+                                                    onClick={async () => {
+                                                        if (isTestingThermal || !window.SolarisThermalPrinter?.printTestPage) return;
+                                                        setIsTestingThermal(true);
+                                                        try {
+                                                            await window.SolarisThermalPrinter.printTestPage({
+                                                                title: activeShop?.brandingName || activeShop?.name || systemConfig?.appName || 'POS TERMINAL',
+                                                                cashierName: displayName,
+                                                                exchangeRate: Math.max(100, Number(activeShop?.khqrConfig?.exchangeRate) || 4000)
+                                                            });
+                                                        } finally {
+                                                            setIsTestingThermal(false);
+                                                        }
+                                                    }}
+                                                    className="px-2 py-0.5 rounded-md text-[10px] font-bold border bg-amber-500/20 text-amber-300 border-amber-500/40 hover:bg-amber-500 hover:text-slate-950 transition disabled:opacity-40 flex items-center gap-1"
+                                                    title="Send a sample Khmer + English test slip to Sunmi / RawBT"
+                                                >
+                                                    <i className={`fas ${isTestingThermal ? 'fa-spinner fa-spin' : 'fa-bolt'} text-[8px]`}></i>
+                                                    <span>{isTestingThermal ? 'Sending' : 'Test'}</span>
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    role="switch"
+                                                    aria-checked={Boolean(thermalState.autoPrintOnSale)}
+                                                    onClick={() => window.SolarisThermalPrinter?.saveSettings({ autoPrintOnSale: !thermalState.autoPrintOnSale })}
+                                                    className={`px-2.5 py-0.5 rounded-md text-[10px] font-black border transition ${
+                                                        thermalState.autoPrintOnSale
+                                                            ? 'bg-emerald-600/20 text-emerald-300 border-emerald-500/40 hover:bg-emerald-600 hover:text-white'
+                                                            : 'bg-slate-800 text-slate-400 border-slate-700 hover:text-white'
+                                                    }`}
+                                                    title={thermalState.autoPrintOnSale ? 'Auto-Print on Sale is ON (prints silently after checkout)' : 'Auto-Print on Sale is OFF'}
+                                                >
+                                                    {thermalState.autoPrintOnSale ? 'AUTO ON' : 'AUTO OFF'}
+                                                </button>
+                                            </div>
+                                        </div>
+
+                                        <div className="grid grid-cols-3 gap-1 bg-slate-800 p-1 rounded-xl border border-slate-700">
+                                            {[80, 58].map(mm => (
+                                                <button
+                                                    key={mm}
+                                                    type="button"
+                                                    onClick={() => window.SolarisThermalPrinter?.saveSettings({ paperWidthMm: mm })}
+                                                    className={`py-1.5 px-1 rounded-lg text-[10px] font-bold transition ${
+                                                        thermalState.paperWidthMm === mm
+                                                            ? 'bg-blue-600 text-white shadow'
+                                                            : 'text-slate-400 hover:text-white hover:bg-slate-700'
+                                                    }`}
+                                                    title={`Set thermal paper roll width to ${mm}mm`}
+                                                >
+                                                    {mm}mm
+                                                </button>
+                                            ))}
+                                            <button
+                                                type="button"
+                                                onClick={() => window.SolarisThermalPrinter?.saveSettings({ openDrawer: !thermalState.openDrawer })}
+                                                className={`py-1.5 px-1 rounded-lg text-[10px] font-bold transition flex items-center justify-center gap-1 ${
+                                                    thermalState.openDrawer
+                                                        ? 'bg-emerald-600 text-white shadow'
+                                                        : 'text-slate-400 hover:text-white hover:bg-slate-700'
+                                                }`}
+                                                title="Toggle RJ11 Cash Drawer Kick pulse on print"
+                                            >
+                                                <i className="fas fa-cash-register text-[9px]"></i>
+                                                <span>{thermalState.openDrawer ? 'Drawer' : 'No Kick'}</span>
+                                            </button>
+                                        </div>
+
+                                        <div className="flex items-center justify-between gap-2 text-[10px] text-slate-500">
+                                            <span className="truncate">
+                                                <i className={`fas ${thermalState.lastError ? 'fa-exclamation-triangle text-rose-400' : 'fa-microchip text-amber-400'} mr-1`}></i>
+                                                {thermalState.lastError || thermalState.lastStatus || `Sunmi / RawBT • ${thermalState.paperWidthMm}mm`}
+                                            </span>
+                                            <span className="shrink-0 font-bold text-slate-400">
+                                                {thermalState.cutPaper !== false ? 'Auto-Cut' : 'No Cut'}
+                                            </span>
+                                        </div>
+                                    </div>
+
+                                    <div className="border-t border-slate-800 my-1"></div>
+
                                     {/* KHQR Payment Voice Announcement Controls (On/Off, Khmer / English / Both, Speed Slider & Presets, Live Test) */}
                                     <div className="px-2 py-1.5 space-y-2">
                                         <div className="flex items-center justify-between gap-2">
@@ -8535,6 +8790,16 @@
         const { shops, systemConfig } = useData();
         const receiptRef = useRef(null);
         const [isSavingPng, setIsSavingPng] = useState(false);
+        const [isSilentPrinting, setIsSilentPrinting] = useState(false);
+        const [silentPrintStatus, setSilentPrintStatus] = useState(null);
+        const silentStatusTimerRef = useRef(null);
+
+        useEffect(() => () => {
+            if (silentStatusTimerRef.current) {
+                clearTimeout(silentStatusTimerRef.current);
+                silentStatusTimerRef.current = null;
+            }
+        }, []);
 
         if (!saleData) return null;
 
@@ -8582,6 +8847,45 @@
             }
         };
 
+        const handleSilentPrint = async () => {
+            if (isSilentPrinting) return;
+            const engine = window.SolarisThermalPrinter;
+            if (!engine || typeof engine.printReceiptSilent !== 'function') {
+                setSilentPrintStatus({ ok: false, text: 'Thermal printer engine not ready.' });
+                return;
+            }
+            setIsSilentPrinting(true);
+            try {
+                const res = await engine.printReceiptSilent(
+                    saleData,
+                    {
+                        title: shopTitle,
+                        address: shopAddress,
+                        phone: shopPhone,
+                        footerText: footerNote,
+                        exchangeRate
+                    },
+                    { force: true }
+                );
+                if (res && res.ok) {
+                    const kb = Math.max(1, Math.round((Number(res.bytesLength) || 0) / 1024));
+                    const mm = engine.settings?.paperWidthMm || 80;
+                    setSilentPrintStatus({ ok: true, text: `Sent to Sunmi / RawBT (${mm}mm • ${kb} KB)` });
+                } else {
+                    setSilentPrintStatus({ ok: false, text: res?.error || 'Silent print failed. Check RawBT.' });
+                }
+            } catch (err) {
+                setSilentPrintStatus({ ok: false, text: err?.message || 'Silent print error.' });
+            } finally {
+                setIsSilentPrinting(false);
+                if (silentStatusTimerRef.current) clearTimeout(silentStatusTimerRef.current);
+                silentStatusTimerRef.current = setTimeout(() => {
+                    silentStatusTimerRef.current = null;
+                    setSilentPrintStatus(null);
+                }, 3500);
+            }
+        };
+
         const handleSaveImage = () => {
             if (!receiptRef.current || isSavingPng) return;
             setIsSavingPng(true);
@@ -8607,6 +8911,26 @@
             <Modal show={true} onClose={onClose} maxWidth="max-w-sm" zIndexClass="z-[250]">
                 <ModalHeader title={`Receipt — ${saleData.receiptNo || 'PAID'}`} onClose={onClose} />
                 <ModalBody>
+                    {silentPrintStatus && (
+                        <div className={`mb-2.5 px-3 py-2 rounded-xl border text-xs font-bold flex items-center justify-between gap-2 animate-fade-in-up ${
+                            silentPrintStatus.ok
+                                ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                                : 'bg-rose-500/15 border-rose-500/40 text-rose-300'
+                        }`}>
+                            <span className="flex items-center gap-2 min-w-0">
+                                <i className={`fas ${silentPrintStatus.ok ? 'fa-check-circle text-emerald-400' : 'fa-exclamation-triangle text-rose-400'} shrink-0`}></i>
+                                <span className="truncate">{silentPrintStatus.text}</span>
+                            </span>
+                            <button
+                                type="button"
+                                onClick={() => setSilentPrintStatus(null)}
+                                className="text-slate-400 hover:text-white shrink-0"
+                                aria-label="Dismiss print status"
+                            >
+                                <i className="fas fa-times text-[10px]"></i>
+                            </button>
+                        </div>
+                    )}
                     <div ref={receiptRef} className="bg-white text-slate-900 rounded-xl p-4 font-mono text-xs shadow-inner space-y-2.5">
                         <div className="text-center border-b border-dashed border-slate-300 pb-2.5">
                             <div className="text-base font-black uppercase tracking-wide">{shopTitle}</div>
@@ -8721,15 +9045,25 @@
                     </div>
                 </ModalBody>
                 <ModalFooter>
-                    <button type="button" onClick={handleSaveImage} disabled={isSavingPng} className="bg-slate-700 hover:bg-slate-600 text-white font-bold py-2 px-3.5 rounded-xl text-xs flex items-center gap-1.5">
+                    <button type="button" onClick={handleSaveImage} disabled={isSavingPng} className="bg-slate-700 hover:bg-slate-600 text-white font-bold py-2 px-3 rounded-xl text-xs flex items-center gap-1.5 transition">
                         {isSavingPng ? <div className="loader w-3.5 h-3.5"></div> : <i className="fas fa-image"></i>}
                         <span>PNG</span>
                     </button>
-                    <button type="button" onClick={handlePrint} className="bg-blue-600 hover:bg-blue-500 text-white font-bold py-2 px-4 rounded-xl text-xs flex items-center gap-1.5">
+                    <button type="button" onClick={handlePrint} className="bg-blue-600 hover:bg-blue-500 text-white font-bold py-2 px-3 rounded-xl text-xs flex items-center gap-1.5 transition" title="Standard browser print dialog">
                         <i className="fas fa-print"></i>
                         <span>Print</span>
                     </button>
-                    <button type="button" onClick={onClose} className="bg-emerald-600 hover:bg-emerald-500 text-white font-bold py-2 px-5 rounded-xl text-xs">
+                    <button
+                        type="button"
+                        onClick={handleSilentPrint}
+                        disabled={isSilentPrinting}
+                        className="bg-amber-500 hover:bg-amber-400 disabled:opacity-50 text-slate-950 font-black py-2 px-3.5 rounded-xl text-xs flex items-center gap-1.5 shadow-md shadow-amber-950/30 transition active:scale-95"
+                        title="1-Tap Silent Thermal Print via Sunmi / RawBT (Khmer Unicode + Auto-Cut)"
+                    >
+                        {isSilentPrinting ? <div className="loader w-3.5 h-3.5 border-slate-950/30 border-t-slate-950"></div> : <i className="fas fa-bolt"></i>}
+                        <span>{isSilentPrinting ? 'Sending...' : 'Silent Print'}</span>
+                    </button>
+                    <button type="button" onClick={onClose} className="bg-emerald-600 hover:bg-emerald-500 text-white font-bold py-2 px-4 rounded-xl text-xs transition">
                         Done
                     </button>
                 </ModalFooter>
@@ -14749,8 +15083,11 @@
 
             // Phase 3: Auto-announce exact KHQR received amount after chime finishes (Khmer default / English)
             const receivedCurrency = String(parsedAba?.currency || khqrCurrency || 'KHR').toUpperCase() === 'USD' ? 'USD' : 'KHR';
-            const receivedAmount = Number(parsedAba?.amount) > 0
-                ? Number(parsedAba.amount)
+            const parsedAbaAmount = window.SolarisVoiceAnnouncer?.normalizeAmount
+                ? window.SolarisVoiceAnnouncer.normalizeAmount(parsedAba?.amount)
+                : (Number(parsedAba?.amount) || 0);
+            const receivedAmount = parsedAbaAmount > 0
+                ? parsedAbaAmount
                 : (receivedCurrency === 'USD' ? Number(usdEquivalent) : Number(khqrDueKhr || 0));
             const receivedTrxId = String(parsedAba?.trxId || parsedAba?.apv || billRef || '').trim();
             if (window.SolarisVoiceAnnouncer && receivedAmount > 0) {
@@ -18360,6 +18697,18 @@
                     refocusSearchInput();
                 } else {
                     setCompletedReceipt(saleObj);
+                }
+
+                // Phase 3: Automatic Background Silent Thermal Print (Sunmi / RawBT) when Auto-Print is ON
+                if (window.SolarisThermalPrinter?.settings?.enabled && window.SolarisThermalPrinter?.settings?.autoPrintOnSale) {
+                    const tpl = systemConfig?.receiptTemplatesByShop?.[activeShop.id] || {};
+                    window.SolarisThermalPrinter.printReceiptSilent(saleObj, {
+                        title: tpl.headerTitle || activeShop.brandingName || activeShop.name || systemConfig?.appName || 'POS Terminal',
+                        address: tpl.address || activeShop.address || '',
+                        phone: tpl.phone || activeShop.phone || '',
+                        footerText: tpl.footerText || 'Thank you for your purchase!\nNo Refund Policy – All sales are final.',
+                        exchangeRate: paymentDetails.exchangeRate || exchangeRate
+                    }).catch(() => {});
                 }
 
                 if (isAbaVerified || ((paymentDetails.method === 'KHQR' || isSplitSale) && paymentDetails.apvRef)) {
