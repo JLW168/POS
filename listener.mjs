@@ -1,25 +1,18 @@
 /**
- * ABA PayWay Telegram Group Listener Bridge — Phase 1 Ultra-Fast Push Edition (listener.mjs)
+ * ABA PayWay Telegram Listener — v8 (secured)
  *
- * PHASE 1 SPEED & LATENCY UPGRADES:
- * 1. 0ms BROADCAST-FIRST SSE PIPELINE:
- *    - Enables TCP_NODELAY (`setNoDelay(true)`) + `res.flushHeaders()` on `/events`, `/stream`, `/sse`
- *      to eliminate Nagle buffering delays (saves 40ms–200ms per payment push).
- *    - Broadcasts new live payments to matching SSE clients IMMEDIATELY before ring-buffer
- *      maintenance or Firestore writes.
- *    - Supports `?chatId=` scoped SSE subscriptions & lean initial snapshots (`?snapshotLimit=30`)
- *      so terminals only receive their own branch's payments with minimal parse overhead.
- * 2. O(1) IN-MEMORY RING BUFFER (NO 2,000-ITEM SORT PER MESSAGE):
- *    - Prepends in-order live payments in O(1) time instead of running `Array.sort()` on 2,000 items.
- *    - Uses binary insertion only for out-of-order historical backfill items.
- * 3. EXACT CAMBODIA (UTC+7) TIMESTAMP ALIGNMENT:
- *    - Fixes `parseAbaPaidAtToMs()` to anchor ABA PayWay wall-clock strings to Asia/Phnom_Penh (UTC+7)
- *      instead of Render's UTC+0 server clock, eliminating 7-hour timestamp drift.
- * 4. FAST FALLBACK SWEEP + INSTANT `?scan=1` MICRO-SWEEP + `?sinceMs=` DELTA FEED:
- *    - Cuts missed-push fallback sweep interval from 3,500ms to 1,500ms (`limit: 5`).
- *    - `/recent?scan=1` awaits a bounded micro-sweep (max 1,200ms) so manual/fallback checks return
- *      fresh Telegram messages immediately.
- *    - Supports `?sinceMs=` on `/recent` for tiny delta payloads.
+ * SECURITY
+ *  - Only messages sent by the ABA PayWay bot count as payments. Text typed or forwarded by people is ignored.
+ *  - Requests carry a Firebase login token. Staff see full data; B2C customers get a masked, short, unclaimed feed
+ *    for one branch. REQUIRE_LOGIN=true refuses everyone else.
+ *  - One payment, one order: the first claim wins, is saved in Firestore, and survives restarts.
+ *  - Deleting is Admin-only and a deleted payment never comes back.
+ *
+ * ENVIRONMENT (besides TG_API_ID, TG_API_HASH, TG_SESSION, FIREBASE_SERVICE_ACCOUNT)
+ *  REQUIRE_LOGIN        "true" once POS, B2C and Inventory all send logins. Default: false (transition mode).
+ *  PAYWAY_BOT_USERNAME  Default: PayWayByABA_bot
+ *  PAYWAY_SENDER_IDS    Optional extra trusted numeric Telegram sender IDs, comma separated.
+ *  ALLOWED_ORIGINS      Optional website list, e.g. https://jlw168.github.io (default: any).
  */
 import http from "node:http";
 import https from "node:https";
@@ -27,6 +20,7 @@ import { TelegramClient } from "telegram";
 import { StringSession } from "telegram/sessions/index.js";
 import { NewMessage } from "telegram/events/index.js";
 import { initializeApp, applicationDefault, cert } from "firebase-admin/app";
+import { getAuth } from "firebase-admin/auth";
 import { getFirestore } from "firebase-admin/firestore";
 
 // Fixed Cambodia Timezone Offset (Asia/Phnom_Penh = UTC+7, no DST)
@@ -101,6 +95,11 @@ async function refreshConfiguredShopChatIds() {
       db.collection("shops").get().catch(() => null),
       db.collection("payway_secrets").get().catch(() => null),
     ]);
+
+    // A failed read is not "no shops": keep the last good config instead of dropping live payments
+    if (!shopsSnap || !secretsSnap) {
+      throw new Error("Firestore config read failed; keeping previous whitelist");
+    }
 
     const activeIds = new Set();
 
@@ -260,7 +259,9 @@ const MAX_BUFFER_SIZE = 2000;
 const recentPaymentsBuffer = []; // Always maintained in descending `receivedAt` order
 const recentPaymentsMap = new Map(); // trxId -> paymentObj
 const savedTrxMemory = new Set();
-const sseClients = new Set(); // Set<{ res, filterSet: Set<string> | null }>
+const sseClients = new Set(); // Set<{ res, filterSet, access, expiresAtMs }>
+const claimsByTrx = new Map(); // trxId -> { orderId, invoiceNo }: source of truth for used payments
+const deletedTrxIds = new Set(); // Admin-deleted IDs stay out even though the message is still in Telegram
 
 function insertDescendingIntoBuffer(item) {
   const itemTs = Number(item.receivedAt) || 0;
@@ -344,36 +345,176 @@ function upsertMemoryBuffer(docPayload) {
   return merged;
 }
 
-function broadcastToSseClients(paymentObj) {
+function writeSse(clientEntry, chunk) {
+  try {
+    clientEntry.res.write(chunk);
+  } catch (e) {
+    sseClients.delete(clientEntry);
+  }
+}
+
+function broadcastToSseClients(paymentObj, { staffOnly = false } = {}) {
   if (!paymentObj || sseClients.size === 0) return;
   const normChat = normalizeChatId(paymentObj.chatId || "");
-  const payload = `data: ${JSON.stringify(paymentObj)}\n\n`;
+  const fullPayload = `data: ${JSON.stringify(paymentObj)}\n\n`;
+  let customerPayload = "";
 
   for (const clientEntry of sseClients) {
-    // Respect optional per-terminal `?chatId=` filter so shops only get their own events
-    if (clientEntry.filterSet && normChat && !clientEntry.filterSet.has(normChat)) {
-      continue;
-    }
-    try {
-      clientEntry.res.write(payload);
-    } catch (e) {
-      sseClients.delete(clientEntry);
+    if (clientEntry.filterSet && normChat && !clientEntry.filterSet.has(normChat)) continue;
+    if (clientEntry.access.level !== "customer") {
+      writeSse(clientEntry, fullPayload);
+    } else if (!staffOnly && !paymentObj.claimedByOrderId) {
+      customerPayload ||= `data: ${JSON.stringify(toCustomerView(paymentObj))}\n\n`;
+      writeSse(clientEntry, customerPayload);
     }
   }
 }
 
-// 15s SSE heartbeat keeps Render proxy & mobile NAT tunnels warm without buffering
+// 15s SSE heartbeat keeps proxies & mobile NAT tunnels warm; streams end when their login token expires
 setInterval(() => {
   if (sseClients.size === 0) return;
-  const beat = `: heartbeat ${Date.now()}\n\n`;
+  const now = Date.now();
+  const beat = `: heartbeat ${now}\n\n`;
   for (const clientEntry of sseClients) {
-    try {
-      clientEntry.res.write(beat);
-    } catch (e) {
+    if (clientEntry.expiresAtMs && now > clientEntry.expiresAtMs) {
       sseClients.delete(clientEntry);
+      clientEntry.res.end(); // the app reconnects with a fresh token
+      continue;
     }
+    writeSse(clientEntry, beat);
   }
 }, 15000);
+
+// 3B. Who is asking? (Firebase login -> staff / customer)
+const REQUIRE_LOGIN = String(process.env.REQUIRE_LOGIN || "false").toLowerCase() === "true";
+const CUSTOMER_WINDOW_MS = 30 * 60 * 1000;
+const accessByToken = new Map(); // token -> { access, checkedAt }
+
+function readToken(req, urlObj) {
+  const header = String(req.headers.authorization || "");
+  return header.startsWith("Bearer ") ? header.slice(7).trim() : String(urlObj.searchParams.get("token") || "").trim();
+}
+
+// level: "admin" | "staff" | "customer" | "legacy" (no login, transition mode only) | "none"
+async function resolveAccess(token) {
+  if (!token) return { level: REQUIRE_LOGIN ? "none" : "legacy", key: "" };
+  const cached = accessByToken.get(token);
+  const now = Date.now();
+  if (cached && now - cached.checkedAt < 5 * 60 * 1000 && now < cached.access.expiresAtMs) return cached.access;
+
+  let decoded;
+  try {
+    decoded = await getAuth().verifyIdToken(token);
+  } catch (e) {
+    return { level: "none", key: "" };
+  }
+  let level = "customer";
+  if (decoded.firebase?.sign_in_provider !== "anonymous") {
+    try {
+      const snap = await db.collection("users").doc(decoded.uid).get();
+      const profile = snap.exists ? snap.data() || {} : null;
+      if (profile && !["Disactive", "Inactive"].includes(profile.status)) {
+        level = profile.role === "Admin" ? "admin" : "staff";
+      }
+    } catch (e) {
+      // Firestore unavailable: keep what we last knew about this login rather than stopping a cashier mid-sale
+      if (cached) return cached.access;
+      console.warn("Staff profile lookup failed:", e.message);
+      return { level: "unavailable", key: decoded.uid };
+    }
+  }
+  const access = { level, key: decoded.uid, expiresAtMs: decoded.exp * 1000 };
+  if (accessByToken.size > 1000) accessByToken.clear();
+  accessByToken.set(token, { access, checkedAt: now });
+  return access;
+}
+
+const maskName = (name) =>
+  String(name || "")
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((w) => `${w[0]}***`)
+    .join(" ");
+
+// What a B2C customer's browser needs to match its own payment, and nothing more
+function toCustomerView(p) {
+  const { rawText, ...rest } = p;
+  return { ...rest, payerName: maskName(p.payerName), maskedAccount: "***" };
+}
+
+const isVisibleToCustomer = (p) =>
+  !p.claimedByOrderId && Date.now() - (Number(p.receivedAt) || 0) <= CUSTOMER_WINDOW_MS;
+
+// Simple per-minute limiter
+const rateHits = new Map();
+setInterval(() => rateHits.clear(), 60 * 1000);
+function isRateLimited(key, maxPerMinute) {
+  const hits = (rateHits.get(key) || 0) + 1;
+  rateHits.set(key, hits);
+  return hits > maxPerMinute;
+}
+
+// 3C. Claims: first one wins, saved to Firestore so a restart cannot free a used payment
+async function loadSavedClaims() {
+  const sinceMs = Date.now() - 7 * 24 * 60 * 60 * 1000;
+  const load = async (collection, toClaim) => {
+    try {
+      const snap = await db.collection(collection).where("claimedAtMs", ">=", sinceMs).limit(5000).get();
+      snap.forEach((doc) => {
+        const d = doc.data() || {};
+        if (d.deleted) deletedTrxIds.add(doc.id);
+        else if (!claimsByTrx.has(doc.id)) claimsByTrx.set(doc.id, toClaim(d));
+      });
+    } catch (e) {
+      console.warn(`Could not load saved claims from ${collection}:`, e.message);
+    }
+  };
+  await load("listener_claims", (d) => ({ orderId: d.orderId, invoiceNo: d.invoiceNo || null, bank: d.bank || null }));
+  await load("aba_claimed_trx", (d) => ({ orderId: d.saleId || d.orderNo || "CLAIMED", invoiceNo: d.orderNo || null }));
+  console.log(`🔐 Restored ${claimsByTrx.size} used payment(s) and ${deletedTrxIds.size} deleted ID(s).`);
+}
+
+function claimPayment(trxId, orderId, invoiceNo, access) {
+  const current = claimsByTrx.get(trxId);
+  if (current) {
+    // POS claims by sale ID, B2C by order number: accept a repeat from the same order in either form
+    const same = [current.orderId, current.invoiceNo].filter(Boolean).some((v) => v === orderId || v === invoiceNo);
+    return { ok: same, alreadyClaimed: true, claim: current };
+  }
+  const payment = recentPaymentsMap.get(trxId);
+  // The bank's own details are kept with the claim, so the payment can still be checked days later
+  const bank = payment
+    ? { amount: payment.amount, currency: payment.currency, apv: payment.apv, chatId: payment.chatId, receivedAt: payment.receivedAt }
+    : null;
+  const claim = { orderId, invoiceNo: invoiceNo || null, bank };
+  claimsByTrx.set(trxId, claim); // synchronous, so two simultaneous requests can never both win
+  if (payment) {
+    payment.claimedByOrderId = claim.orderId;
+    payment.claimedByInvoiceNo = claim.invoiceNo;
+    broadcastToSseClients(payment, { staffOnly: true });
+  }
+  db.collection("listener_claims")
+    .doc(trxId)
+    .set({ trxId, orderId: claim.orderId, invoiceNo: claim.invoiceNo, bank, claimedBy: access.key || access.level, claimedAtMs: Date.now() })
+    .catch((e) => console.warn(`Claim ${trxId} is held in memory only:`, e.message));
+  return { ok: true, alreadyClaimed: false, claim };
+}
+
+// Bank record for a transaction: the live feed first, then the copy saved with its claim
+function findBankPayment(trxId) {
+  const live = recentPaymentsMap.get(trxId);
+  if (live) return live;
+  const claim = claimsByTrx.get(trxId);
+  return claim?.bank ? { trxId, ...claim.bank, claimedByOrderId: claim.orderId, claimedByInvoiceNo: claim.invoiceNo } : null;
+}
+
+function isExpectedAmount(payment, expectKhr, rate) {
+  const paid = Number(payment.amount) || 0;
+  if (paid <= 0 || !(expectKhr > 0)) return false;
+  if (String(payment.currency).toUpperCase() !== "USD") return Math.abs(Math.round(paid) - Math.round(expectKhr)) <= 1;
+  const safeRate = Math.max(100, rate || 4000);
+  return Math.abs(paid - expectKhr / safeRate) <= 0.03 || Math.abs(Math.round(paid * safeRate) - expectKhr) <= 100;
+}
 
 // 4. Cambodia (UTC+7) Minute-Granularity Timestamp Alignment Helper
 function fromCambodiaWallClockToUtcMs(year, monthIndex, day, hours, mins, secs = 0) {
@@ -560,6 +701,8 @@ async function saveParsedPaymentToFirestore(
   }
 
   const trxId = String(parsed.trxId).trim();
+  // Must be a safe Firestore document ID, and must not be one an Admin removed
+  if (!/^[0-9A-Za-z-]{4,64}$/.test(trxId) || deletedTrxIds.has(trxId)) return null;
 
   // O(1) Duplicate Fast-Path: avoids double-work when both NewMessage & Raw MTProto fire
   if (savedTrxMemory.has(trxId)) {
@@ -570,13 +713,13 @@ async function saveParsedPaymentToFirestore(
   const effectiveReceivedAt =
     Number(messageTimestampMs) > 0 ? Number(messageTimestampMs) : Date.now();
 
-  const existing = recentPaymentsMap.get(trxId);
+  const claim = claimsByTrx.get(trxId);
   const docPayload = {
     ...parsed,
     chatId: cleanChatId,
     receivedAt: effectiveReceivedAt,
-    claimedByOrderId: existing?.claimedByOrderId || null,
-    claimedByInvoiceNo: existing?.claimedByInvoiceNo || null,
+    claimedByOrderId: claim?.orderId || null,
+    claimedByInvoiceNo: claim?.invoiceNo || null,
   };
 
   // CRITICAL 0ms PATH: Push to connected POS terminals via SSE IMMEDIATELY before buffer/DB work!
@@ -602,9 +745,15 @@ async function saveParsedPaymentToFirestore(
 
   // Non-blocking background Firestore persistence when Bypass DB is OFF
   const writeStartMs = performance.now();
+  const cloudDoc = { ...docPayload };
+  if (!claim) {
+    // Never write empty claim fields: with merge they would erase a claim already saved in the cloud
+    delete cloudDoc.claimedByOrderId;
+    delete cloudDoc.claimedByInvoiceNo;
+  }
   db.collection("aba_payments")
     .doc(trxId)
-    .set(docPayload, { merge: true })
+    .set(cloudDoc, { merge: true })
     .then(() => {
       if (broadcastLive) {
         const elapsedMs = Math.round(performance.now() - writeStartMs);
@@ -636,7 +785,53 @@ const client = new TelegramClient(new StringSession(sessionStr), apiId, apiHash,
 
 client.setLogLevel("error");
 
+await loadSavedClaims();
 await client.connect();
+const telegramAuthorized = await client.checkAuthorization().catch(() => false);
+if (!telegramAuthorized) {
+  console.error("❌ TG_SESSION is not logged in. Create a new session and update TG_SESSION. No payment can be read.");
+}
+
+// 7B. Trusted sender: only the ABA PayWay bot can announce a payment
+const PAYWAY_BOT_USERNAME = String(process.env.PAYWAY_BOT_USERNAME || "PayWayByABA_bot").trim().replace(/^@/, "");
+const trustedSenderIds = new Set(
+  String(process.env.PAYWAY_SENDER_IDS || "").split(/[\s,;]+/).map((s) => s.trim()).filter(Boolean)
+);
+const rejectedSenders = new Map(); // senderId -> count, shown to Admins on /health
+
+async function resolveTrustedBot() {
+  try {
+    const bot = await client.getEntity(PAYWAY_BOT_USERNAME);
+    if (!bot?.bot) throw new Error(`@${PAYWAY_BOT_USERNAME} is not a bot`);
+    trustedSenderIds.add(String(bot.id));
+    console.log(`✅ Trusted PayWay sender: @${PAYWAY_BOT_USERNAME} (${bot.id})`);
+    return true;
+  } catch (e) {
+    console.error(`❌ Could not confirm @${PAYWAY_BOT_USERNAME}: ${e.message}. Retrying every minute.`);
+    return false;
+  }
+}
+if (!(await resolveTrustedBot())) {
+  const retry = setInterval(async () => {
+    if (await resolveTrustedBot()) clearInterval(retry);
+  }, 60 * 1000);
+}
+
+function isFromPayWay(msg) {
+  const from = msg?.fromId;
+  const senderId = String(msg?.senderId || from?.userId || from?.channelId || from?.chatId || "");
+  if (senderId && trustedSenderIds.has(senderId)) return true;
+  const key = senderId || "unknown";
+  if (!rejectedSenders.has(key)) {
+    console.warn(
+      `🚫 Ignored a payment-style message from sender ${key} (not the PayWay bot). ` +
+        `If this IS your PayWay sender, add it to PAYWAY_SENDER_IDS.`
+    );
+  }
+  if (rejectedSenders.size > 200) rejectedSenders.clear();
+  rejectedSenders.set(key, (rejectedSenders.get(key) || 0) + 1);
+  return false;
+}
 console.log("==================================================================");
 console.log("⚡ Connected to Telegram MTProto (Phase 1: 0ms SSE Push + UTC+7)!");
 console.log("   Allowed Shop Chat IDs:", Array.from(getEffectiveAllowedChatIds()));
@@ -649,6 +844,7 @@ const resolvedPeerByNormId = new Map();
 let lastDialogRefreshMs = 0;
 let isSweeping = false;
 let activeSweepPromise = null;
+let sweepPausedUntilMs = 0;
 
 async function resolveWhitelistedPeers(forceRefresh = false, targetChatIdFilter = "") {
   const now = Date.now();
@@ -674,7 +870,11 @@ async function resolveWhitelistedPeers(forceRefresh = false, targetChatIdFilter 
     }
 
     for (const normId of getEffectiveAllowedChatIds()) {
-      if (!resolvedPeerByNormId.has(normId)) {
+      const known = resolvedPeerByNormId.get(normId);
+      if (known) {
+        // Resolved earlier but outside the latest 100 dialogs: keep sweeping it
+        if (!matched.some((m) => m.normId === normId)) matched.push(known);
+      } else {
         const rawHint = configuredRawChatIdMap.get(normId) || `-${normId}`;
         const candidates = [rawHint, `-100${normId}`, `-${normId}`];
         for (const cand of candidates) {
@@ -766,7 +966,7 @@ async function fetchHistoricalGroupMessages({
         if (!text) continue;
 
         const parsed = parseABAPayWay(text, msgServerMs);
-        if (parsed && parsed.trxId) {
+        if (parsed && parsed.trxId && isFromPayWay(msg)) {
           const saved = await saveParsedPaymentToFirestore(
             parsed,
             peerObj.chatId,
@@ -787,216 +987,249 @@ async function fetchHistoricalGroupMessages({
   return extractedResults;
 }
 
-// 10. HTTP Server (`/recent`, `/history`, `/sync-config`, `/events`, `/claim`, `/delete`)
+// 10. HTTP Server (`/health`, `/recent`, `/history`, `/events`, `/claim`, `/delete`, `/sync-config`)
 const port = Number(process.env.PORT || 10000);
-http
-  .createServer(async (req, res) => {
+const allowedOrigins = String(process.env.ALLOWED_ORIGINS || "").split(/[\s,;]+/).map((s) => s.trim().replace(/\/+$/, "")).filter(Boolean);
+const historyInFlight = new Map(); // identical /history requests share one Telegram scan
+let lastConfigSyncMs = 0;
+
+function sendJson(res, status, body) {
+  res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+  res.end(JSON.stringify(body));
+}
+
+async function handleRequest(req, res) {
+  const origin = String(req.headers.origin || "");
+  if (allowedOrigins.length === 0) {
     res.setHeader("Access-Control-Allow-Origin", "*");
-    res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-    res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+  } else if (allowedOrigins.includes(origin)) {
+    res.setHeader("Access-Control-Allow-Origin", origin);
+    res.setHeader("Vary", "Origin");
+  }
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
+  if (req.method === "OPTIONS") {
+    res.writeHead(204);
+    return res.end();
+  }
 
-    if (req.method === "OPTIONS") {
-      res.writeHead(204);
-      res.end();
-      return;
-    }
+  let urlObj;
+  try {
+    urlObj = new URL(`http://localhost${String(req.url || "/").replace(/^\/+/, "/")}`);
+  } catch (e) {
+    return sendJson(res, 400, { ok: false, error: "Bad request" });
+  }
+  const pathname = urlObj.pathname;
+  const query = (name) => String(urlObj.searchParams.get(name) || "").trim();
 
-    const urlObj = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
-    const pathname = urlObj.pathname;
-    const shouldScan = urlObj.searchParams.get("scan") === "1";
-    const filterChatParam = String(urlObj.searchParams.get("chatId") || "").trim();
+  // Public status for keep-alive pings. Contains no payment or shop data.
+  if (pathname === "/" || pathname === "/health") {
+    const access = readToken(req, urlObj) ? await resolveAccess(readToken(req, urlObj)) : { level: "none" };
+    return sendJson(res, 200, {
+      ok: true,
+      service: "solaris-aba-listener-v8",
+      ts: Date.now(),
+      uptimeSeconds: Math.round(process.uptime()),
+      telegramReady: telegramAuthorized && client.connected !== false,
+      payWaySenderReady: trustedSenderIds.size > 0,
+      loginRequired: REQUIRE_LOGIN,
+      ...(access.level === "admin" ? { rejectedSenders: Object.fromEntries(rejectedSenders), streams: sseClients.size } : {}),
+    });
+  }
 
-    // Endpoint 0: Instant Config & Whitelist Reload (`/sync-config`)
-    if (pathname === "/sync-config") {
+  const ip = String(req.headers["x-forwarded-for"] || req.socket?.remoteAddress || "").split(",")[0].trim();
+  // Checked before the login so junk tokens cannot be used to flood the login check
+  if (isRateLimited(`ip:${ip}`, 1200)) return sendJson(res, 429, { ok: false, error: "Too many requests" });
+
+  const access = await resolveAccess(readToken(req, urlObj));
+  if (access.level === "unavailable") return sendJson(res, 503, { ok: false, error: "Login check unavailable, retry" });
+  if (access.level === "none") return sendJson(res, 401, { ok: false, error: "Login required" });
+
+  const isCustomer = access.level === "customer";
+  const filterChatParam = query("chatId");
+  const filterSet = parseFilterChatSet(filterChatParam);
+  if (isCustomer) {
+    if (isRateLimited(`c:${access.key}`, 240)) return sendJson(res, 429, { ok: false, error: "Too many requests" });
+    if (["/history", "/delete", "/sync-config"].includes(pathname)) return sendJson(res, 403, { ok: false, error: "Staff only" });
+    if (!filterSet && pathname !== "/claim") return sendJson(res, 400, { ok: false, error: "chatId is required" });
+  }
+
+  // Config reload
+  if (pathname === "/sync-config") {
+    if (Date.now() - lastConfigSyncMs > 5000) {
+      lastConfigSyncMs = Date.now();
       await refreshConfiguredShopChatIds();
       await resolveWhitelistedPeers(true);
-      res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
-      res.end(
-        JSON.stringify({
-          ok: true,
-          renderListenerUrl: getEffectiveRenderListenerUrl(),
-          renderListenerSource: dynamicRenderUrlSource,
-          renderUrlByShopId: Object.fromEntries(renderUrlByShopIdMap),
-          allowedChatIds: Array.from(getEffectiveAllowedChatIds()),
-          bypassFirebaseDbMap: Object.fromEntries(bypassDbByChatIdMap),
-        })
-      );
-      return;
     }
+    return sendJson(res, 200, {
+      ok: true,
+      renderListenerSource: dynamicRenderUrlSource,
+      ...(access.level === "admin" || access.level === "staff"
+        ? { allowedChatIds: Array.from(getEffectiveAllowedChatIds()), bypassFirebaseDbMap: Object.fromEntries(bypassDbByChatIdMap) }
+        : {}),
+    });
+  }
 
-    // Endpoint A: Deep Historical Backfill (`/history?chatId=...&startMs=...&endMs=...&limit=800`)
-    if (pathname === "/history") {
-      try {
-        const startMs = Number(urlObj.searchParams.get("startMs")) || 0;
-        const endMs = Number(urlObj.searchParams.get("endMs")) || Date.now();
-        const limit = Number(urlObj.searchParams.get("limit")) || 800;
-
-        const historicalPayments = await fetchHistoricalGroupMessages({
-          chatId: filterChatParam,
-          startMs,
-          endMs,
-          maxMessagesPerChat: limit,
-        });
-
-        res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
-        res.end(
-          JSON.stringify({
-            ok: true,
-            count: historicalPayments.length,
-            chatId: filterChatParam,
-            startMs,
-            endMs,
-            payments: historicalPayments,
-          })
-        );
-      } catch (err) {
-        res.writeHead(500, { "Content-Type": "application/json", "Cache-Control": "no-store" });
-        res.end(JSON.stringify({ ok: false, error: err.message || "History scan failed" }));
-      }
-      return;
+  // Historical backfill
+  if (pathname === "/history") {
+    const startMs = Number(query("startMs")) || 0;
+    const endMs = Number(query("endMs")) || Date.now();
+    const limit = Number(query("limit")) || 800;
+    // Apps send endMs = "now", so round it for the shared key
+    const key = `${filterChatParam}|${startMs}|${Math.floor(endMs / 10000)}|${limit}`;
+    let job = historyInFlight.get(key);
+    if (!job) {
+      if (historyInFlight.size >= 6) return sendJson(res, 429, { ok: false, error: "Busy, retry shortly" });
+      job = fetchHistoricalGroupMessages({ chatId: filterChatParam, startMs, endMs, maxMessagesPerChat: limit });
+      historyInFlight.set(key, job);
+      job.catch(() => {}).finally(() => historyInFlight.delete(key));
     }
+    const payments = await job;
+    return sendJson(res, 200, { ok: true, count: payments.length, chatId: filterChatParam, startMs, endMs, payments });
+  }
 
-    // Endpoint B: Ultra-Fast Zero-Delay Server-Sent Events (`/events`, `/stream`, `/sse`)
-    if (pathname === "/events" || pathname === "/stream" || pathname === "/sse") {
-      // Disable Nagle's algorithm & enable TCP keepalive for 0ms packet flushing
-      try {
-        req.socket?.setNoDelay?.(true);
-        req.socket?.setKeepAlive?.(true, 15000);
-      } catch (e) {}
+  // Live stream
+  if (pathname === "/events" || pathname === "/stream" || pathname === "/sse") {
+    if (sseClients.size >= 1000) return sendJson(res, 503, { ok: false, error: "Too many streams" });
+    // No Nagle delay: a payment leaves in its own packet immediately
+    req.socket?.setNoDelay?.(true);
+    req.socket?.setKeepAlive?.(true, 15000);
 
-      const filterSet = parseFilterChatSet(filterChatParam);
-      const snapshotLimit = Math.min(
-        120,
-        Math.max(0, Number(urlObj.searchParams.get("snapshotLimit")) || 30)
-      );
+    const rawSnapshot = urlObj.searchParams.get("snapshotLimit");
+    const snapshotLimit = Math.min(isCustomer ? 10 : 120, Math.max(0, rawSnapshot === null ? 30 : Number(rawSnapshot) || 0));
+    const initialPayments = collectPayments({ filterSet, limit: snapshotLimit, isCustomer });
 
-      const initialPayments = [];
-      if (snapshotLimit > 0) {
-        for (let i = 0; i < recentPaymentsBuffer.length && initialPayments.length < snapshotLimit; i++) {
-          const p = recentPaymentsBuffer[i];
-          if (isChatAllowed(p.chatId, filterSet)) {
-            initialPayments.push(p);
-          }
-        }
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-cache, no-transform",
+      Connection: "keep-alive",
+      "X-Accel-Buffering": "no",
+    });
+    res.flushHeaders?.();
+    res.write(`retry: 1000\ndata: ${JSON.stringify({ type: "CONNECTED", ts: Date.now(), payments: initialPayments })}\n\n`);
+
+    const clientEntry = { res, filterSet, access, expiresAtMs: access.expiresAtMs || 0 };
+    sseClients.add(clientEntry);
+    req.on("close", () => sseClients.delete(clientEntry));
+    return;
+  }
+
+  // Mark a payment as used
+  if (pathname === "/claim") {
+    const trxId = query("trxId");
+    const orderId = query("orderId").slice(0, 120);
+    const invoiceNo = query("invoiceNo").slice(0, 120);
+    if (!/^[0-9A-Za-z-]{4,64}$/.test(trxId) || !orderId) return sendJson(res, 400, { ok: false, error: "trxId and orderId are required" });
+    const payment = recentPaymentsMap.get(trxId);
+    if (!payment && !["admin", "staff"].includes(access.level)) return sendJson(res, 404, { ok: false, error: "Unknown payment" });
+    if (isCustomer && !claimsByTrx.has(trxId) && !isVisibleToCustomer(payment)) return sendJson(res, 403, { ok: false, error: "Payment is too old" });
+    // verify=1 (POS): the bank record must exist here and fit the bill, checked before anything is claimed
+    if (query("verify") === "1") {
+      const bankPayment = findBankPayment(trxId);
+      if (!bankPayment) return sendJson(res, 404, { ok: false, trxId, reason: "unknown_payment" });
+      if (!isChatAllowed(bankPayment.chatId, filterSet)) return sendJson(res, 409, { ok: false, trxId, reason: "wrong_branch" });
+      if (!isExpectedAmount(bankPayment, Number(query("expectKhr")), Number(query("rate")))) {
+        return sendJson(res, 409, { ok: false, trxId, reason: "wrong_amount" });
       }
-
-      res.writeHead(200, {
-        "Content-Type": "text/event-stream",
-        "Cache-Control": "no-cache, no-transform",
-        Connection: "keep-alive",
-        "X-Accel-Buffering": "no",
-      });
-      if (typeof res.flushHeaders === "function") {
-        res.flushHeaders();
-      }
-      res.write(
-        `retry: 1000\ndata: ${JSON.stringify({
-          type: "CONNECTED",
-          ts: Date.now(),
-          payments: initialPayments,
-        })}\n\n`
-      );
-
-      const clientEntry = { res, filterSet };
-      sseClients.add(clientEntry);
-      req.on("close", () => sseClients.delete(clientEntry));
-      return;
     }
+    const result = claimPayment(trxId, orderId, invoiceNo, access);
+    return sendJson(res, result.ok ? 200 : 409, {
+      ok: result.ok,
+      trxId,
+      ...(result.ok && query("verify") === "1" ? { payment: isCustomer ? toCustomerView(findBankPayment(trxId)) : findBankPayment(trxId) } : {}),
+      ...(result.ok ? {} : { reason: "already_claimed", ...(isCustomer ? {} : { claimedByOrderId: result.claim.orderId }) }),
+    });
+  }
 
-    // Endpoint C: Mark a payment as claimed in memory (`/claim`)
-    if (pathname === "/claim") {
-      const trxId = String(urlObj.searchParams.get("trxId") || "").trim();
-      const orderId = String(urlObj.searchParams.get("orderId") || "").trim();
-      const invoiceNo = String(urlObj.searchParams.get("invoiceNo") || "").trim();
-      if (trxId) {
-        const found = recentPaymentsMap.get(trxId);
-        if (found) {
-          found.claimedByOrderId = orderId || "CLAIMED";
-          if (invoiceNo) found.claimedByInvoiceNo = invoiceNo;
-        }
+  // Look up one bank transaction (used by POS before handing over an online order)
+  if (pathname === "/payment") {
+    if (isCustomer) return sendJson(res, 403, { ok: false, error: "Staff only" });
+    const payment = findBankPayment(query("trxId"));
+    return sendJson(res, payment ? 200 : 404, payment ? { ok: true, payment } : { ok: false, reason: "unknown_payment" });
+  }
+
+  // Remove from the feed
+  if (pathname === "/delete") {
+    if (access.level !== "admin") return sendJson(res, 403, { ok: false, error: "Admin only" });
+    const ids = (query("trxIds") || query("trxId")).split(/[\s,]+/).filter((id) => /^[0-9A-Za-z-]{4,64}$/.test(id)).slice(0, 400);
+    const batch = db.batch();
+    let removed = 0;
+    for (const id of ids) {
+      deletedTrxIds.add(id);
+      const idx = recentPaymentsBuffer.findIndex((p) => String(p.trxId) === id);
+      if (idx !== -1) {
+        recentPaymentsBuffer.splice(idx, 1);
+        removed++;
       }
-      res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
-      res.end(JSON.stringify({ ok: true, trxId }));
-      return;
+      recentPaymentsMap.delete(id);
+      batch.set(db.collection("listener_claims").doc(id), { trxId: id, deleted: true, claimedBy: access.key, claimedAtMs: Date.now() }, { merge: true });
     }
+    if (ids.length > 0) await batch.commit();
+    return sendJson(res, 200, { ok: true, removed });
+  }
 
-    // Endpoint D: Delete payment(s) from in-memory ring buffer (`/delete`)
-    if (pathname === "/delete") {
-      const rawIds = String(
-        urlObj.searchParams.get("trxIds") || urlObj.searchParams.get("trxId") || ""
-      ).trim();
-      const idsToDelete = new Set(
-        rawIds
-          .split(/[\s,]+/)
-          .map((s) => s.trim())
-          .filter(Boolean)
-      );
-      let removed = 0;
-      if (idsToDelete.size > 0) {
-        for (let i = recentPaymentsBuffer.length - 1; i >= 0; i--) {
-          const itemTrx = String(recentPaymentsBuffer[i]?.trxId || "").trim();
-          if (idsToDelete.has(itemTrx)) {
-            recentPaymentsBuffer.splice(i, 1);
-            recentPaymentsMap.delete(itemTrx);
-            savedTrxMemory.delete(itemTrx);
-            removed++;
-          }
-        }
-      }
-      res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
-      res.end(JSON.stringify({ ok: true, removed }));
-      return;
-    }
-
-    // Fast bounded micro-sweep on `?scan=1` so "Check Now" & fallback polls get fresh Telegram data immediately
-    if (shouldScan) {
+  // Payment feed
+  if (pathname === "/recent" || pathname === "/payments") {
+    if (query("scan") === "1") {
       await Promise.race([
         syncRecentGroupHistory(false, filterChatParam).catch(() => {}),
         new Promise((r) => setTimeout(r, 1200)),
       ]);
     }
-
-    // Endpoint E: JSON Payment Feed (`/recent`, `/payments`, or root `/?scan=1`)
-    const filterSet = parseFilterChatSet(filterChatParam);
-    const startMsParam = Number(urlObj.searchParams.get("startMs")) || 0;
-    const sinceMsParam = Number(urlObj.searchParams.get("sinceMs")) || 0;
-    const effectiveMinMs = Math.max(startMsParam, sinceMsParam);
-    const endMsParam = Number(urlObj.searchParams.get("endMs")) || 0;
-    const rawLimit = Number(urlObj.searchParams.get("limit"));
-    const limitParam = Math.min(2000, Math.max(1, isNaN(rawLimit) || rawLimit <= 0 ? 300 : rawLimit));
-
-    const matchedPayments = [];
-    for (let i = 0; i < recentPaymentsBuffer.length; i++) {
-      const p = recentPaymentsBuffer[i];
-      const rec = Number(p.receivedAt) || 0;
-      // Early exit: buffer is sorted descending by receivedAt
-      if (effectiveMinMs > 0 && rec > 0 && rec < effectiveMinMs) break;
-      if (endMsParam > 0 && rec > endMsParam) continue;
-      if (!isChatAllowed(p.chatId, filterSet)) continue;
-      matchedPayments.push(p);
-      if (matchedPayments.length >= limitParam) break;
-    }
-
-    res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
-    res.end(
-      JSON.stringify({
-        ok: true,
-        status: "ok",
-        service: "solaris-aba-listener-v7-fastpush",
-        ts: Date.now(),
-        uptimeSeconds: Math.round(process.uptime()),
-        renderListenerUrl: getEffectiveRenderListenerUrl(),
-        renderListenerSource: dynamicRenderUrlSource,
-        allowedChatIds: Array.from(getEffectiveAllowedChatIds()),
-        bypassFirebaseDbMap: Object.fromEntries(bypassDbByChatIdMap),
-        cachedPayments: matchedPayments.length,
-        firestoreQuotaPaused: Date.now() < firestoreQuotaExhaustedUntil,
-        payments: matchedPayments,
-      })
+    const rawLimit = Number(query("limit"));
+    const limit = Math.min(isCustomer ? 60 : 2000, Math.max(1, rawLimit > 0 ? rawLimit : 300));
+    const payments = collectPayments({
+      filterSet,
+      limit,
+      isCustomer,
+      minMs: Math.max(Number(query("startMs")) || 0, Number(query("sinceMs")) || 0),
+      maxMs: Number(query("endMs")) || 0,
+    });
+    const bypassMap = Object.fromEntries(
+      Array.from(bypassDbByChatIdMap).filter(([id]) => !isCustomer || filterSet.has(id))
     );
+    return sendJson(res, 200, {
+      ok: true,
+      status: "ok",
+      service: "solaris-aba-listener-v8",
+      ts: Date.now(),
+      bypassFirebaseDbMap: bypassMap,
+      cachedPayments: payments.length,
+      firestoreQuotaPaused: Date.now() < firestoreQuotaExhaustedUntil,
+      ...(isCustomer ? {} : { allowedChatIds: Array.from(getEffectiveAllowedChatIds()), uptimeSeconds: Math.round(process.uptime()) }),
+      payments,
+    });
+  }
+
+  return sendJson(res, 404, { ok: false, error: "Not found" });
+}
+
+function collectPayments({ filterSet, limit, isCustomer = false, minMs = 0, maxMs = 0 }) {
+  const out = [];
+  for (let i = 0; i < recentPaymentsBuffer.length && out.length < limit; i++) {
+    const p = recentPaymentsBuffer[i];
+    const rec = Number(p.receivedAt) || 0;
+    if (minMs > 0 && rec > 0 && rec < minMs) break; // sorted newest first
+    if (maxMs > 0 && rec > maxMs) continue;
+    if (!isChatAllowed(p.chatId, filterSet)) continue;
+    if (isCustomer && !isVisibleToCustomer(p)) continue;
+    out.push(isCustomer ? toCustomerView(p) : p);
+  }
+  return out;
+}
+
+http
+  .createServer((req, res) => {
+    // One failed request must never stop the listener
+    handleRequest(req, res).catch((err) => {
+      console.error(`Request error on ${String(req.url || "").split("?")[0]}:`, err.message);
+      if (!res.headersSent) sendJson(res, 500, { ok: false, error: "Server error" });
+      else res.end();
+    });
   })
   .listen(port, () => {
-    console.log(`🌐 Listener HTTP, History & 0ms SSE server active on port ${port}`);
+    console.log(`🌐 Listener active on port ${port} | login required: ${REQUIRE_LOGIN}`);
+    if (!REQUIRE_LOGIN) console.warn("⚠️ Transition mode: requests without a login still see payment data. Set REQUIRE_LOGIN=true once all apps are updated.");
   });
 
 // Dynamic Self-Keep-Alive Ping every 4 minutes using endpoint from Firestore `payway_secrets/`
@@ -1004,7 +1237,7 @@ setInterval(() => {
   try {
     const targetBase = getEffectiveRenderListenerUrl();
     if (!targetBase) return;
-    const pingUrl = `${targetBase}/?keepalive=${Date.now()}`;
+    const pingUrl = `${targetBase}/health?keepalive=${Date.now()}`;
     const transport = targetBase.startsWith("http://") ? http : https;
     transport
       .get(pingUrl, (res) => {
@@ -1031,10 +1264,12 @@ client.addEventHandler(async (ev) => {
     const msgServerMs = ev.message?.date ? Number(ev.message.date) * 1000 : Date.now();
     const effectiveMs = Math.abs(Date.now() - msgServerMs) < 90000 ? Date.now() : msgServerMs;
     const parsed = parseABAPayWay(rawMessage, effectiveMs);
-    if (!parsed) return;
+    if (!parsed || !isFromPayWay(ev.message)) return;
 
     await saveParsedPaymentToFirestore(parsed, incomingChatId, effectiveMs, true);
-  } catch (err) {}
+  } catch (err) {
+    console.error("Live message error:", err.message);
+  }
 }, new NewMessage({}));
 
 // 11B. RAW MTPROTO UPDATE FALLBACK
@@ -1056,14 +1291,17 @@ client.addEventHandler(async (update) => {
     const msgServerMs = msgObj?.date ? Number(msgObj.date) * 1000 : Date.now();
     const effectiveMs = Math.abs(Date.now() - msgServerMs) < 90000 ? Date.now() : msgServerMs;
     const parsed = parseABAPayWay(rawText, effectiveMs);
-    if (!parsed) return;
+    if (!parsed || !isFromPayWay(msgObj)) return;
 
     await saveParsedPaymentToFirestore(parsed, rawPeerId, effectiveMs, true);
-  } catch (err) {}
+  } catch (err) {
+    console.error("Raw update error:", err.message);
+  }
 });
 
 // 12. INITIAL BOOT & FAST LIVE TARGET-GROUP SWEEP (1.5s fallback cadence)
 async function syncRecentGroupHistory(isInitialBoot = false, targetChatIdFilter = "") {
+  if (Date.now() < sweepPausedUntilMs) return;
   if (isSweeping && activeSweepPromise) return activeSweepPromise;
   if (getEffectiveAllowedChatIds().size === 0) return;
 
@@ -1087,7 +1325,7 @@ async function syncRecentGroupHistory(isInitialBoot = false, targetChatIdFilter 
                   ? Date.now()
                   : msgServerMs;
               const parsed = parseABAPayWay(text, effectiveMs);
-              if (parsed) {
+              if (parsed && isFromPayWay(msg)) {
                 await saveParsedPaymentToFirestore(
                   parsed,
                   d.chatId,
@@ -1096,7 +1334,13 @@ async function syncRecentGroupHistory(isInitialBoot = false, targetChatIdFilter 
                 );
               }
             }
-          } catch (innerErr) {}
+          } catch (innerErr) {
+            // Telegram said to slow down: wait exactly as long as it asks instead of hitting it again
+            if (Number(innerErr?.seconds) > 0) {
+              sweepPausedUntilMs = Date.now() + (Number(innerErr.seconds) + 1) * 1000;
+              console.warn(`Telegram asked the sweep to pause for ${innerErr.seconds}s. Live push is unaffected.`);
+            }
+          }
         })
       );
     } catch (err) {
@@ -1113,4 +1357,26 @@ async function syncRecentGroupHistory(isInitialBoot = false, targetChatIdFilter 
 }
 
 await syncRecentGroupHistory(true);
-setInterval(() => syncRecentGroupHistory(false), 1500);
+if (rejectedSenders.size > 0 && recentPaymentsBuffer.length === 0) {
+  console.error(
+    "❌ Payment messages were found, but NONE came from the trusted PayWay bot. Real sender IDs:",
+    Object.fromEntries(rejectedSenders),
+    "— check PAYWAY_BOT_USERNAME, or put the correct ID in PAYWAY_SENDER_IDS."
+  );
+}
+
+// Safety-net sweep: every 1.5s while a terminal is watching, every 15s when nobody is
+let lastSweepMs = 0;
+setInterval(() => {
+  if (sseClients.size === 0 && Date.now() - lastSweepMs < 15000) return;
+  lastSweepMs = Date.now();
+  syncRecentGroupHistory(false);
+}, 1500);
+
+// On redeploy, release the Telegram session before the new instance uses it
+const shutdown = async () => {
+  await Promise.race([client.disconnect().catch(() => {}), new Promise((r) => setTimeout(r, 3000))]);
+  process.exit(0);
+};
+process.on("SIGTERM", shutdown);
+process.on("SIGINT", shutdown);
