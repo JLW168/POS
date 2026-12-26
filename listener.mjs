@@ -1,33 +1,29 @@
 /**
- * ABA PayWay Telegram Group Listener Bridge — Phase 1 Ultra-Fast Push Edition (listener.mjs)
+ * ABA PayWay Telegram Listener — v9 (secured, saves B2C orders) - Phase 9 - 26 Dec 2026
  *
- * PHASE 1 SPEED & LATENCY UPGRADES:
- * 1. 0ms BROADCAST-FIRST SSE PIPELINE:
- *    - Enables TCP_NODELAY (`setNoDelay(true)`) + `res.flushHeaders()` on `/events`, `/stream`, `/sse`
- *      to eliminate Nagle buffering delays (saves 40ms–200ms per payment push).
- *    - Broadcasts new live payments to matching SSE clients IMMEDIATELY before ring-buffer
- *      maintenance or Firestore writes.
- *    - Supports `?chatId=` scoped SSE subscriptions & lean initial snapshots (`?snapshotLimit=30`)
- *      so terminals only receive their own branch's payments with minimal parse overhead.
- * 2. O(1) IN-MEMORY RING BUFFER (NO 2,000-ITEM SORT PER MESSAGE):
- *    - Prepends in-order live payments in O(1) time instead of running `Array.sort()` on 2,000 items.
- *    - Uses binary insertion only for out-of-order historical backfill items.
- * 3. EXACT CAMBODIA (UTC+7) TIMESTAMP ALIGNMENT:
- *    - Fixes `parseAbaPaidAtToMs()` to anchor ABA PayWay wall-clock strings to Asia/Phnom_Penh (UTC+7)
- *      instead of Render's UTC+0 server clock, eliminating 7-hour timestamp drift.
- * 4. FAST FALLBACK SWEEP + INSTANT `?scan=1` MICRO-SWEEP + `?sinceMs=` DELTA FEED:
- *    - Cuts missed-push fallback sweep interval from 3,500ms to 1,500ms (`limit: 5`).
- *    - `/recent?scan=1` awaits a bounded micro-sweep (max 1,200ms) so manual/fallback checks return
- *      fresh Telegram messages immediately.
- *    - Supports `?sinceMs=` on `/recent` for tiny delta payloads.
+ * SECURITY
+ *  - Only messages sent by the ABA PayWay bot count as payments. Text typed or forwarded by people is ignored.
+ *  - Requests carry a Firebase login token. Staff see full data; B2C customers get a masked, short, unclaimed feed
+ *    for one branch. REQUIRE_LOGIN=true refuses everyone else.
+ *  - One payment, one order: the first claim wins, is saved in Firestore, and survives restarts.
+ *  - Online orders are priced, checked against the bank and saved here, never by the customer's browser.
+ *  - Deleting is Admin-only and a deleted payment never comes back.
+ *
+ * ENVIRONMENT (besides TG_API_ID, TG_API_HASH, TG_SESSION, FIREBASE_SERVICE_ACCOUNT)
+ *  REQUIRE_LOGIN        "true" once POS, B2C and Inventory all send logins. Default: false (transition mode).
+ *  PAYWAY_BOT_USERNAME  Default: PayWayByABA_bot
+ *  PAYWAY_SENDER_IDS    Optional extra trusted numeric Telegram sender IDs, comma separated.
+ *  ALLOWED_ORIGINS      Optional website list, e.g. https://jlw168.github.io (default: any).
  */
 import http from "node:http";
 import https from "node:https";
+import { randomUUID } from "node:crypto";
 import { TelegramClient } from "telegram";
 import { StringSession } from "telegram/sessions/index.js";
 import { NewMessage } from "telegram/events/index.js";
 import { initializeApp, applicationDefault, cert } from "firebase-admin/app";
-import { getFirestore } from "firebase-admin/firestore";
+import { getAuth } from "firebase-admin/auth";
+import { getFirestore, FieldValue } from "firebase-admin/firestore";
 
 // Fixed Cambodia Timezone Offset (Asia/Phnom_Penh = UTC+7, no DST)
 const CAMBODIA_UTC_OFFSET_MS = 7 * 60 * 60 * 1000;
@@ -101,6 +97,11 @@ async function refreshConfiguredShopChatIds() {
       db.collection("shops").get().catch(() => null),
       db.collection("payway_secrets").get().catch(() => null),
     ]);
+
+    // A failed read is not "no shops": keep the last good config instead of dropping live payments
+    if (!shopsSnap || !secretsSnap) {
+      throw new Error("Firestore config read failed; keeping previous whitelist");
+    }
 
     const activeIds = new Set();
 
@@ -260,7 +261,9 @@ const MAX_BUFFER_SIZE = 2000;
 const recentPaymentsBuffer = []; // Always maintained in descending `receivedAt` order
 const recentPaymentsMap = new Map(); // trxId -> paymentObj
 const savedTrxMemory = new Set();
-const sseClients = new Set(); // Set<{ res, filterSet: Set<string> | null }>
+const sseClients = new Set(); // Set<{ res, filterSet, access, expiresAtMs }>
+const claimsByTrx = new Map(); // trxId -> { orderId, invoiceNo }: source of truth for used payments
+const deletedTrxIds = new Set(); // Admin-deleted IDs stay out even though the message is still in Telegram
 
 function insertDescendingIntoBuffer(item) {
   const itemTs = Number(item.receivedAt) || 0;
@@ -344,36 +347,1081 @@ function upsertMemoryBuffer(docPayload) {
   return merged;
 }
 
-function broadcastToSseClients(paymentObj) {
+function writeSse(clientEntry, chunk) {
+  try {
+    clientEntry.res.write(chunk);
+  } catch (e) {
+    sseClients.delete(clientEntry);
+  }
+}
+
+function broadcastToSseClients(paymentObj, { staffOnly = false } = {}) {
   if (!paymentObj || sseClients.size === 0) return;
   const normChat = normalizeChatId(paymentObj.chatId || "");
-  const payload = `data: ${JSON.stringify(paymentObj)}\n\n`;
+  const fullPayload = `data: ${JSON.stringify(paymentObj)}\n\n`;
+  let customerPayload = "";
 
   for (const clientEntry of sseClients) {
-    // Respect optional per-terminal `?chatId=` filter so shops only get their own events
-    if (clientEntry.filterSet && normChat && !clientEntry.filterSet.has(normChat)) {
-      continue;
-    }
-    try {
-      clientEntry.res.write(payload);
-    } catch (e) {
-      sseClients.delete(clientEntry);
+    if (clientEntry.filterSet && normChat && !clientEntry.filterSet.has(normChat)) continue;
+    if (clientEntry.access.level !== "customer") {
+      writeSse(clientEntry, fullPayload);
+    } else if (!staffOnly && isVisibleToCustomer(paymentObj, clientEntry.access.key)) {
+      customerPayload ||= `data: ${JSON.stringify(toCustomerView(paymentObj))}\n\n`;
+      writeSse(clientEntry, customerPayload);
     }
   }
 }
 
-// 15s SSE heartbeat keeps Render proxy & mobile NAT tunnels warm without buffering
+// 15s SSE heartbeat keeps proxies & mobile NAT tunnels warm; streams end when their login token expires
 setInterval(() => {
   if (sseClients.size === 0) return;
-  const beat = `: heartbeat ${Date.now()}\n\n`;
+  const now = Date.now();
+  const beat = `: heartbeat ${now}\n\n`;
   for (const clientEntry of sseClients) {
-    try {
-      clientEntry.res.write(beat);
-    } catch (e) {
+    if (clientEntry.expiresAtMs && now > clientEntry.expiresAtMs) {
       sseClients.delete(clientEntry);
+      clientEntry.res.end(); // the app reconnects with a fresh token
+      continue;
     }
+    writeSse(clientEntry, beat);
   }
 }, 15000);
+
+// 3B. Who is asking? (Firebase login -> staff / customer)
+const REQUIRE_LOGIN = String(process.env.REQUIRE_LOGIN || "false").toLowerCase() === "true";
+const CUSTOMER_WINDOW_MS = 30 * 60 * 1000;
+const accessByToken = new Map(); // token -> { access, checkedAt }
+
+function readToken(req, urlObj) {
+  const header = String(req.headers.authorization || "");
+  return header.startsWith("Bearer ") ? header.slice(7).trim() : String(urlObj.searchParams.get("token") || "").trim();
+}
+
+// level: "admin" | "staff" | "customer" | "legacy" (no login, transition mode only) | "none"
+async function resolveAccess(token) {
+  if (!token) return { level: REQUIRE_LOGIN ? "none" : "legacy", key: "" };
+  const cached = accessByToken.get(token);
+  const now = Date.now();
+  if (cached && now - cached.checkedAt < 5 * 60 * 1000 && now < cached.access.expiresAtMs) return cached.access;
+
+  let decoded;
+  try {
+    decoded = await getAuth().verifyIdToken(token);
+  } catch (e) {
+    return { level: "none", key: "" };
+  }
+  let level = "customer";
+  if (decoded.firebase?.sign_in_provider !== "anonymous") {
+    try {
+      const snap = await db.collection("users").doc(decoded.uid).get();
+      const profile = snap.exists ? snap.data() || {} : null;
+      if (profile && !["Disactive", "Inactive"].includes(profile.status)) {
+        level = profile.role === "Admin" ? "admin" : "staff";
+      }
+    } catch (e) {
+      // Firestore unavailable: keep what we last knew about this login rather than stopping a cashier mid-sale
+      if (cached) return cached.access;
+      console.warn("Staff profile lookup failed:", e.message);
+      return { level: "unavailable", key: decoded.uid };
+    }
+  }
+  const access = { level, key: decoded.uid, expiresAtMs: decoded.exp * 1000 };
+  if (accessByToken.size > 1000) accessByToken.clear();
+  accessByToken.set(token, { access, checkedAt: now });
+  return access;
+}
+
+const maskName = (name) =>
+  String(name || "")
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((w) => `${w[0]}***`)
+    .join(" ");
+
+// What a B2C customer's browser needs to match its own payment, and nothing more
+function toCustomerView(p) {
+  const { rawText, ...rest } = p;
+  return { ...rest, payerName: maskName(p.payerName), maskedAccount: "***" };
+}
+
+const isVisibleToCustomer = (p, uid) =>
+  !p.claimedByOrderId && Date.now() - (Number(p.receivedAt) || 0) <= CUSTOMER_WINDOW_MS && isOwnPayment(uid, p);
+
+// Simple per-minute limiter
+const rateHits = new Map();
+setInterval(() => rateHits.clear(), 60 * 1000);
+function isRateLimited(key, maxPerMinute) {
+  const hits = (rateHits.get(key) || 0) + 1;
+  rateHits.set(key, hits);
+  return hits > maxPerMinute;
+}
+
+// 3C. Claims: first one wins, saved to Firestore so a restart cannot free a used payment
+async function loadSavedClaims() {
+  const sinceMs = Date.now() - 7 * 24 * 60 * 60 * 1000;
+  const load = async (collection, toClaim) => {
+    try {
+      const snap = await db.collection(collection).where("claimedAtMs", ">=", sinceMs).limit(5000).get();
+      snap.forEach((doc) => {
+        const d = doc.data() || {};
+        if (d.deleted) deletedTrxIds.add(doc.id);
+        else if (!claimsByTrx.has(doc.id)) claimsByTrx.set(doc.id, toClaim(d));
+      });
+    } catch (e) {
+      console.warn(`Could not load saved claims from ${collection}:`, e.message);
+    }
+  };
+  await load("listener_claims", (d) => ({ orderId: d.orderId, invoiceNo: d.invoiceNo || null, bank: d.bank || null }));
+  await load("aba_claimed_trx", (d) => ({ orderId: d.saleId || d.orderNo || "CLAIMED", invoiceNo: d.orderNo || null }));
+  console.log(`🔐 Restored ${claimsByTrx.size} used payment(s) and ${deletedTrxIds.size} deleted ID(s).`);
+}
+
+function claimPayment(trxId, orderId, invoiceNo, access) {
+  const current = claimsByTrx.get(trxId);
+  if (current) {
+    // POS claims by sale ID, B2C by order number: accept a repeat from the same order in either form
+    const same = [current.orderId, current.invoiceNo].filter(Boolean).some((v) => v === orderId || v === invoiceNo);
+    return { ok: same, alreadyClaimed: true, claim: current };
+  }
+  const payment = recentPaymentsMap.get(trxId);
+  // The bank's own details are kept with the claim, so the payment can still be checked days later
+  const bank = payment
+    ? { amount: payment.amount, currency: payment.currency, apv: payment.apv, chatId: payment.chatId, receivedAt: payment.receivedAt }
+    : null;
+  const claim = { orderId, invoiceNo: invoiceNo || null, bank };
+  claimsByTrx.set(trxId, claim); // synchronous, so two simultaneous requests can never both win
+  if (payment) {
+    payment.claimedByOrderId = claim.orderId;
+    payment.claimedByInvoiceNo = claim.invoiceNo;
+    broadcastToSseClients(payment, { staffOnly: true });
+  }
+  db.collection("listener_claims")
+    .doc(trxId)
+    .set({ trxId, orderId: claim.orderId, invoiceNo: claim.invoiceNo, bank, claimedBy: access.key || access.level, claimedAtMs: Date.now() })
+    .catch((e) => console.warn(`Claim ${trxId} is held in memory only:`, e.message));
+  return { ok: true, alreadyClaimed: false, claim };
+}
+
+// Bank record for a transaction: the live feed first, then the copy saved with its claim
+function findBankPayment(trxId) {
+  const live = recentPaymentsMap.get(trxId);
+  if (live) return live;
+  const claim = claimsByTrx.get(trxId);
+  return claim?.bank ? { trxId, ...claim.bank, claimedByOrderId: claim.orderId, claimedByInvoiceNo: claim.invoiceNo } : null;
+}
+
+function isExpectedAmount(payment, expectKhr, rate) {
+  const paid = Number(payment.amount) || 0;
+  if (paid <= 0 || !(expectKhr > 0)) return false;
+  if (String(payment.currency).toUpperCase() !== "USD") return Math.abs(Math.round(paid) - Math.round(expectKhr)) <= 1;
+  const safeRate = Math.max(100, rate || 4000);
+  return Math.abs(paid - expectKhr / safeRate) <= 0.03 || Math.abs(Math.round(paid * safeRate) - expectKhr) <= 100;
+}
+
+// ============================================================================
+// 3D. B2C ORDERS
+// The customer's browser sends only what it wants to buy. This service reads the real prices, checks the real bank
+// message, and saves the order, receipt, payment and stock change together. Firestore rules refuse them from browsers.
+//   POST /b2c/quote   { shopId, items, fulfilmentType, coords, totalKhr, expiresAtMs } -> the exact amount to pay
+//   POST /b2c/order   { orderId, quoteId, trxId, shopId, items, ... }                  -> the saved order
+//   POST /b2c/review  { productId, rating, comment }                                  -> the new product rating
+// ============================================================================
+const QUOTE_TTL_MS = 60 * 60 * 1000;
+const PAYMENT_CLOCK_SLACK_MS = 2 * 60 * 1000; // bank messages carry minutes, not seconds
+const quotes = new Map(); // quoteId -> { uid, signature, priced, offsetKhr, payKhr, reservedUntilMs, createdAtMs }
+const shopCache = new Map(); // shopId -> { shop, loadedAtMs }
+
+class OrderError extends Error {
+  constructor(status, reason, extra = {}) {
+    super(reason);
+    this.status = status;
+    this.body = { ok: false, reason, ...extra };
+  }
+}
+
+// ---------------------------------------------------------------- same rules as the B2C app (copied from b2c.html)
+const computeHaversineKm = (lat1, lon1, lat2, lon2) => {
+    const toRad = (deg) => (deg * Math.PI) / 180;
+    const R = 6371;
+    const dLat = toRad(lat2 - lat1);
+    const dLon = toRad(lon2 - lon1);
+    const a = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
+    return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+};
+
+const getShopCoords = (shop) => {
+    if (!shop) return null;
+    const pickValidPair = (rawLat, rawLng) => {
+        const lat = Number(rawLat);
+        const lng = Number(rawLng);
+        if (!isFinite(lat) || !isFinite(lng) || (lat === 0 && lng === 0)) return null;
+        if (Math.abs(lat) > 90 || Math.abs(lng) > 180) return null;
+        return { lat, lng };
+    };
+
+    // 1. Direct numeric fields, nested objects, or Firestore GeoPoint (_lat / _long)
+    const direct = pickValidPair(
+        shop.latitude ?? shop.lat ?? shop.coords?.lat ?? shop.coords?.latitude ??
+        shop.location?.latitude ?? shop.location?.lat ?? shop.location?._lat ??
+        shop.geo?.lat ?? shop.geo?.latitude ?? shop.geo?._lat ??
+        shop.geoPoint?.latitude ?? shop.geoPoint?._lat ?? shop.gps?.lat ?? shop.gps?.latitude,
+        shop.longitude ?? shop.lng ?? shop.lon ?? shop.coords?.lng ?? shop.coords?.longitude ??
+        shop.location?.longitude ?? shop.location?.lng ?? shop.location?._long ??
+        shop.geo?.lng ?? shop.geo?.longitude ?? shop.geo?._long ??
+        shop.geoPoint?.longitude ?? shop.geoPoint?._long ?? shop.gps?.lng ?? shop.gps?.longitude
+    );
+    if (direct) return direct;
+
+    // 2. Comma-separated string coordinates (e.g. "11.5517, 104.9255")
+    const coordStrings = [shop.coordinates, shop.latLng, shop.gpsString, typeof shop.location === 'string' ? shop.location : ''];
+    for (let i = 0; i < coordStrings.length; i++) {
+        const raw = String(coordStrings[i] || '').trim();
+        if (!raw) continue;
+        const m = raw.match(/(-?\d{1,2}\.\d+)\s*,\s*(-?\d{1,3}\.\d+)/);
+        if (m) {
+            const pair = pickValidPair(m[1], m[2]);
+            if (pair) return pair;
+        }
+    }
+
+    // 3. Google Maps URL extraction (@lat,lng | ?q=lat,lng | !3dlat!4dlng)
+    const mapUrls = [shop.googleMapsUrl, shop.googleMapUrl, shop.mapsUrl, shop.mapUrl, shop.locationUrl];
+    for (let i = 0; i < mapUrls.length; i++) {
+        const url = String(mapUrls[i] || '').trim();
+        if (!url) continue;
+        const m =
+            url.match(/@(-?\d{1,2}\.\d+),(-?\d{1,3}\.\d+)/) ||
+            url.match(/[?&](?:q|ll|destination)=(-?\d{1,2}\.\d+),(-?\d{1,3}\.\d+)/) ||
+            url.match(/!3d(-?\d{1,2}\.\d+)!4d(-?\d{1,3}\.\d+)/);
+        if (m) {
+            const pair = pickValidPair(m[1], m[2]);
+            if (pair) return pair;
+        }
+    }
+
+    return null;
+};
+
+const hasConfiguredDeliveryCharge = (shop) => {
+    const cfg = shop?.deliveryChargeConfig;
+    if (!cfg || typeof cfg !== 'object') return false;
+    return Boolean(
+        cfg.pricingMethod ||
+        cfg.freeDeliveryPromo ||
+        (Array.isArray(cfg.tiers) && cfg.tiers.length > 0) ||
+        Number(cfg.baseFee) > 0 ||
+        Number(cfg.ratePerKm) > 0 ||
+        Number(cfg.maxDeliveryDistanceMeters) > 0 ||
+        cfg.enabled === false
+    );
+};
+
+const evaluateDeliveryDistanceCharge = (shop, distanceMeters, itemsSubTotal = 0, distanceMeta = null) => {
+    const deliveryOn = Boolean(shop && shop.b2cDeliveryEnabled !== false && shop.deliveryEnabled !== false);
+    if (!shop || !deliveryOn) {
+        return {
+            isDeliveryEnabled: false,
+            isOutOfRange: false,
+            fee: 0,
+            distanceMeters: distanceMeters ?? null,
+            straightLineMeters: distanceMeta?.straightLineMeters ?? distanceMeters ?? null,
+            roadDistanceMeters: distanceMeta?.roadDistanceMeters ?? null,
+            distanceMethodology: distanceMeta?.methodology || 'HAVERSINE_GPS',
+            maxRangeMeters: 0,
+            matchedTier: null,
+            pricingMethod: 'DISABLED',
+            isFreeByMinOrder: false,
+            isFreeByPromo: false,
+            feeBreakdown: null,
+            reason: 'DISABLED'
+        };
+    }
+
+    const cfg = shop.deliveryChargeConfig || {};
+    const pricingMethod = cfg.pricingMethod || 'TIER_BRACKET'; // 'TIER_BRACKET' | 'BASE_PLUS_KM' | 'FIXED'
+    const roundingStep = Math.max(1, Number(cfg.roundingStepKhr) || 100);
+    const roundKhr = (val) => {
+        const num = Math.max(0, Number(val) || 0);
+        return roundingStep > 1 ? Math.round(num / roundingStep) * roundingStep : Math.round(num);
+    };
+
+    const tiers = Array.isArray(cfg.tiers)
+        ? [...cfg.tiers]
+            .map(t => ({
+                ...t,
+                maxDistanceMeters: Number(t.maxDistanceMeters ?? t.distanceLessEqual ?? 0),
+                chargeAmount: Number(t.chargeAmount ?? t.costCharge ?? 0)
+            }))
+            .filter(t => t.maxDistanceMeters > 0)
+            .sort((a, b) => a.maxDistanceMeters - b.maxDistanceMeters)
+        : [];
+
+    const highestTierDistance = tiers.length > 0 ? tiers[tiers.length - 1].maxDistanceMeters : 0;
+    const explicitMaxRange = Number(cfg.maxDeliveryDistanceMeters) || 0;
+    const maxRangeMeters = pricingMethod === 'TIER_BRACKET'
+        ? (highestTierDistance > 0 ? highestTierDistance : explicitMaxRange)
+        : (explicitMaxRange > 0 ? explicitMaxRange : highestTierDistance);
+
+    const freeMinOrder = Number(cfg.freeDeliveryMinOrder) || 0;
+    const freeDeliveryPromo = Boolean(cfg.freeDeliveryPromo);
+    const defaultFee = Number(cfg.defaultFee) || 0;
+    const baseFee = Number(cfg.baseFee ?? defaultFee) || 0;
+    const baseIncludedMeters = Math.max(0, Number(cfg.baseIncludedMeters) || 0);
+    const ratePerKm = Math.max(0, Number(cfg.ratePerKm) || 0);
+    const specialSurcharge = Math.max(0, Number(cfg.specialSurcharge) || 0);
+    const minFee = Math.max(0, Number(cfg.minFee) || 0);
+    const maxFee = Math.max(0, Number(cfg.maxFee) || 0);
+
+    if (cfg.enabled === false) {
+        return {
+            isDeliveryEnabled: true,
+            isOutOfRange: false,
+            fee: 0,
+            distanceMeters: distanceMeters ?? null,
+            straightLineMeters: distanceMeta?.straightLineMeters ?? distanceMeters ?? null,
+            roadDistanceMeters: distanceMeta?.roadDistanceMeters ?? null,
+            distanceMethodology: distanceMeta?.methodology || 'HAVERSINE_GPS',
+            maxRangeMeters,
+            matchedTier: null,
+            pricingMethod,
+            isFreeByMinOrder: false,
+            isFreeByPromo: false,
+            feeBreakdown: null,
+            reason: 'NO_FEE_CONFIG'
+        };
+    }
+
+    const effectiveDistance = (distanceMeta?.roadDistanceMeters !== undefined && distanceMeta?.roadDistanceMeters !== null)
+        ? Number(distanceMeta.roadDistanceMeters)
+        : (distanceMeters !== null && distanceMeters !== undefined && !isNaN(distanceMeters) ? Number(distanceMeters) : null);
+
+    if (effectiveDistance !== null && !isNaN(effectiveDistance)) {
+        const dist = Math.max(0, effectiveDistance);
+
+        if (maxRangeMeters > 0 && dist > maxRangeMeters) {
+            return {
+                isDeliveryEnabled: true,
+                isOutOfRange: true,
+                fee: 0,
+                distanceMeters: dist,
+                straightLineMeters: distanceMeta?.straightLineMeters ?? distanceMeters ?? dist,
+                roadDistanceMeters: distanceMeta?.roadDistanceMeters ?? null,
+                distanceMethodology: distanceMeta?.methodology || 'HAVERSINE_GPS',
+                maxRangeMeters,
+                matchedTier: null,
+                pricingMethod,
+                isFreeByMinOrder: false,
+                isFreeByPromo: false,
+                feeBreakdown: null,
+                reason: 'OUT_OF_RANGE'
+            };
+        }
+
+        if (freeDeliveryPromo) {
+            return {
+                isDeliveryEnabled: true,
+                isOutOfRange: false,
+                fee: 0,
+                distanceMeters: dist,
+                straightLineMeters: distanceMeta?.straightLineMeters ?? distanceMeters ?? dist,
+                roadDistanceMeters: distanceMeta?.roadDistanceMeters ?? null,
+                distanceMethodology: distanceMeta?.methodology || 'HAVERSINE_GPS',
+                maxRangeMeters,
+                matchedTier: null,
+                pricingMethod,
+                isFreeByMinOrder: false,
+                isFreeByPromo: true,
+                feeBreakdown: { baseFeeApplied: 0, distanceChargeApplied: 0, specialSurchargeApplied: 0, discountApplied: baseFee },
+                reason: 'FREE_PROMO'
+            };
+        }
+
+        if (freeMinOrder > 0 && Number(itemsSubTotal) >= freeMinOrder) {
+            return {
+                isDeliveryEnabled: true,
+                isOutOfRange: false,
+                fee: 0,
+                distanceMeters: dist,
+                straightLineMeters: distanceMeta?.straightLineMeters ?? distanceMeters ?? dist,
+                roadDistanceMeters: distanceMeta?.roadDistanceMeters ?? null,
+                distanceMethodology: distanceMeta?.methodology || 'HAVERSINE_GPS',
+                maxRangeMeters,
+                matchedTier: null,
+                pricingMethod,
+                isFreeByMinOrder: true,
+                isFreeByPromo: false,
+                feeBreakdown: { baseFeeApplied: 0, distanceChargeApplied: 0, specialSurchargeApplied: 0, discountApplied: baseFee },
+                reason: 'FREE_MIN_ORDER'
+            };
+        }
+
+        // METHOD 1: Formula Mode -> Base Fee + (Chargeable KM * Rate per KM) + Surcharge
+        if (pricingMethod === 'BASE_PLUS_KM') {
+            const chargeableMeters = Math.max(0, dist - baseIncludedMeters);
+            const chargeableKm = chargeableMeters / 1000;
+            const distanceChargeApplied = chargeableKm * ratePerKm;
+            let rawFee = baseFee + distanceChargeApplied + specialSurcharge;
+            if (minFee > 0 && rawFee < minFee) rawFee = minFee;
+            if (maxFee > 0 && rawFee > maxFee) rawFee = maxFee;
+            const finalFee = roundKhr(rawFee);
+
+            return {
+                isDeliveryEnabled: true,
+                isOutOfRange: false,
+                fee: finalFee,
+                distanceMeters: dist,
+                straightLineMeters: distanceMeta?.straightLineMeters ?? distanceMeters ?? dist,
+                roadDistanceMeters: distanceMeta?.roadDistanceMeters ?? null,
+                distanceMethodology: distanceMeta?.methodology || 'HAVERSINE_GPS',
+                maxRangeMeters,
+                matchedTier: {
+                    label: `${(dist / 1000).toFixed(2)} km`,
+                    maxDistanceMeters: maxRangeMeters || Math.ceil(dist),
+                    chargeAmount: finalFee
+                },
+                pricingMethod,
+                isFreeByMinOrder: false,
+                isFreeByPromo: false,
+                feeBreakdown: {
+                    baseFeeApplied: baseFee,
+                    chargeableKm: Number(chargeableKm.toFixed(2)),
+                    ratePerKm,
+                    distanceChargeApplied: Math.round(distanceChargeApplied),
+                    specialSurchargeApplied: specialSurcharge
+                },
+                reason: 'FORMULA_CALC'
+            };
+        }
+
+        // METHOD 2: Fixed Delivery Fee
+        if (pricingMethod === 'FIXED') {
+            let rawFixed = baseFee + specialSurcharge;
+            if (minFee > 0 && rawFixed < minFee) rawFixed = minFee;
+            if (maxFee > 0 && rawFixed > maxFee) rawFixed = maxFee;
+            const finalFixed = roundKhr(rawFixed);
+            return {
+                isDeliveryEnabled: true,
+                isOutOfRange: false,
+                fee: finalFixed,
+                distanceMeters: dist,
+                straightLineMeters: distanceMeta?.straightLineMeters ?? distanceMeters ?? dist,
+                roadDistanceMeters: distanceMeta?.roadDistanceMeters ?? null,
+                distanceMethodology: distanceMeta?.methodology || 'HAVERSINE_GPS',
+                maxRangeMeters,
+                matchedTier: { label: 'Fixed Fee', maxDistanceMeters: maxRangeMeters || 0, chargeAmount: finalFixed },
+                pricingMethod,
+                isFreeByMinOrder: false,
+                isFreeByPromo: false,
+                feeBreakdown: { baseFeeApplied: baseFee, distanceChargeApplied: 0, specialSurchargeApplied: specialSurcharge },
+                reason: 'FIXED_FEE'
+            };
+        }
+
+        // METHOD 3 (Default): Distance Bracket Tiers (<= m)
+        const matched = tiers.find(tier => dist <= tier.maxDistanceMeters);
+        if (matched) {
+            let rawTierFee = Math.max(0, Number(matched.chargeAmount) || 0) + specialSurcharge;
+            if (minFee > 0 && rawTierFee < minFee) rawTierFee = minFee;
+            if (maxFee > 0 && rawTierFee > maxFee) rawTierFee = maxFee;
+            const finalTierFee = roundKhr(rawTierFee);
+
+            return {
+                isDeliveryEnabled: true,
+                isOutOfRange: false,
+                fee: finalTierFee,
+                distanceMeters: dist,
+                straightLineMeters: distanceMeta?.straightLineMeters ?? distanceMeters ?? dist,
+                roadDistanceMeters: distanceMeta?.roadDistanceMeters ?? null,
+                distanceMethodology: distanceMeta?.methodology || 'HAVERSINE_GPS',
+                maxRangeMeters,
+                matchedTier: matched,
+                pricingMethod,
+                isFreeByMinOrder: false,
+                isFreeByPromo: false,
+                feeBreakdown: {
+                    baseFeeApplied: Number(matched.chargeAmount) || 0,
+                    distanceChargeApplied: 0,
+                    specialSurchargeApplied: specialSurcharge
+                },
+                reason: 'TIER_MATCH'
+            };
+        }
+
+        return {
+            isDeliveryEnabled: true,
+            isOutOfRange: false,
+            fee: roundKhr(Math.max(0, defaultFee + specialSurcharge)),
+            distanceMeters: dist,
+            straightLineMeters: distanceMeta?.straightLineMeters ?? distanceMeters ?? dist,
+            roadDistanceMeters: distanceMeta?.roadDistanceMeters ?? null,
+            distanceMethodology: distanceMeta?.methodology || 'HAVERSINE_GPS',
+            maxRangeMeters,
+            matchedTier: null,
+            pricingMethod,
+            isFreeByMinOrder: false,
+            isFreeByPromo: false,
+            feeBreakdown: null,
+            reason: 'DEFAULT_FEE'
+        };
+    }
+
+    // Fallback when GPS distance is not yet available
+    const fallbackRaw = (pricingMethod === 'BASE_PLUS_KM' || pricingMethod === 'FIXED')
+        ? (baseFee + specialSurcharge)
+        : (tiers.length > 0 ? Number(tiers[0].chargeAmount || 0) + specialSurcharge : Math.max(0, defaultFee + specialSurcharge));
+    const fallbackFee = roundKhr(fallbackRaw);
+
+    return {
+        isDeliveryEnabled: true,
+        isOutOfRange: false,
+        fee: fallbackFee,
+        distanceMeters: null,
+        straightLineMeters: null,
+        roadDistanceMeters: null,
+        distanceMethodology: 'PENDING_PIN',
+        maxRangeMeters,
+        matchedTier: tiers[0] || null,
+        pricingMethod,
+        isFreeByMinOrder: false,
+        isFreeByPromo: false,
+        feeBreakdown: null,
+        reason: 'NO_GPS_DEFAULT'
+    };
+};
+// ----------------------------------------------------------------
+
+async function loadShop(shopId, isFresh) {
+  const cached = shopCache.get(shopId);
+  if (!isFresh && cached && Date.now() - cached.loadedAtMs < 60 * 1000) return cached.shop;
+  const [shopDoc, secretDoc] = await db.getAll(
+    db.collection("shops").doc(shopId),
+    db.collection("payway_secrets").doc(shopId)
+  );
+  if (!shopDoc.exists) throw new OrderError(404, "shop_not_found");
+  const data = shopDoc.data() || {};
+  const secret = (secretDoc.exists && secretDoc.data()) || {};
+  const chatIds = [data.khqrConfig?.paywayChatId, secret.paywayChatId, secret.khqrConfigBackup?.paywayChatId];
+  const shop = {
+    ...data,
+    id: shopId,
+    name: String(data.name || data.brandingName || data.shopName || "Shop").replace(/\s+/g, " ").trim() || "Shop",
+    chatIds: parseFilterChatSet(chatIds.filter(Boolean).join(",")) || new Set(),
+    rate: Math.max(100, Number(secret.khqrConfigBackup?.exchangeRate || data.khqrConfig?.exchangeRate) || 4000),
+  };
+  shopCache.set(shopId, { shop, loadedAtMs: Date.now() });
+  return shop;
+}
+
+// The customer who proved their PIN in this browser (see `customer_sessions` in the Firestore rules)
+async function getSignedInCustomer(uid) {
+  const session = (await db.collection("customer_sessions").doc(uid).get()).data();
+  if (!session?.customerId || !session.pinHash) return null;
+  const doc = await db.collection("customers").doc(String(session.customerId)).get();
+  const data = doc.exists ? doc.data() || {} : null;
+  if (!data || data.pinHash !== session.pinHash) return null;
+  return {
+    id: doc.id,
+    name: String(data.name || "Customer").trim(),
+    phone: String(data.phone || "").trim(),
+    reviewerId: String(data.reviewerId || ""),
+  };
+}
+
+function readCart(body) {
+  const shopId = String(body.shopId || "").trim();
+  const fulfilmentType = body.fulfilmentType === "delivery" ? "delivery" : "pickup";
+  const quantities = new Map();
+  for (const item of Array.isArray(body.items) ? body.items : []) {
+    const productId = String(item?.productId || "").trim();
+    const quantity = Number(item?.quantity);
+    if (!/^[^/]{1,200}$/.test(productId) || !Number.isInteger(quantity) || quantity < 1 || quantity > 9999) {
+      throw new OrderError(400, "bad_cart");
+    }
+    quantities.set(productId, (quantities.get(productId) || 0) + quantity);
+  }
+  if (!/^[^/]{1,200}$/.test(shopId) || quantities.size === 0 || quantities.size > 100) throw new OrderError(400, "bad_cart");
+  const lat = Number(body.coords?.lat);
+  const lng = Number(body.coords?.lng);
+  const coords = body.coords && Number.isFinite(lat) && Number.isFinite(lng) ? { lat, lng } : null;
+  const items = Array.from(quantities, ([productId, quantity]) => ({ productId, quantity }));
+  const signature = JSON.stringify([shopId, fulfilmentType, items.map((i) => [i.productId, i.quantity]).sort()]);
+  return { shopId, fulfilmentType, items, coords, signature };
+}
+
+const isSoldOnline = (p) =>
+  Boolean(p) &&
+  p.b2c === true &&
+  p.b2cPublished !== false &&
+  p.isDeleted !== true &&
+  p.deleted !== true &&
+  !["deleted", "inactive", "archived"].includes(String(p.status || "").trim().toLowerCase());
+
+// Prices and delivery fee from the database, never from the browser
+async function priceCart(cart, isFresh = false) {
+  const shop = await loadShop(cart.shopId, isFresh);
+  const isDelivery = cart.fulfilmentType === "delivery";
+  if (shop.b2cPlatform !== true || (isDelivery ? shop.b2cDeliveryEnabled : shop.b2cPickupEnabled) === false) {
+    throw new OrderError(409, "shop_closed");
+  }
+  const docs = await db.getAll(...cart.items.map((i) => db.collection("products").doc(i.productId)));
+  const problems = [];
+  const lines = cart.items.map(({ productId, quantity }, i) => {
+    const p = docs[i].exists ? docs[i].data() || {} : null;
+    const name = String(p?.name || "Product").trim();
+    const available = Math.max(0, Math.floor(Number(p?.stockByShop?.[shop.id]) || 0));
+    if (!isSoldOnline(p)) problems.push({ productId, name, reason: "not_available" });
+    else if (available < quantity) problems.push({ productId, name, reason: "stock", available });
+    const branchPrice = Number(p?.priceByShop?.[shop.id]);
+    const unitPrice = branchPrice > 0 ? branchPrice : Math.max(0, Number(p?.price) || 0);
+    const photo = String(p?.imageUrl || p?.image || p?.photoUrl || "").trim();
+    return {
+      productId,
+      name,
+      code: String(p?.code || "").trim(),
+      imageUrl: photo.startsWith("data:") ? "" : photo, // large photos stay in the product, or a long order would not fit
+      unitPrice,
+      price: unitPrice,
+      quantity,
+      lineTotal: unitPrice * quantity,
+    };
+  });
+  const subtotalKhr = lines.reduce((sum, l) => sum + l.lineTotal, 0);
+
+  let deliveryFeeKhr = 0;
+  let delivery = null;
+  if (isDelivery) {
+    const at = getShopCoords(shop);
+    const km = cart.coords && at ? computeHaversineKm(cart.coords.lat, cart.coords.lng, at.lat, at.lng) : null;
+    const meters = km === null ? null : Math.round(km * 1000);
+    if (hasConfiguredDeliveryCharge(shop)) {
+      delivery = evaluateDeliveryDistanceCharge(shop, meters, subtotalKhr);
+      if (delivery.isOutOfRange) throw new OrderError(409, "out_of_range");
+      deliveryFeeKhr = Number(delivery.fee) || 0;
+    } else {
+      const snap = await db.collection("b2c_delivery_zones").get();
+      const zones = snap.docs
+        .map((d) => d.data())
+        .filter((z) => z.active !== false)
+        .sort((a, b) => Number(a.maxRadiusKm) - Number(b.maxRadiusKm));
+      const zone = km === null ? zones[0] : zones.find((z) => km <= Number(z.maxRadiusKm));
+      if (km !== null && zones.length > 0 && !zone) throw new OrderError(409, "out_of_range");
+      deliveryFeeKhr = Number(zone?.feeKHR) || 0;
+      delivery = {
+        distanceMeters: meters,
+        pricingMethod: zone ? "LEGACY_ZONE" : "TIER_BRACKET",
+        reason: zone ? "ZONE_MATCH" : "DEFAULT_FEE",
+        matchedTier: { label: String(zone?.name || "") },
+      };
+    }
+  }
+  return { shop, lines, problems, subtotalKhr, deliveryFeeKhr, delivery, totalKhr: subtotalKhr + deliveryFeeKhr };
+}
+
+const offsetStep = (rate) => Math.max(10, Math.round(rate * 0.01));
+
+// Two customers paying the same price at the same time get amounts a few riel apart, so payments cannot be mixed up
+function reserveOffset(uid, priced, nowMs) {
+  const { shop, totalKhr } = priced;
+  const step = offsetStep(shop.rate);
+  const taken = [];
+  for (const q of quotes.values()) {
+    const sharesBank = [...q.priced.shop.chatIds].some((id) => shop.chatIds.has(id));
+    if (q.uid !== uid && q.reservedUntilMs > nowMs && !q.orderId && sharesBank) taken.push(q.payKhr);
+  }
+  const usd = (khr) => (khr / shop.rate).toFixed(2);
+  for (let slot = 0; slot <= 25 && totalKhr - slot * step >= 100; slot++) {
+    const pay = totalKhr - slot * step;
+    if (!taken.some((khr) => khr === pay || usd(khr) === usd(pay))) return slot * step;
+  }
+  return 0;
+}
+
+function pruneQuotes(nowMs) {
+  for (const [id, q] of quotes) if (nowMs - q.lastUsedAtMs > QUOTE_TTL_MS) quotes.delete(id);
+}
+
+async function createQuote(uid, body) {
+  const cart = readCart(body);
+  const customer = await getSignedInCustomer(uid);
+  if (!customer) throw new OrderError(403, "sign_in");
+
+  const shownKhr = Math.round(Number(body.totalKhr) || 0);
+  let priced = await priceCart(cart);
+  if (priced.totalKhr !== shownKhr) priced = await priceCart(cart, true); // the shop settings may be a minute old
+  if (priced.problems.length > 0) throw new OrderError(409, "cart_changed", { problems: priced.problems });
+  if (priced.totalKhr !== shownKhr) throw new OrderError(409, "price_changed", { totalKhr: priced.totalKhr });
+  if (priced.shop.chatIds.size === 0) throw new OrderError(409, "payment_not_configured");
+
+  const nowMs = Date.now();
+  pruneQuotes(nowMs);
+  const reservedUntilMs = Math.min(nowMs + 10 * 60 * 1000, Math.max(nowMs + 60 * 1000, Number(body.expiresAtMs) || 0) + 60 * 1000);
+  // A new QR for the same cart keeps its amount, so paying the previous QR still works
+  let quoteId = "";
+  for (const [id, q] of quotes) {
+    if (q.uid !== uid || q.orderId) continue;
+    if (q.signature === cart.signature && q.priced.totalKhr === priced.totalKhr) quoteId = id;
+    else q.reservedUntilMs = 0;
+  }
+  if (quoteId) {
+    Object.assign(quotes.get(quoteId), { reservedUntilMs, lastUsedAtMs: nowMs });
+  } else {
+    quoteId = `q_${randomUUID()}`;
+    const offsetKhr = reserveOffset(uid, priced, nowMs);
+    quotes.set(quoteId, {
+      uid, signature: cart.signature, priced, customer, offsetKhr,
+      payKhr: priced.totalKhr - offsetKhr, reservedUntilMs, createdAtMs: nowMs, lastUsedAtMs: nowMs, orderId: "",
+    });
+  }
+  const { offsetKhr, payKhr } = quotes.get(quoteId);
+  return { ok: true, quoteId, totalKhr: priced.totalKhr, offsetKhr, payKhr, rate: priced.shop.rate, serverNowMs: nowMs };
+}
+
+const paidInKhr = (p, rate) =>
+  String(p.currency).toUpperCase() === "USD" ? Math.round((Number(p.amount) || 0) * rate) : Math.round(Number(p.amount) || 0);
+
+// B2C pages with an open quote see only their own payment. Pages from before this version have no quote; they keep the
+// old masked feed for two weeks, until every customer has loaded the new page.
+const OLD_PAGES_UNTIL_MS = Date.parse("2027-01-10T00:00:00+07:00");
+function isOwnPayment(uid, p) {
+  let hasQuote = false;
+  for (const q of quotes.values()) {
+    if (q.uid !== uid) continue;
+    hasQuote = true;
+    const isRecent = (Number(p.receivedAt) || 0) >= q.createdAtMs - PAYMENT_CLOCK_SLACK_MS;
+    if (isRecent && isChatAllowed(p.chatId, q.priced.shop.chatIds) && isExpectedAmount(p, q.payKhr, q.priced.shop.rate)) return true;
+  }
+  return !hasQuote && Date.now() < OLD_PAGES_UNTIL_MS;
+}
+
+async function createOrder(uid, body, access) {
+  const orderId = String(body.orderId || "");
+  const trxId = String(body.trxId || "").trim();
+  if (!/^b2c_\d{10,16}_[a-z0-9]{3,10}$/.test(orderId)) throw new OrderError(400, "bad_order_id");
+  if (trxId && !/^[0-9A-Za-z-]{4,64}$/.test(trxId)) throw new OrderError(400, "bad_trx");
+
+  const orderRef = db.collection("b2c_orders").doc(orderId);
+  const saved = await orderRef.get();
+  if (saved.exists) {
+    if (saved.data().createdByUid !== uid) throw new OrderError(409, "order_exists");
+    return { ok: true, order: toPlainOrder(saved.data()) }; // sent again because the first answer was lost
+  }
+
+  const cart = readCart(body);
+  const quote = quotes.get(String(body.quoteId || ""));
+  const isQuoted = quote?.uid === uid && quote.signature === cart.signature;
+  const customer = (await getSignedInCustomer(uid)) || (isQuoted ? quote.customer : null);
+  if (!customer) throw new OrderError(403, "sign_in");
+  // Without a quote (this service restarted meanwhile) today's prices are used
+  const priced = isQuoted ? quote.priced : await priceCart(cart, true);
+  const { shop, totalKhr } = priced;
+
+  let bank = null;
+  let offsetKhr = isQuoted ? quote.offsetKhr : 0;
+  let isPaid = totalKhr === 0;
+  if (totalKhr > 0) {
+    if (!trxId) throw new OrderError(402, "payment_required");
+    bank = recentPaymentsMap.get(trxId);
+    if (!bank) {
+      await syncRecentGroupHistory(false, "").catch(() => {});
+      bank = recentPaymentsMap.get(trxId);
+    }
+    if (!bank) throw new OrderError(404, "unknown_payment");
+    if (!isChatAllowed(bank.chatId, shop.chatIds)) throw new OrderError(409, "wrong_branch");
+    const earliestMs = (isQuoted ? quote.createdAtMs : Date.now() - QUOTE_TTL_MS) - PAYMENT_CLOCK_SLACK_MS;
+    if ((Number(bank.receivedAt) || 0) < earliestMs) throw new OrderError(409, "payment_too_old");
+    if (!isQuoted) {
+      // The small unique discount of the lost quote is unknown; accept the first few steps only
+      const step = offsetStep(shop.rate);
+      offsetKhr = [0, 1, 2, 3, 4, 5].map((n) => n * step).find((o) => isExpectedAmount(bank, totalKhr - o, shop.rate)) || 0;
+    }
+    const payKhr = totalKhr - offsetKhr;
+    isPaid = isExpectedAmount(bank, payKhr, shop.rate) || paidInKhr(bank, shop.rate) >= payKhr;
+    if (!claimPayment(trxId, orderId, null, access).ok) throw new OrderError(409, "already_used");
+  }
+
+  const order = await saveOrder({ orderId, orderRef, uid, body, cart, customer, priced, offsetKhr, bank, isPaid });
+  if (isQuoted) quote.orderId = orderId;
+  if (bank) {
+    claimsByTrx.get(trxId).invoiceNo = order.orderNo;
+    bank.claimedByInvoiceNo = order.orderNo;
+  }
+  return { ok: true, order };
+}
+
+const cleanText = (value, max) => String(value || "").replace(/[\u0000-\u0009\u000b-\u001f]/g, " ").trim().slice(0, max);
+
+// One transaction: invoice number, order, stock, reservations, payment and receipt are all saved, or none of them
+async function saveOrder({ orderId, orderRef, uid, body, cart, customer, priced, offsetKhr, bank, isPaid }) {
+  const { shop, lines, subtotalKhr, deliveryFeeKhr, delivery, totalKhr } = priced;
+  const isDelivery = cart.fulfilmentType === "delivery";
+  const nowMs = Date.now();
+  const serverNow = FieldValue.serverTimestamp();
+  const payKhr = totalKhr - offsetKhr;
+  const receivedKhr = bank ? paidInKhr(bank, shop.rate) : 0;
+  const pickupMinutes = Math.min(360, Math.max(15, Math.round(Number(body.pickupMinutes) || 20)));
+  const readyInMs = (isDelivery ? 35 : pickupMinutes) * 60 * 1000;
+  const askedReadyMs = Number(body.expectedReadyAtMs) || 0;
+  const posSaleId = `b2c_sale_${orderId}`;
+  const counterRef = db.collection("invoice_counters").doc(shop.id);
+  const productRefs = lines.map((l) => db.collection("products").doc(l.productId));
+  const customerNote = cleanText(body.notes, 500);
+  const reviewNote = isPaid
+    ? ""
+    : `CHECK PAYMENT: bank received ៛${receivedKhr.toLocaleString("en-US")} but this order costs ៛${payKhr.toLocaleString("en-US")} (Trx ${bank.trxId}).`;
+
+  const order = await db.runTransaction(async (tx) => {
+    const [existing, counter, ...products] = await tx.getAll(orderRef, counterRef, ...productRefs);
+    if (existing.exists) return existing.data();
+    const last = counter.exists ? counter.data() : {};
+    const seq = Math.max(0, Math.floor(Number(last.lastNumber ?? last.seq ?? last.counter) || 0)) + 1;
+    const receiptNo = `B2C•${shop.name}-${String(seq).padStart(9, "0")}`;
+    const deliveryFields = {
+      deliveryDistanceMeters: isDelivery ? delivery?.distanceMeters ?? null : null,
+      deliveryMaxRangeMeters: isDelivery ? Number(delivery?.maxRangeMeters) || 0 : 0,
+      deliveryPricingMethod: isDelivery ? delivery?.pricingMethod || null : null,
+      deliveryChargeReason: isDelivery ? delivery?.reason || null : null,
+      deliveryMatchedTierLabel: isDelivery ? String(delivery?.matchedTier?.label || "") : "",
+      deliveryFeeBreakdown: isDelivery ? delivery?.feeBreakdown || null : null,
+      deliveryFreeByPromo: isDelivery && Boolean(delivery?.isFreeByPromo),
+      deliveryFreeByMinOrder: isDelivery && Boolean(delivery?.isFreeByMinOrder),
+    };
+    const data = {
+      id: orderId,
+      orderNo: receiptNo,
+      posSaleId,
+      posReceiptNo: receiptNo,
+      invoiceSeq: seq,
+      shopId: shop.id,
+      shopName: shop.name,
+      createdByUid: uid,
+      customerAccountId: customer.id,
+      customerName: customer.name,
+      customerPhone: customer.phone,
+      fulfilmentType: cart.fulfilmentType,
+      pickupMinutes: isDelivery ? null : pickupMinutes,
+      deliveryZoneEta: isDelivery ? cleanText(body.deliveryZoneEta, 60) : "",
+      expectedReadyAtMs: askedReadyMs > nowMs && askedReadyMs < nowMs + 24 * 60 * 60 * 1000 ? Math.round(askedReadyMs) : nowMs + readyInMs,
+      deliveryAddress: isDelivery ? cleanText(body.deliveryAddress, 500) : "",
+      notes: [reviewNote, customerNote].filter(Boolean).join(" | "),
+      items: lines,
+      subtotalKHR: subtotalKhr,
+      deliveryFeeKHR: deliveryFeeKhr,
+      ...deliveryFields,
+      discountKHR: offsetKhr,
+      khqrUniqueOffsetKHR: offsetKhr,
+      pointsRedeemed: 0,
+      voidCreditKHR: 0,
+      linkedVoidReceiptNo: null,
+      totalKHR: payKhr,
+      exchangeRate: shop.rate,
+      paymentMethod: "KHQR",
+      isSplitPayment: false,
+      splitCashAmount: 0,
+      splitKhqrAmount: payKhr,
+      paymentStatus: isPaid ? "paid" : "unpaid",
+      paymentCheckedBy: "listener",
+      orderStatus: "submitted",
+      fulfilmentStatus: "pending",
+      posSyncStatus: "pending",
+      stockDeductedAtPayment: isPaid,
+      stockRestocked: false,
+      apvRef: String(bank?.apv || ""),
+      verifiedAba: isPaid && bank ? toOrderPayment(bank) : null,
+      verifiedTrxId: String(bank?.trxId || ""),
+      autoVerified: isPaid,
+      createdAtMs: nowMs,
+      updatedAtMs: nowMs,
+      ...(isPaid ? { paidAtMs: nowMs, stockDeductedAtMs: nowMs, stockDeductionSource: "listener" } : { paymentReview: { receivedKhr, expectedKhr: payKhr } }),
+    };
+
+    tx.set(orderRef, { ...data, createdAt: serverNow, updatedAt: serverNow });
+    tx.set(counterRef, { shopId: shop.id, shopName: shop.name, lastNumber: seq, lastReceiptNo: receiptNo, updatedAt: serverNow, updatedAtMs: nowMs }, { merge: true });
+    tx.set(db.collection("b2c_payments").doc(`pay_${orderId}`), {
+      id: `pay_${orderId}`,
+      orderId,
+      orderNo: receiptNo,
+      receiptNo,
+      shopId: shop.id,
+      amountKHR: payKhr,
+      receivedKHR: receivedKhr,
+      khqrUniqueOffsetKHR: offsetKhr,
+      method: "KHQR",
+      status: isPaid ? "paid" : "review",
+      apvRef: bank?.apv || null,
+      trxId: bank?.trxId || null,
+      payerName: bank?.payerName || null, // this collection is staff-only
+      maskedAccount: bank?.maskedAccount || null,
+      createdByUid: uid,
+      createdAtMs: nowMs,
+      ...(isPaid ? { paidAtMs: nowMs } : {}),
+    });
+    if (bank) {
+      tx.set(db.collection("aba_claimed_trx").doc(String(bank.trxId)), {
+        trxId: String(bank.trxId), orderId, orderNo: receiptNo, shopId: shop.id, amount: Number(bank.amount) || 0,
+        currency: String(bank.currency || "KHR"), apv: bank.apv || null, payerName: bank.payerName || null,
+        claimedAtMs: nowMs, claimedAt: serverNow,
+      }, { merge: true });
+      tx.set(db.collection("listener_claims").doc(String(bank.trxId)), { invoiceNo: receiptNo }, { merge: true });
+    }
+    if (!isPaid) return data;
+
+    tx.set(db.collection("sales").doc(posSaleId), {
+      id: posSaleId,
+      receiptNo,
+      origin: "B2C_ONLINE",
+      b2cOrderId: orderId,
+      b2cOrderNo: receiptNo,
+      shopId: shop.id,
+      shopName: shop.name,
+      createdByUid: uid,
+      customerAccountId: customer.id,
+      customerName: customer.name,
+      customerPhone: customer.phone,
+      fulfilmentType: cart.fulfilmentType,
+      paymentMethod: "KHQR",
+      paymentStatus: "paid",
+      apvRef: bank?.apv || null,
+      verifiedTrxId: bank?.trxId || null,
+      items: lines,
+      subtotal: subtotalKhr,
+      deliveryFee: deliveryFeeKhr,
+      ...deliveryFields,
+      discount: offsetKhr,
+      khqrUniqueOffsetKHR: offsetKhr,
+      total: payKhr,
+      exchangeRate: shop.rate,
+      status: "paid",
+      createdAt: serverNow,
+      createdAtMs: nowMs,
+      updatedAtMs: nowMs,
+    });
+    lines.forEach((line, i) => {
+      if (products[i].exists) {
+        tx.update(productRefs[i], {
+          [`stockByShop.${shop.id}`]: FieldValue.increment(-line.quantity),
+          updatedAtMs: nowMs,
+          updatedAt: serverNow,
+        });
+      }
+      const movementId = `mov_paid_${orderId}_${i}`;
+      tx.set(db.collection("productMovement").doc(movementId), {
+        id: movementId,
+        productId: line.productId,
+        productName: line.name,
+        shopId: shop.id,
+        type: "b2c_paid_deduct",
+        quantityChange: -line.quantity,
+        referenceId: posSaleId,
+        orderNo: receiptNo,
+        performedBy: customer.name || "B2C KHQR Auto-Verify",
+        performedByUid: customer.id,
+        timestamp: serverNow,
+        createdAtMs: nowMs,
+      });
+      const holdId = `res_${orderId}_${i}`;
+      tx.set(db.collection("b2c_stock_reservations").doc(holdId), {
+        id: holdId,
+        orderId,
+        orderNo: receiptNo,
+        shopId: shop.id,
+        productId: line.productId,
+        quantity: line.quantity,
+        state: "deducted",
+        paidHold: true,
+        stockDeducted: true,
+        deductedAtMs: nowMs,
+        expiresAtMs: null,
+        createdAtMs: nowMs,
+      });
+    });
+    return data;
+  });
+  return toPlainOrder(order);
+}
+
+// Payment details kept on the order, which the customer can read
+function toOrderPayment(bank) {
+  const view = toCustomerView(bank);
+  return {
+    trxId: String(bank.trxId), apv: bank.apv || "", amount: Number(bank.amount) || 0, currency: bank.currency || "KHR",
+    payerName: view.payerName, maskedAccount: view.maskedAccount, paymentChannel: bank.paymentChannel || null,
+    sourceBank: bank.sourceBank || null, receivedAt: Number(bank.receivedAt) || 0, isValid: true,
+  };
+}
+
+const toPlainOrder = ({ createdAt, updatedAt, ...order }) => order;
+
+async function saveReview(uid, body) {
+  const productId = String(body.productId || "").trim();
+  const rating = Math.round(Number(body.rating));
+  if (!/^[^/]{1,200}$/.test(productId) || !(rating >= 1 && rating <= 5)) throw new OrderError(400, "bad_review");
+  const customer = await getSignedInCustomer(uid);
+  if (!customer) throw new OrderError(403, "sign_in");
+  let { reviewerId } = customer;
+  if (!reviewerId) {
+    reviewerId = `rv_${randomUUID()}`; // public ID: the customer ID contains the phone number
+    await db.collection("customers").doc(customer.id).update({ reviewerId });
+  }
+  const reviews = db.collection("b2c_product_reviews");
+  const productRef = db.collection("products").doc(productId);
+  const reviewRef = reviews.doc(`${productId}__${reviewerId}`);
+  const oldReviewRef = reviews.doc(`${productId}__${customer.id}`);
+  return db.runTransaction(async (tx) => {
+    const [product, current, old] = await tx.getAll(productRef, reviewRef, oldReviewRef);
+    if (!product.exists) throw new OrderError(404, "product_not_found");
+    const p = product.data() || {};
+    const previous = current.exists ? current.data() : old.exists ? old.data() : null;
+    const nowMs = Date.now();
+    const reviewCount = Math.max(1, (Math.round(Number(p.reviewCount)) || 0) + (previous ? 0 : 1));
+    const oldSum = Number(p.ratingSum) || (Number(p.reviewCount) || 0) * (Number(p.ratingAvg) || 0);
+    const ratingSum = Math.min(reviewCount * 5, Math.max(1, oldSum - (Number(previous?.rating) || 0) + rating));
+    const ratingAvg = Math.round((ratingSum / reviewCount) * 10) / 10;
+    const review = {
+      id: reviewRef.id,
+      productId,
+      productName: String(p.name || ""),
+      customerId: reviewerId,
+      customerName: customer.name,
+      rating,
+      comment: cleanText(body.comment, 240),
+      updatedAtMs: nowMs,
+      createdAtMs: Number(previous?.createdAtMs) || nowMs,
+    };
+    tx.set(reviewRef, { ...review, updatedAt: FieldValue.serverTimestamp() });
+    if (old.exists) tx.delete(oldReviewRef);
+    tx.update(productRef, { ratingSum, reviewCount, ratingAvg, updatedAtMs: nowMs, updatedAt: FieldValue.serverTimestamp() });
+    return { ok: true, review, ratingSum, reviewCount, ratingAvg };
+  });
+}
+
+async function readJsonBody(req) {
+  let text = "";
+  for await (const chunk of req) {
+    text += chunk;
+    if (text.length > 64 * 1024) throw new OrderError(413, "too_large");
+  }
+  try {
+    return JSON.parse(text) || {};
+  } catch (e) {
+    throw new OrderError(400, "bad_json");
+  }
+}
+
+async function handleB2cRequest(pathname, req, res, access) {
+  if (!access.key) return sendJson(res, 401, { ok: false, reason: "sign_in" });
+  if (req.method !== "POST") return sendJson(res, 405, { ok: false, reason: "post_only" });
+  if (isRateLimited(`b2c:${access.key}`, 40)) return sendJson(res, 429, { ok: false, reason: "busy" });
+  try {
+    const body = await readJsonBody(req);
+    if (pathname === "/b2c/quote") return sendJson(res, 200, await createQuote(access.key, body));
+    if (pathname === "/b2c/order") return sendJson(res, 200, await createOrder(access.key, body, access));
+    if (pathname === "/b2c/review") return sendJson(res, 200, await saveReview(access.key, body));
+    return sendJson(res, 404, { ok: false, reason: "not_found" });
+  } catch (e) {
+    if (e instanceof OrderError) return sendJson(res, e.status, e.body);
+    throw e;
+  }
+}
 
 // 4. Cambodia (UTC+7) Minute-Granularity Timestamp Alignment Helper
 function fromCambodiaWallClockToUtcMs(year, monthIndex, day, hours, mins, secs = 0) {
@@ -560,6 +1608,8 @@ async function saveParsedPaymentToFirestore(
   }
 
   const trxId = String(parsed.trxId).trim();
+  // Must be a safe Firestore document ID, and must not be one an Admin removed
+  if (!/^[0-9A-Za-z-]{4,64}$/.test(trxId) || deletedTrxIds.has(trxId)) return null;
 
   // O(1) Duplicate Fast-Path: avoids double-work when both NewMessage & Raw MTProto fire
   if (savedTrxMemory.has(trxId)) {
@@ -570,13 +1620,13 @@ async function saveParsedPaymentToFirestore(
   const effectiveReceivedAt =
     Number(messageTimestampMs) > 0 ? Number(messageTimestampMs) : Date.now();
 
-  const existing = recentPaymentsMap.get(trxId);
+  const claim = claimsByTrx.get(trxId);
   const docPayload = {
     ...parsed,
     chatId: cleanChatId,
     receivedAt: effectiveReceivedAt,
-    claimedByOrderId: existing?.claimedByOrderId || null,
-    claimedByInvoiceNo: existing?.claimedByInvoiceNo || null,
+    claimedByOrderId: claim?.orderId || null,
+    claimedByInvoiceNo: claim?.invoiceNo || null,
   };
 
   // CRITICAL 0ms PATH: Push to connected POS terminals via SSE IMMEDIATELY before buffer/DB work!
@@ -602,9 +1652,15 @@ async function saveParsedPaymentToFirestore(
 
   // Non-blocking background Firestore persistence when Bypass DB is OFF
   const writeStartMs = performance.now();
+  const cloudDoc = { ...docPayload };
+  if (!claim) {
+    // Never write empty claim fields: with merge they would erase a claim already saved in the cloud
+    delete cloudDoc.claimedByOrderId;
+    delete cloudDoc.claimedByInvoiceNo;
+  }
   db.collection("aba_payments")
     .doc(trxId)
-    .set(docPayload, { merge: true })
+    .set(cloudDoc, { merge: true })
     .then(() => {
       if (broadcastLive) {
         const elapsedMs = Math.round(performance.now() - writeStartMs);
@@ -636,7 +1692,53 @@ const client = new TelegramClient(new StringSession(sessionStr), apiId, apiHash,
 
 client.setLogLevel("error");
 
+await loadSavedClaims();
 await client.connect();
+const telegramAuthorized = await client.checkAuthorization().catch(() => false);
+if (!telegramAuthorized) {
+  console.error("❌ TG_SESSION is not logged in. Create a new session and update TG_SESSION. No payment can be read.");
+}
+
+// 7B. Trusted sender: only the ABA PayWay bot can announce a payment
+const PAYWAY_BOT_USERNAME = String(process.env.PAYWAY_BOT_USERNAME || "PayWayByABA_bot").trim().replace(/^@/, "");
+const trustedSenderIds = new Set(
+  String(process.env.PAYWAY_SENDER_IDS || "").split(/[\s,;]+/).map((s) => s.trim()).filter(Boolean)
+);
+const rejectedSenders = new Map(); // senderId -> count, shown to Admins on /health
+
+async function resolveTrustedBot() {
+  try {
+    const bot = await client.getEntity(PAYWAY_BOT_USERNAME);
+    if (!bot?.bot) throw new Error(`@${PAYWAY_BOT_USERNAME} is not a bot`);
+    trustedSenderIds.add(String(bot.id));
+    console.log(`✅ Trusted PayWay sender: @${PAYWAY_BOT_USERNAME} (${bot.id})`);
+    return true;
+  } catch (e) {
+    console.error(`❌ Could not confirm @${PAYWAY_BOT_USERNAME}: ${e.message}. Retrying every minute.`);
+    return false;
+  }
+}
+if (!(await resolveTrustedBot())) {
+  const retry = setInterval(async () => {
+    if (await resolveTrustedBot()) clearInterval(retry);
+  }, 60 * 1000);
+}
+
+function isFromPayWay(msg) {
+  const from = msg?.fromId;
+  const senderId = String(msg?.senderId || from?.userId || from?.channelId || from?.chatId || "");
+  if (senderId && trustedSenderIds.has(senderId)) return true;
+  const key = senderId || "unknown";
+  if (!rejectedSenders.has(key)) {
+    console.warn(
+      `🚫 Ignored a payment-style message from sender ${key} (not the PayWay bot). ` +
+        `If this IS your PayWay sender, add it to PAYWAY_SENDER_IDS.`
+    );
+  }
+  if (rejectedSenders.size > 200) rejectedSenders.clear();
+  rejectedSenders.set(key, (rejectedSenders.get(key) || 0) + 1);
+  return false;
+}
 console.log("==================================================================");
 console.log("⚡ Connected to Telegram MTProto (Phase 1: 0ms SSE Push + UTC+7)!");
 console.log("   Allowed Shop Chat IDs:", Array.from(getEffectiveAllowedChatIds()));
@@ -649,6 +1751,7 @@ const resolvedPeerByNormId = new Map();
 let lastDialogRefreshMs = 0;
 let isSweeping = false;
 let activeSweepPromise = null;
+let sweepPausedUntilMs = 0;
 
 async function resolveWhitelistedPeers(forceRefresh = false, targetChatIdFilter = "") {
   const now = Date.now();
@@ -674,7 +1777,11 @@ async function resolveWhitelistedPeers(forceRefresh = false, targetChatIdFilter 
     }
 
     for (const normId of getEffectiveAllowedChatIds()) {
-      if (!resolvedPeerByNormId.has(normId)) {
+      const known = resolvedPeerByNormId.get(normId);
+      if (known) {
+        // Resolved earlier but outside the latest 100 dialogs: keep sweeping it
+        if (!matched.some((m) => m.normId === normId)) matched.push(known);
+      } else {
         const rawHint = configuredRawChatIdMap.get(normId) || `-${normId}`;
         const candidates = [rawHint, `-100${normId}`, `-${normId}`];
         for (const cand of candidates) {
@@ -766,7 +1873,7 @@ async function fetchHistoricalGroupMessages({
         if (!text) continue;
 
         const parsed = parseABAPayWay(text, msgServerMs);
-        if (parsed && parsed.trxId) {
+        if (parsed && parsed.trxId && isFromPayWay(msg)) {
           const saved = await saveParsedPaymentToFirestore(
             parsed,
             peerObj.chatId,
@@ -787,216 +1894,252 @@ async function fetchHistoricalGroupMessages({
   return extractedResults;
 }
 
-// 10. HTTP Server (`/recent`, `/history`, `/sync-config`, `/events`, `/claim`, `/delete`)
+// 10. HTTP Server (`/health`, `/recent`, `/history`, `/events`, `/claim`, `/payment`, `/delete`, `/sync-config`, `/b2c/*`)
 const port = Number(process.env.PORT || 10000);
-http
-  .createServer(async (req, res) => {
+const allowedOrigins = String(process.env.ALLOWED_ORIGINS || "").split(/[\s,;]+/).map((s) => s.trim().replace(/\/+$/, "")).filter(Boolean);
+const historyInFlight = new Map(); // identical /history requests share one Telegram scan
+let lastConfigSyncMs = 0;
+
+function sendJson(res, status, body) {
+  res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" });
+  res.end(JSON.stringify(body));
+}
+
+async function handleRequest(req, res) {
+  const origin = String(req.headers.origin || "");
+  if (allowedOrigins.length === 0) {
     res.setHeader("Access-Control-Allow-Origin", "*");
-    res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-    res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+  } else if (allowedOrigins.includes(origin)) {
+    res.setHeader("Access-Control-Allow-Origin", origin);
+    res.setHeader("Vary", "Origin");
+  }
+  res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
+  if (req.method === "OPTIONS") {
+    res.writeHead(204);
+    return res.end();
+  }
 
-    if (req.method === "OPTIONS") {
-      res.writeHead(204);
-      res.end();
-      return;
-    }
+  let urlObj;
+  try {
+    urlObj = new URL(`http://localhost${String(req.url || "/").replace(/^\/+/, "/")}`);
+  } catch (e) {
+    return sendJson(res, 400, { ok: false, error: "Bad request" });
+  }
+  const pathname = urlObj.pathname;
+  const query = (name) => String(urlObj.searchParams.get(name) || "").trim();
 
-    const urlObj = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
-    const pathname = urlObj.pathname;
-    const shouldScan = urlObj.searchParams.get("scan") === "1";
-    const filterChatParam = String(urlObj.searchParams.get("chatId") || "").trim();
+  // Public status for keep-alive pings. Contains no payment or shop data.
+  if (pathname === "/" || pathname === "/health") {
+    const access = readToken(req, urlObj) ? await resolveAccess(readToken(req, urlObj)) : { level: "none" };
+    return sendJson(res, 200, {
+      ok: true,
+      service: "solaris-aba-listener-v9",
+      ts: Date.now(),
+      uptimeSeconds: Math.round(process.uptime()),
+      telegramReady: telegramAuthorized && client.connected !== false,
+      payWaySenderReady: trustedSenderIds.size > 0,
+      loginRequired: REQUIRE_LOGIN,
+      savesB2cOrders: true,
+      ...(access.level === "admin" ? { rejectedSenders: Object.fromEntries(rejectedSenders), streams: sseClients.size } : {}),
+    });
+  }
 
-    // Endpoint 0: Instant Config & Whitelist Reload (`/sync-config`)
-    if (pathname === "/sync-config") {
+  const ip = String(req.headers["x-forwarded-for"] || req.socket?.remoteAddress || "").split(",")[0].trim();
+  // Checked before the login so junk tokens cannot be used to flood the login check
+  if (isRateLimited(`ip:${ip}`, 1200)) return sendJson(res, 429, { ok: false, error: "Too many requests" });
+
+  const access = await resolveAccess(readToken(req, urlObj));
+  if (access.level === "unavailable") return sendJson(res, 503, { ok: false, error: "Login check unavailable, retry" });
+  if (access.level === "none") return sendJson(res, 401, { ok: false, error: "Login required" });
+
+  if (pathname.startsWith("/b2c/")) return handleB2cRequest(pathname, req, res, access);
+
+  const isCustomer = access.level === "customer";
+  const filterChatParam = query("chatId");
+  const filterSet = parseFilterChatSet(filterChatParam);
+  if (isCustomer) {
+    if (isRateLimited(`c:${access.key}`, 240)) return sendJson(res, 429, { ok: false, error: "Too many requests" });
+    if (["/history", "/delete", "/sync-config", "/claim"].includes(pathname)) return sendJson(res, 403, { ok: false, error: "Staff only" });
+    if (!filterSet) return sendJson(res, 400, { ok: false, error: "chatId is required" });
+  }
+
+  // Config reload
+  if (pathname === "/sync-config") {
+    if (Date.now() - lastConfigSyncMs > 5000) {
+      lastConfigSyncMs = Date.now();
       await refreshConfiguredShopChatIds();
       await resolveWhitelistedPeers(true);
-      res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
-      res.end(
-        JSON.stringify({
-          ok: true,
-          renderListenerUrl: getEffectiveRenderListenerUrl(),
-          renderListenerSource: dynamicRenderUrlSource,
-          renderUrlByShopId: Object.fromEntries(renderUrlByShopIdMap),
-          allowedChatIds: Array.from(getEffectiveAllowedChatIds()),
-          bypassFirebaseDbMap: Object.fromEntries(bypassDbByChatIdMap),
-        })
-      );
-      return;
     }
+    return sendJson(res, 200, {
+      ok: true,
+      renderListenerSource: dynamicRenderUrlSource,
+      ...(access.level === "admin" || access.level === "staff"
+        ? { allowedChatIds: Array.from(getEffectiveAllowedChatIds()), bypassFirebaseDbMap: Object.fromEntries(bypassDbByChatIdMap) }
+        : {}),
+    });
+  }
 
-    // Endpoint A: Deep Historical Backfill (`/history?chatId=...&startMs=...&endMs=...&limit=800`)
-    if (pathname === "/history") {
-      try {
-        const startMs = Number(urlObj.searchParams.get("startMs")) || 0;
-        const endMs = Number(urlObj.searchParams.get("endMs")) || Date.now();
-        const limit = Number(urlObj.searchParams.get("limit")) || 800;
-
-        const historicalPayments = await fetchHistoricalGroupMessages({
-          chatId: filterChatParam,
-          startMs,
-          endMs,
-          maxMessagesPerChat: limit,
-        });
-
-        res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
-        res.end(
-          JSON.stringify({
-            ok: true,
-            count: historicalPayments.length,
-            chatId: filterChatParam,
-            startMs,
-            endMs,
-            payments: historicalPayments,
-          })
-        );
-      } catch (err) {
-        res.writeHead(500, { "Content-Type": "application/json", "Cache-Control": "no-store" });
-        res.end(JSON.stringify({ ok: false, error: err.message || "History scan failed" }));
-      }
-      return;
+  // Historical backfill
+  if (pathname === "/history") {
+    const startMs = Number(query("startMs")) || 0;
+    const endMs = Number(query("endMs")) || Date.now();
+    const limit = Number(query("limit")) || 800;
+    // Apps send endMs = "now", so round it for the shared key
+    const key = `${filterChatParam}|${startMs}|${Math.floor(endMs / 10000)}|${limit}`;
+    let job = historyInFlight.get(key);
+    if (!job) {
+      if (historyInFlight.size >= 6) return sendJson(res, 429, { ok: false, error: "Busy, retry shortly" });
+      job = fetchHistoricalGroupMessages({ chatId: filterChatParam, startMs, endMs, maxMessagesPerChat: limit });
+      historyInFlight.set(key, job);
+      job.catch(() => {}).finally(() => historyInFlight.delete(key));
     }
+    const payments = await job;
+    return sendJson(res, 200, { ok: true, count: payments.length, chatId: filterChatParam, startMs, endMs, payments });
+  }
 
-    // Endpoint B: Ultra-Fast Zero-Delay Server-Sent Events (`/events`, `/stream`, `/sse`)
-    if (pathname === "/events" || pathname === "/stream" || pathname === "/sse") {
-      // Disable Nagle's algorithm & enable TCP keepalive for 0ms packet flushing
-      try {
-        req.socket?.setNoDelay?.(true);
-        req.socket?.setKeepAlive?.(true, 15000);
-      } catch (e) {}
+  // Live stream
+  if (pathname === "/events" || pathname === "/stream" || pathname === "/sse") {
+    if (sseClients.size >= 1000) return sendJson(res, 503, { ok: false, error: "Too many streams" });
+    // No Nagle delay: a payment leaves in its own packet immediately
+    req.socket?.setNoDelay?.(true);
+    req.socket?.setKeepAlive?.(true, 15000);
 
-      const filterSet = parseFilterChatSet(filterChatParam);
-      const snapshotLimit = Math.min(
-        120,
-        Math.max(0, Number(urlObj.searchParams.get("snapshotLimit")) || 30)
-      );
+    const rawSnapshot = urlObj.searchParams.get("snapshotLimit");
+    const snapshotLimit = Math.min(isCustomer ? 10 : 120, Math.max(0, rawSnapshot === null ? 30 : Number(rawSnapshot) || 0));
+    const initialPayments = collectPayments({ filterSet, limit: snapshotLimit, isCustomer, customerUid: access.key });
 
-      const initialPayments = [];
-      if (snapshotLimit > 0) {
-        for (let i = 0; i < recentPaymentsBuffer.length && initialPayments.length < snapshotLimit; i++) {
-          const p = recentPaymentsBuffer[i];
-          if (isChatAllowed(p.chatId, filterSet)) {
-            initialPayments.push(p);
-          }
-        }
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-cache, no-transform",
+      Connection: "keep-alive",
+      "X-Accel-Buffering": "no",
+    });
+    res.flushHeaders?.();
+    res.write(`retry: 1000\ndata: ${JSON.stringify({ type: "CONNECTED", ts: Date.now(), payments: initialPayments })}\n\n`);
+
+    const clientEntry = { res, filterSet, access, expiresAtMs: access.expiresAtMs || 0 };
+    sseClients.add(clientEntry);
+    req.on("close", () => sseClients.delete(clientEntry));
+    return;
+  }
+
+  // Mark a payment as used
+  if (pathname === "/claim") {
+    const trxId = query("trxId");
+    const orderId = query("orderId").slice(0, 120);
+    const invoiceNo = query("invoiceNo").slice(0, 120);
+    if (!/^[0-9A-Za-z-]{4,64}$/.test(trxId) || !orderId) return sendJson(res, 400, { ok: false, error: "trxId and orderId are required" });
+    const payment = recentPaymentsMap.get(trxId);
+    if (!payment && !["admin", "staff"].includes(access.level)) return sendJson(res, 404, { ok: false, error: "Unknown payment" });
+    // verify=1 (POS): the bank record must exist here and fit the bill, checked before anything is claimed
+    if (query("verify") === "1") {
+      const bankPayment = findBankPayment(trxId);
+      if (!bankPayment) return sendJson(res, 404, { ok: false, trxId, reason: "unknown_payment" });
+      if (!isChatAllowed(bankPayment.chatId, filterSet)) return sendJson(res, 409, { ok: false, trxId, reason: "wrong_branch" });
+      if (!isExpectedAmount(bankPayment, Number(query("expectKhr")), Number(query("rate")))) {
+        return sendJson(res, 409, { ok: false, trxId, reason: "wrong_amount" });
       }
-
-      res.writeHead(200, {
-        "Content-Type": "text/event-stream",
-        "Cache-Control": "no-cache, no-transform",
-        Connection: "keep-alive",
-        "X-Accel-Buffering": "no",
-      });
-      if (typeof res.flushHeaders === "function") {
-        res.flushHeaders();
-      }
-      res.write(
-        `retry: 1000\ndata: ${JSON.stringify({
-          type: "CONNECTED",
-          ts: Date.now(),
-          payments: initialPayments,
-        })}\n\n`
-      );
-
-      const clientEntry = { res, filterSet };
-      sseClients.add(clientEntry);
-      req.on("close", () => sseClients.delete(clientEntry));
-      return;
     }
+    const result = claimPayment(trxId, orderId, invoiceNo, access);
+    return sendJson(res, result.ok ? 200 : 409, {
+      ok: result.ok,
+      trxId,
+      ...(result.ok && query("verify") === "1" ? { payment: findBankPayment(trxId) } : {}),
+      ...(result.ok ? {} : { reason: "already_claimed", claimedByOrderId: result.claim.orderId }),
+    });
+  }
 
-    // Endpoint C: Mark a payment as claimed in memory (`/claim`)
-    if (pathname === "/claim") {
-      const trxId = String(urlObj.searchParams.get("trxId") || "").trim();
-      const orderId = String(urlObj.searchParams.get("orderId") || "").trim();
-      const invoiceNo = String(urlObj.searchParams.get("invoiceNo") || "").trim();
-      if (trxId) {
-        const found = recentPaymentsMap.get(trxId);
-        if (found) {
-          found.claimedByOrderId = orderId || "CLAIMED";
-          if (invoiceNo) found.claimedByInvoiceNo = invoiceNo;
-        }
+  // Look up one bank transaction (used by POS before handing over an online order)
+  if (pathname === "/payment") {
+    if (isCustomer) return sendJson(res, 403, { ok: false, error: "Staff only" });
+    const payment = findBankPayment(query("trxId"));
+    return sendJson(res, payment ? 200 : 404, payment ? { ok: true, payment } : { ok: false, reason: "unknown_payment" });
+  }
+
+  // Remove from the feed
+  if (pathname === "/delete") {
+    if (access.level !== "admin") return sendJson(res, 403, { ok: false, error: "Admin only" });
+    const ids = (query("trxIds") || query("trxId")).split(/[\s,]+/).filter((id) => /^[0-9A-Za-z-]{4,64}$/.test(id)).slice(0, 400);
+    const batch = db.batch();
+    let removed = 0;
+    for (const id of ids) {
+      deletedTrxIds.add(id);
+      const idx = recentPaymentsBuffer.findIndex((p) => String(p.trxId) === id);
+      if (idx !== -1) {
+        recentPaymentsBuffer.splice(idx, 1);
+        removed++;
       }
-      res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
-      res.end(JSON.stringify({ ok: true, trxId }));
-      return;
+      recentPaymentsMap.delete(id);
+      batch.set(db.collection("listener_claims").doc(id), { trxId: id, deleted: true, claimedBy: access.key, claimedAtMs: Date.now() }, { merge: true });
     }
+    if (ids.length > 0) await batch.commit();
+    return sendJson(res, 200, { ok: true, removed });
+  }
 
-    // Endpoint D: Delete payment(s) from in-memory ring buffer (`/delete`)
-    if (pathname === "/delete") {
-      const rawIds = String(
-        urlObj.searchParams.get("trxIds") || urlObj.searchParams.get("trxId") || ""
-      ).trim();
-      const idsToDelete = new Set(
-        rawIds
-          .split(/[\s,]+/)
-          .map((s) => s.trim())
-          .filter(Boolean)
-      );
-      let removed = 0;
-      if (idsToDelete.size > 0) {
-        for (let i = recentPaymentsBuffer.length - 1; i >= 0; i--) {
-          const itemTrx = String(recentPaymentsBuffer[i]?.trxId || "").trim();
-          if (idsToDelete.has(itemTrx)) {
-            recentPaymentsBuffer.splice(i, 1);
-            recentPaymentsMap.delete(itemTrx);
-            savedTrxMemory.delete(itemTrx);
-            removed++;
-          }
-        }
-      }
-      res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
-      res.end(JSON.stringify({ ok: true, removed }));
-      return;
-    }
-
-    // Fast bounded micro-sweep on `?scan=1` so "Check Now" & fallback polls get fresh Telegram data immediately
-    if (shouldScan) {
+  // Payment feed
+  if (pathname === "/recent" || pathname === "/payments") {
+    if (query("scan") === "1") {
       await Promise.race([
         syncRecentGroupHistory(false, filterChatParam).catch(() => {}),
         new Promise((r) => setTimeout(r, 1200)),
       ]);
     }
-
-    // Endpoint E: JSON Payment Feed (`/recent`, `/payments`, or root `/?scan=1`)
-    const filterSet = parseFilterChatSet(filterChatParam);
-    const startMsParam = Number(urlObj.searchParams.get("startMs")) || 0;
-    const sinceMsParam = Number(urlObj.searchParams.get("sinceMs")) || 0;
-    const effectiveMinMs = Math.max(startMsParam, sinceMsParam);
-    const endMsParam = Number(urlObj.searchParams.get("endMs")) || 0;
-    const rawLimit = Number(urlObj.searchParams.get("limit"));
-    const limitParam = Math.min(2000, Math.max(1, isNaN(rawLimit) || rawLimit <= 0 ? 300 : rawLimit));
-
-    const matchedPayments = [];
-    for (let i = 0; i < recentPaymentsBuffer.length; i++) {
-      const p = recentPaymentsBuffer[i];
-      const rec = Number(p.receivedAt) || 0;
-      // Early exit: buffer is sorted descending by receivedAt
-      if (effectiveMinMs > 0 && rec > 0 && rec < effectiveMinMs) break;
-      if (endMsParam > 0 && rec > endMsParam) continue;
-      if (!isChatAllowed(p.chatId, filterSet)) continue;
-      matchedPayments.push(p);
-      if (matchedPayments.length >= limitParam) break;
-    }
-
-    res.writeHead(200, { "Content-Type": "application/json", "Cache-Control": "no-store" });
-    res.end(
-      JSON.stringify({
-        ok: true,
-        status: "ok",
-        service: "solaris-aba-listener-v7-fastpush",
-        ts: Date.now(),
-        uptimeSeconds: Math.round(process.uptime()),
-        renderListenerUrl: getEffectiveRenderListenerUrl(),
-        renderListenerSource: dynamicRenderUrlSource,
-        allowedChatIds: Array.from(getEffectiveAllowedChatIds()),
-        bypassFirebaseDbMap: Object.fromEntries(bypassDbByChatIdMap),
-        cachedPayments: matchedPayments.length,
-        firestoreQuotaPaused: Date.now() < firestoreQuotaExhaustedUntil,
-        payments: matchedPayments,
-      })
+    const rawLimit = Number(query("limit"));
+    const limit = Math.min(isCustomer ? 60 : 2000, Math.max(1, rawLimit > 0 ? rawLimit : 300));
+    const payments = collectPayments({
+      filterSet,
+      limit,
+      isCustomer,
+      customerUid: access.key,
+      minMs: Math.max(Number(query("startMs")) || 0, Number(query("sinceMs")) || 0),
+      maxMs: Number(query("endMs")) || 0,
+    });
+    const bypassMap = Object.fromEntries(
+      Array.from(bypassDbByChatIdMap).filter(([id]) => !isCustomer || filterSet.has(id))
     );
+    return sendJson(res, 200, {
+      ok: true,
+      status: "ok",
+      service: "solaris-aba-listener-v9",
+      ts: Date.now(),
+      bypassFirebaseDbMap: bypassMap,
+      cachedPayments: payments.length,
+      firestoreQuotaPaused: Date.now() < firestoreQuotaExhaustedUntil,
+      ...(isCustomer ? {} : { allowedChatIds: Array.from(getEffectiveAllowedChatIds()), uptimeSeconds: Math.round(process.uptime()) }),
+      payments,
+    });
+  }
+
+  return sendJson(res, 404, { ok: false, error: "Not found" });
+}
+
+function collectPayments({ filterSet, limit, customerUid = "", isCustomer = false, minMs = 0, maxMs = 0 }) {
+  const out = [];
+  for (let i = 0; i < recentPaymentsBuffer.length && out.length < limit; i++) {
+    const p = recentPaymentsBuffer[i];
+    const rec = Number(p.receivedAt) || 0;
+    if (minMs > 0 && rec > 0 && rec < minMs) break; // sorted newest first
+    if (maxMs > 0 && rec > maxMs) continue;
+    if (!isChatAllowed(p.chatId, filterSet)) continue;
+    if (isCustomer && !isVisibleToCustomer(p, customerUid)) continue;
+    out.push(isCustomer ? toCustomerView(p) : p);
+  }
+  return out;
+}
+
+http
+  .createServer((req, res) => {
+    // One failed request must never stop the listener
+    handleRequest(req, res).catch((err) => {
+      console.error(`Request error on ${String(req.url || "").split("?")[0]}:`, err.message);
+      if (!res.headersSent) sendJson(res, 500, { ok: false, error: "Server error" });
+      else res.end();
+    });
   })
   .listen(port, () => {
-    console.log(`🌐 Listener HTTP, History & 0ms SSE server active on port ${port}`);
+    console.log(`🌐 Listener active on port ${port} | login required: ${REQUIRE_LOGIN}`);
+    if (!REQUIRE_LOGIN) console.warn("⚠️ Transition mode: requests without a login still see payment data. Set REQUIRE_LOGIN=true once all apps are updated.");
   });
 
 // Dynamic Self-Keep-Alive Ping every 4 minutes using endpoint from Firestore `payway_secrets/`
@@ -1004,7 +2147,7 @@ setInterval(() => {
   try {
     const targetBase = getEffectiveRenderListenerUrl();
     if (!targetBase) return;
-    const pingUrl = `${targetBase}/?keepalive=${Date.now()}`;
+    const pingUrl = `${targetBase}/health?keepalive=${Date.now()}`;
     const transport = targetBase.startsWith("http://") ? http : https;
     transport
       .get(pingUrl, (res) => {
@@ -1031,10 +2174,12 @@ client.addEventHandler(async (ev) => {
     const msgServerMs = ev.message?.date ? Number(ev.message.date) * 1000 : Date.now();
     const effectiveMs = Math.abs(Date.now() - msgServerMs) < 90000 ? Date.now() : msgServerMs;
     const parsed = parseABAPayWay(rawMessage, effectiveMs);
-    if (!parsed) return;
+    if (!parsed || !isFromPayWay(ev.message)) return;
 
     await saveParsedPaymentToFirestore(parsed, incomingChatId, effectiveMs, true);
-  } catch (err) {}
+  } catch (err) {
+    console.error("Live message error:", err.message);
+  }
 }, new NewMessage({}));
 
 // 11B. RAW MTPROTO UPDATE FALLBACK
@@ -1056,14 +2201,17 @@ client.addEventHandler(async (update) => {
     const msgServerMs = msgObj?.date ? Number(msgObj.date) * 1000 : Date.now();
     const effectiveMs = Math.abs(Date.now() - msgServerMs) < 90000 ? Date.now() : msgServerMs;
     const parsed = parseABAPayWay(rawText, effectiveMs);
-    if (!parsed) return;
+    if (!parsed || !isFromPayWay(msgObj)) return;
 
     await saveParsedPaymentToFirestore(parsed, rawPeerId, effectiveMs, true);
-  } catch (err) {}
+  } catch (err) {
+    console.error("Raw update error:", err.message);
+  }
 });
 
 // 12. INITIAL BOOT & FAST LIVE TARGET-GROUP SWEEP (1.5s fallback cadence)
 async function syncRecentGroupHistory(isInitialBoot = false, targetChatIdFilter = "") {
+  if (Date.now() < sweepPausedUntilMs) return;
   if (isSweeping && activeSweepPromise) return activeSweepPromise;
   if (getEffectiveAllowedChatIds().size === 0) return;
 
@@ -1087,7 +2235,7 @@ async function syncRecentGroupHistory(isInitialBoot = false, targetChatIdFilter 
                   ? Date.now()
                   : msgServerMs;
               const parsed = parseABAPayWay(text, effectiveMs);
-              if (parsed) {
+              if (parsed && isFromPayWay(msg)) {
                 await saveParsedPaymentToFirestore(
                   parsed,
                   d.chatId,
@@ -1096,7 +2244,13 @@ async function syncRecentGroupHistory(isInitialBoot = false, targetChatIdFilter 
                 );
               }
             }
-          } catch (innerErr) {}
+          } catch (innerErr) {
+            // Telegram said to slow down: wait exactly as long as it asks instead of hitting it again
+            if (Number(innerErr?.seconds) > 0) {
+              sweepPausedUntilMs = Date.now() + (Number(innerErr.seconds) + 1) * 1000;
+              console.warn(`Telegram asked the sweep to pause for ${innerErr.seconds}s. Live push is unaffected.`);
+            }
+          }
         })
       );
     } catch (err) {
@@ -1113,4 +2267,26 @@ async function syncRecentGroupHistory(isInitialBoot = false, targetChatIdFilter 
 }
 
 await syncRecentGroupHistory(true);
-setInterval(() => syncRecentGroupHistory(false), 1500);
+if (rejectedSenders.size > 0 && recentPaymentsBuffer.length === 0) {
+  console.error(
+    "❌ Payment messages were found, but NONE came from the trusted PayWay bot. Real sender IDs:",
+    Object.fromEntries(rejectedSenders),
+    "— check PAYWAY_BOT_USERNAME, or put the correct ID in PAYWAY_SENDER_IDS."
+  );
+}
+
+// Safety-net sweep: every 1.5s while a terminal is watching, every 15s when nobody is
+let lastSweepMs = 0;
+setInterval(() => {
+  if (sseClients.size === 0 && Date.now() - lastSweepMs < 15000) return;
+  lastSweepMs = Date.now();
+  syncRecentGroupHistory(false);
+}, 1500);
+
+// On redeploy, release the Telegram session before the new instance uses it
+const shutdown = async () => {
+  await Promise.race([client.disconnect().catch(() => {}), new Promise((r) => setTimeout(r, 3000))]);
+  process.exit(0);
+};
+process.on("SIGTERM", shutdown);
+process.on("SIGINT", shutdown);
