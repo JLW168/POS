@@ -1,5 +1,5 @@
 /**
- * ABA PayWay Telegram Listener — v9 (secured, saves B2C orders) - Phase 9 - 26 Dec 2026
+ * ABA PayWay Telegram Listener — v9 (secured, saves B2C orders) - Phase 19 - 27 Dec 2026
  *
  * SECURITY
  *  - Only messages sent by the ABA PayWay bot count as payments. Text typed or forwarded by people is ignored.
@@ -479,8 +479,25 @@ async function loadSavedClaims() {
 function claimPayment(trxId, orderId, invoiceNo, access) {
   const current = claimsByTrx.get(trxId);
   if (current) {
-    // POS claims by sale ID, B2C by order number: accept a repeat from the same order in either form
-    const same = [current.orderId, current.invoiceNo].filter(Boolean).some((v) => v === orderId || v === invoiceNo);
+    // Only the sale ID says that it is the same sale. Two terminals of a shop expect the same next invoice number, so an
+    // equal number proves nothing: it let one payment verify two receipts. POS finishing an online order has its own
+    // sale ID and names the order in the invoice field.
+    const isOnlineOrder = /^b2c/i.test(String(current.orderId)) || /^b2c/i.test(orderId);
+    const same =
+      current.orderId === orderId ||
+      (Boolean(invoiceNo) && current.orderId === invoiceNo) ||
+      (isOnlineOrder && Boolean(current.invoiceNo) && (current.invoiceNo === invoiceNo || current.invoiceNo === orderId));
+    if (same && !isOnlineOrder && current.orderId === orderId && invoiceNo && current.invoiceNo !== invoiceNo) {
+      // The sale is saved now and has its final receipt number
+      current.invoiceNo = invoiceNo;
+      const live = recentPaymentsMap.get(trxId);
+      if (live) {
+        live.claimedByInvoiceNo = invoiceNo;
+        broadcastToSseClients(live, { staffOnly: true });
+      }
+      db.collection("listener_claims").doc(trxId).set({ invoiceNo }, { merge: true })
+        .catch((e) => console.warn(`Receipt number of ${trxId} is held in memory only:`, e.message));
+    }
     return { ok: same, alreadyClaimed: true, claim: current };
   }
   const payment = recentPaymentsMap.get(trxId);
