@@ -1,5 +1,5 @@
 /**
- * ABA PayWay Telegram Listener — v9 (secured, saves B2C orders) - Phase 19 - 27 Dec 2026
+ * ABA PayWay Telegram Listener — v9 (secured, saves B2C orders) - Phase 21 - 28 Dec 2026
  *
  * SECURITY
  *  - Only messages sent by the ABA PayWay bot count as payments. Text typed or forwarded by people is ignored.
@@ -527,6 +527,31 @@ function findBankPayment(trxId) {
   return claim?.bank ? { trxId, ...claim.bank, claimedByOrderId: claim.orderId, claimedByInvoiceNo: claim.invoiceNo } : null;
 }
 
+// Bills that wait for a payment at this moment. In memory only: POS repeats them every 40 seconds, so a restart loses nothing
+const WAITING_BILL_MS = 90 * 1000;
+const waitingBills = new Map(); // terminal -> { chatIds, expectKhr, rate, name, untilMs }
+
+function openBills() {
+  const nowMs = Date.now();
+  for (const [id, bill] of waitingBills) if (bill.untilMs < nowMs) waitingBills.delete(id);
+  return waitingBills;
+}
+
+// Who else waits for a payment of this amount on the same bank account?
+function otherWaiters(payment, terminal) {
+  const names = [];
+  for (const [id, bill] of openBills()) {
+    if (id !== terminal && isChatAllowed(payment.chatId, bill.chatIds) && isExpectedAmount(payment, bill.expectKhr, bill.rate)) names.push(bill.name);
+  }
+  for (const q of quotes.values()) {
+    const { chatIds, rate } = q.priced.shop;
+    if (q.reservedUntilMs > Date.now() && !q.orderId && chatIds.has(normalizeChatId(payment.chatId)) && isExpectedAmount(payment, q.payKhr, rate)) {
+      names.push("An online customer");
+    }
+  }
+  return [...new Set(names)].slice(0, 3);
+}
+
 function isExpectedAmount(payment, expectKhr, rate) {
   const paid = Number(payment.amount) || 0;
   if (paid <= 0 || !(expectKhr > 0)) return false;
@@ -1044,6 +1069,9 @@ function reserveOffset(uid, priced, nowMs) {
   for (const q of quotes.values()) {
     const sharesBank = [...q.priced.shop.chatIds].some((id) => shop.chatIds.has(id));
     if (q.uid !== uid && q.reservedUntilMs > nowMs && !q.orderId && sharesBank) taken.push(q.payKhr);
+  }
+  for (const bill of openBills().values()) {
+    if ([...bill.chatIds].some((id) => shop.chatIds.has(id))) taken.push(bill.expectKhr);
   }
   const usd = (khr) => (khr / shop.rate).toFixed(2);
   for (let slot = 0; slot <= 25 && totalKhr - slot * step >= 100; slot++) {
@@ -1911,7 +1939,7 @@ async function fetchHistoricalGroupMessages({
   return extractedResults;
 }
 
-// 10. HTTP Server (`/health`, `/recent`, `/history`, `/events`, `/claim`, `/payment`, `/delete`, `/sync-config`, `/b2c/*`)
+// 10. HTTP Server (`/health`, `/recent`, `/history`, `/events`, `/waiting`, `/claim`, `/payment`, `/delete`, `/sync-config`, `/b2c/*`)
 const port = Number(process.env.PORT || 10000);
 const allowedOrigins = String(process.env.ALLOWED_ORIGINS || "").split(/[\s,;]+/).map((s) => s.trim().replace(/\/+$/, "")).filter(Boolean);
 const historyInFlight = new Map(); // identical /history requests share one Telegram scan
@@ -1977,7 +2005,7 @@ async function handleRequest(req, res) {
   const filterSet = parseFilterChatSet(filterChatParam);
   if (isCustomer) {
     if (isRateLimited(`c:${access.key}`, 240)) return sendJson(res, 429, { ok: false, error: "Too many requests" });
-    if (["/history", "/delete", "/sync-config", "/claim"].includes(pathname)) return sendJson(res, 403, { ok: false, error: "Staff only" });
+    if (["/history", "/delete", "/sync-config", "/claim", "/waiting"].includes(pathname)) return sendJson(res, 403, { ok: false, error: "Staff only" });
     if (!filterSet) return sendJson(res, 400, { ok: false, error: "chatId is required" });
   }
 
@@ -2041,6 +2069,23 @@ async function handleRequest(req, res) {
     return;
   }
 
+  // A POS bill starts (open=1) or stops (open=0) waiting for a payment
+  if (pathname === "/waiting") {
+    const terminal = query("terminal").slice(0, 60);
+    const expectKhr = Math.round(Number(query("expectKhr"))) || 0;
+    if (!terminal || !(expectKhr > 0)) return sendJson(res, 400, { ok: false, error: "terminal and expectKhr are required" });
+    if (query("open") === "1") {
+      if (openBills().size >= 500) return sendJson(res, 429, { ok: false, error: "Too many bills" });
+      waitingBills.set(terminal, {
+        chatIds: filterSet || new Set(), expectKhr, rate: Number(query("rate")) || 4000,
+        name: query("name").slice(0, 60) || "Another cashier", untilMs: Date.now() + WAITING_BILL_MS,
+      });
+    } else if (waitingBills.get(terminal)?.expectKhr === expectKhr) {
+      waitingBills.delete(terminal); // a changed amount was announced again, and that newer one stays
+    }
+    return sendJson(res, 200, { ok: true });
+  }
+
   // Mark a payment as used
   if (pathname === "/claim") {
     const trxId = query("trxId");
@@ -2056,6 +2101,11 @@ async function handleRequest(req, res) {
       if (!isChatAllowed(bankPayment.chatId, filterSet)) return sendJson(res, 409, { ok: false, trxId, reason: "wrong_branch" });
       if (!isExpectedAmount(bankPayment, Number(query("expectKhr")), Number(query("rate")))) {
         return sendJson(res, 409, { ok: false, trxId, reason: "wrong_amount" });
+      }
+      // auto=1: no person has looked at it yet. When two bills wait for this amount, the cashiers decide
+      if (query("auto") === "1" && !claimsByTrx.has(trxId)) {
+        const others = otherWaiters(bankPayment, query("terminal"));
+        if (others.length > 0) return sendJson(res, 409, { ok: false, trxId, reason: "same_amount", others });
       }
     }
     const result = claimPayment(trxId, orderId, invoiceNo, access);
